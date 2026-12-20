@@ -1,0 +1,26 @@
+--- a/compute/cuda/chain.h
++++ b/compute/cuda/chain.h
+@@ -16,7 +16,7 @@
+     uint64_t va;
+     unsigned char *cpu;
+     size_t used, tail_off;
+-    unsigned count;
++    unsigned count, prev_shmem;
+     tinynv_qmd_t tail;
+ } Chain;
+
+@@ -38,12 +38,13 @@
+         // Only the tail crosses the device boundary. Keep the per-grid
+         // invalidations and device ordering for producer/consumer pairs.
+         tinynv_qmd_t prev = c->tail;
+-        if (tinynv_qmd_chain(&prev, addr, 0) || prev.overlaps ||
++        if (tinynv_qmd_chain(&prev, addr, c->prev_shmem <= 16384 && g->prog.shmem <= 16384) || prev.overlaps ||
+             tinynv_qmd_link_check(&prev, 0, 0, addr, NULL) ||
+             tinynv_qmd_membar(&prev, TINYNV_QMD_MEMBAR_GPU))
+             return TINYNV_ERR_LAUNCH;
+         memcpy(c->cpu + c->tail_off, prev.b, sizeof prev.b);
+     }
++    c->prev_shmem = g->prog.shmem;
+     c->tail = q;
+     c->tail_off = c->used;
+     c->used += g->bytes;

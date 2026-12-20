@@ -1,0 +1,39 @@
+--- a/compute/src/nvgpu_vk_remote.c
++++ b/compute/src/nvgpu_vk_remote.c
+@@ -850,7 +850,10 @@
+             .signal_count = 0U,
+             .pad          = 0U,
+         };
+-        memcpy(ring_data + off, &pad_rec, sizeof(pad_rec));
++        /* A short tail is implicit padding. Publish it together with the
++         * record at offset zero, but never write beyond the data mapping. */
++        if (pad_bytes >= sizeof(pad_rec))
++            memcpy(ring_data + off, &pad_rec, sizeof(pad_rec));
+         off = 0U;
+     }
+
+--- a/compute/src/nvgpu_brokerd.c
++++ b/compute/src/nvgpu_brokerd.c
+@@ -380,10 +380,18 @@
+             uint32_t off = rp & mask;
+             uint32_t tail_room = data_size - off;
+             if (tail_room < sizeof(NVGPUSubmitRingRec)) {
+-                __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
+-                __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
+-                rp = wp;
+-                break;
++                /* The producer publishes padding and the next record in
++                 * one store. Never consume a short tail by itself. */
++                if (avail < tail_room + sizeof(NVGPUSubmitRingRec)) {
++                    __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
++                    __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
++                    rp = wp;
++                    break;
++                }
++                rp += tail_room;
++                avail -= tail_room;
++                off = 0U;
++                tail_room = data_size;
+             }
+
+             NVGPUSubmitRingRec rec;

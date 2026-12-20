@@ -1,0 +1,136 @@
+--- a/compute/cuda/chain.h
++++ b/compute/cuda/chain.h
+@@ -1,6 +1,6 @@
+ // A chain fits either a ticketed ring slot or a dedicated VRAM allocation.
+ // The broker appends a WFI timeline release after the one head dispatch.
+-#define MAX_GRAPH_GRIDS 1024u
++#define MAX_GRAPH_GRIDS 2048u
+ #define MAX_GRAPH_BYTES (16u << 20)
+ #define MAX_BATCH_GRIDS 32u
+ #define DISPATCH_WORDS 6
+--- a/compute/cuda/resident.h
++++ b/compute/cuda/resident.h
+@@ -85,11 +85,17 @@
+ }
+
+ static Status replay(tinynv_graph_t g) {
+-    if (!READY(&gpu) || flush_batch() || submit_pb(g->image.va + g->bytes, DISPATCH_WORDS))
++    if (!READY(&gpu) || flush_batch())
+         return DRIVER;
+-    g->last = gpu.seq;
+-    stats.launches++;
+-    stats.resident_grids += g->count;
++    for (unsigned first = 0; first < g->count; first += 1024) {
++        unsigned n = g->count - first;
++        uint64_t addr = g->image.va + g->bytes + (first / 1024) * DISPATCH_WORDS * sizeof(uint32_t);
++        if (submit_pb(addr, DISPATCH_WORDS))
++            return DRIVER;
++        g->last = gpu.seq;
++        stats.launches++;
++        stats.resident_grids += n > 1024 ? 1024 : n;
++    }
+     return OK;
+ }
+
+@@ -98,22 +104,35 @@
+         tinynv_fail("resident graph refused after %u grids", g->count);
+         return g->rejected ? g->rejected : UNSUPPORTED;
+     }
+-    size_t bytes = g->bytes + DISPATCH_WORDS * sizeof(uint32_t);
++    size_t bytes = g->bytes + 2 * DISPATCH_WORDS * sizeof(uint32_t);
+     Status r = allocate(&g->image, bytes, false);
+     if (r)
+         return r;
+     Chain chain = {.va = g->image.va, .cpu = calloc(1, bytes)};
+     if (!chain.cpu)
+         return OOM;
++    uint32_t *pb = (void *)(chain.cpu + g->bytes);
++    uint64_t skip = 0;
+     for (unsigned i = 0; i < g->count && !r; i++) {
++        if (i == 1024) {
++            r = seal_chain(&chain, pb);
++            if (r)
++                break;
++            skip = chain.used;
++            pb += DISPATCH_WORDS;
++            chain.count = 0;
++        }
+         Grid *grid = &g->nodes[i].grid;
+         grid->prog.slm_per_thread = gpu.stack;
+         r = append_grid(&chain, grid);
+         free((void *)grid->params);
+         grid->params = NULL;
+     }
+-    if (!r)
+-        r = seal_chain(&chain, (void *)(chain.cpu + g->bytes));
++    if (!r) {
++        // Linked addresses already include the first chain's packed length.
++        chain.va += skip;
++        r = seal_chain(&chain, pb);
++    }
+     if (!r)
+         r = transfer(NULL, g->image.va, chain.cpu, bytes, true, false, 0);
+     free(chain.cpu);
+--- a/compute/cuda/verify.c
++++ b/compute/cuda/verify.c
+@@ -211,10 +211,24 @@
+     REQUIRE(!memcmp(dst, src, 241));
+     puts("PASS 538 dependent grids, changed inputs, exec update, 131 replays and in-flight destroy");
+
++    graph = capture_chain(s, x, src, 123, 1025, false, false);
++    CHECK(cudaGraphInstantiate(&exec, graph, 0));
++    CHECK(cudaGraphDestroy(graph));
++    for (unsigned pass = 0; pass < 2; pass++) {
++        CHECK(cudaMemsetAsync(x, 0xff, 1026 * 123, s));
++        CHECK(cudaGraphLaunch(exec, s));
++        CHECK(cudaMemcpyAsync(dst, x, 1026 * 123, cudaMemcpyDeviceToHost, s));
++        CHECK(cudaStreamSynchronize(s));
++        for (size_t i = 0; i < 1026 * 123; i++)
++            REQUIRE(dst[i] == src[i % 123]);
++    }
++    CHECK(cudaGraphExecDestroy(exec));
++    puts("PASS two ordered chains across the 1,024-grid boundary");
++
+     for (unsigned mixed = 0; mixed <= 1; mixed++) {
+-        unsigned depth = mixed ? 5 : 1025;
+-        size_t bytes = (depth + 1) * 123;
+-        graph = capture_chain(s, x, src, 123, depth, false, mixed);
++        unsigned depth = mixed ? 5 : 2049;
++        size_t bytes = (depth + 1) * 61;
++        graph = capture_chain(s, x, src, 61, depth, false, mixed);
+         CHECK(cudaGraphInstantiate(&exec, graph, 0));
+         CHECK(cudaGraphDestroy(graph));
+         CHECK(cudaMemsetAsync(x, 0xff, bytes, s));
+@@ -222,7 +236,7 @@
+         CHECK(cudaMemcpyAsync(dst, x, bytes, cudaMemcpyDeviceToHost, s));
+         CHECK(cudaStreamSynchronize(s));
+         for (size_t i = 0; i < bytes; i++)
+-            REQUIRE(dst[i] == (mixed && i >= 246 ? 0x5a : src[i % 123]));
++            REQUIRE(dst[i] == (mixed && i >= 122 ? 0x5a : src[i % 61]));
+         CHECK(cudaGraphExecDestroy(exec));
+     }
+     puts("PASS oversized graph fallback and interleaved fill ordering");
+--- a/compute/cuda/run.sh
++++ b/compute/cuda/run.sh
+@@ -52,17 +52,17 @@
+     grep -q '^PASS ' "$tmp/$name.log"
+ done
+ # The copy-chain test uses two recordings, four initial launches and
+-# 131 queued replays. Require actual GPU residency even if fallback is correct.
++# 131 queued replays, plus two executions of a 1,025-grid graph. Require actual GPU residency even if fallback is correct.
+ awk '
+   /^\[nvgpu-cuda\]/ {
+     for (i = 2; i <= NF; i++) {
+       split($i, field, "=")
+       count[field[1]] = field[2] + 0
+     }
+-    if (count["records"] == 2 && count["resident_submits"] == 135 &&
+-        count["resident_grids"] == 135 * 538 && count["batches"] > 0 &&
++    if (count["records"] == 3 && count["resident_submits"] == 139 &&
++        count["resident_grids"] == 135 * 538 + 2 * 1025 && count["batches"] > 0 &&
+         count["grids"] > count["batches"]) verified = 1
+   }
+   END { exit !verified }
+ ' "$tmp/verify.log" || { echo "FAIL missing GPU replay or batching evidence" >&2; exit 5; }
+-echo "PASS 72630 resident grids in 135 submissions and batched ordinary launches"
++echo "PASS 74680 resident grids in 139 submissions and batched ordinary launches"
