@@ -4,6 +4,50 @@ Native macOS `arm64e` kernel extension (`NVGPUDirect.kext`), Universal (`arm64` 
 
 Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `0x10de:0x2f04`, 12 GB GDDR7)** connected over **USB4 / PCIe Gen4 x4** on macOS 15.6 Apple Silicon.
 
+This repository is the **main entry point** for the three-repo stack:
+
+* **`nvgpu-apple-kext`** *(this repo)* — `NVGPUDirect.kext` v1.2.2, GSP-RM firmware loader, compute/RT/media/display runtime (`libnvgpu_compute.dylib`), and multi-process broker (`nvgpu-brokerd`).
+* **[`mesa-nvk-macos`](https://github.com/roman01la/mesa-nvk-macos)** — macOS port of Mesa NVK + NAK producing Universal (`arm64` + `x86_64`) `libvulkan_nouveau.dylib`.
+* **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, DXVK/VKD3D-Proton/NVAPI layout, and Wine 11 builtin PE `nvcuda.dll` + `x86_64-unix/nvcuda.so` CUDA shim.
+
+---
+
+## Stack Architecture
+
+```mermaid
+flowchart TB
+    subgraph Native["Native macOS ARM64"]
+        NVK_APP["Vulkan Apps / Games<br/>(vkQuake, vkmark, emulators)"]
+    end
+
+    subgraph Win["Windows x86_64 (Rosetta 2 + Sikarugir / Wine 11)"]
+        GAME["Steam / DX11 / DX12 / Vulkan / CUDA Games"]
+        DX["DXVK 3.2.1 · VKD3D-Proton 3.2 · DXVK-NVAPI v0.9.3"]
+        CUDA_PE["nvcuda.dll (Wine builtin PE, nvcuda=b)<br/>→ x86_64-unix/nvcuda.so"]
+        GAME --> DX
+        GAME --> CUDA_PE
+    end
+
+    NVK_DYLIB["Universal libvulkan_nouveau.dylib<br/>(Mesa NVK + NAK, arm64 + x86_64)"]
+    NVK_APP --> NVK_DYLIB
+    DX --> NVK_DYLIB
+
+    BROKER["nvgpu-brokerd (multi-process GPU broker)<br/>/tmp/nvgpu_rtx5070.sock + zero-copy shm sem_pool"]
+    NVK_DYLIB --> BROKER
+    CUDA_PE -->|"libnvgpu_compute.dylib (0xCAB5 CE DMA)"| BROKER
+
+    KEXT["NVGPUDirect.kext v1.2.2 (arm64e)<br/>BAR0/BAR1/BAR3, DART DMA, primary ISR, FLR"]
+    BROKER --> KEXT
+
+    HW["USB4 / TB4 PCIe Gen4 x4 (e.g. ADT-Link UT4G)<br/>→ RTX 5070 (Blackwell GB205, 12 GB GDDR7)"]
+    KEXT --> HW
+
+    NVK_DYLIB -.->|"Zero-copy 16 KB CAMetalLayer WSI<br/>(Mac display)"| DISP["Built-in / macOS Display"]
+    HW -.->|"Optional VK_KHR_display / NV_DISPLAY"| EXT_DISP["External HDMI / DP Monitor"]
+```
+
+---
+
 ## Why a Kernel Extension Instead of DriverKit?
 
 | Capability | `PCIDriverKit` (`.dext`) | `NVGPUDirect.kext` (`.kext`) |
@@ -13,6 +57,289 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `0x10de:0x2f04`, 12
 | BAR & ROM mapping | Limited by `dext` ABI | Direct zero-copy mapping of BAR0 (64 MB MMIO), BAR1 (256 MB WC VRAM), BAR3 (32 MB RAMIN), ROM (512 KB VBIOS) |
 | Userspace zero-copy DMA | Bounce/descriptor limits | Arbitrary `mmap`/`malloc` buffer pinning via `IOMemoryDescriptor::withAddressRange` + full 64-bit IOVA scatter-gather lists |
 | PCIe config & resets | Restricted | Full 4 KB extended config space (`0x000..0xFFF`), Function-Level Reset (FLR), Hot Reset |
+
+---
+
+## Complete Hardware, Software & Gaming Setup Guide
+
+### 1. Hardware Setup
+
+#### Parts List
+* **Host Mac:** Apple Silicon Mac running **macOS 15.x** (verified on M2 Max, macOS 15.6).
+* **USB4 / Thunderbolt 4 PCIe Dock:** ASM2464PD-based open-frame dock (e.g., **ADT-Link UT4G** — recommended for PCIe Gen4 x4 bandwidth over USB4).
+* **GPU:** External NVIDIA Blackwell PCIe GPU (verified on **GeForce RTX 5070 `GB205`, `0x10de:0x2f04`, 12 GB GDDR7**).
+* **Power Supply:** ATX PSU with sufficient wattage for the GPU and the required **12VHPWR / 12V-2x6** (or PCIe 8-pin adapter) power cable.
+* **Cable:** Certified **40 Gbps USB4** cable (0.8 m or shorter recommended for signal integrity).
+
+#### Assembly & Power-On Order
+1. Seat the RTX 5070 firmly into the dock's PCIe x16 slot and connect the ATX PSU GPU power cable(s) plus dock ATX/24-pin power if required by your dock.
+2. **Power on the PSU / dock first**, wait 1–2 seconds for GPU standby power to stabilize, then plug the USB4 cable directly into a Mac USB4/Thunderbolt port (avoid hubs).
+3. Confirm macOS sees the PCIe device on the USB4 bus (before the kext is installed it will appear as an unclaimed display device):
+   ```bash
+   ioreg -p IOService -l | grep -E "10de|2f04|display@0"
+   ```
+
+#### Display Routing
+* **Built-in Mac / macOS displays (default):** Zero-copy 16 KB `CAMetalLayer` WSI presents rendered frames directly in a macOS window — no external monitor needed on the GPU.
+* **Optional external monitor on the GPU:** Connect HDMI or DisplayPort directly to the RTX 5070 to use `VK_KHR_display` / `NV_DISPLAY` (`nvgpu_display.c`).
+
+#### Hardware Safety Rules
+* **Never hot-unplug** the USB4 cable while `nvgpu-brokerd` or any DMA transfer is active.
+* **Avoid macOS sleep/wake** while the eGPU is initialized (`nvgpu-brokerd` running); shut down `nvgpu-brokerd` cleanly with `SIGTERM` before sleeping or disconnecting.
+
+---
+
+### 2. macOS Prerequisites & Recovery OS Boot Security
+
+#### Install Toolchains & Dependencies
+```bash
+# Xcode Command Line Tools (or full Xcode)
+xcode-select --install
+
+# Rosetta 2 (required for Wine / x86_64 Windows games)
+softwareupdate --install-rosetta --agree-to-license
+
+# Homebrew build tools
+brew install llvm bison flex zstd spirv-tools glslang vulkan-loader vulkan-tools mingw-w64 meson ninja
+
+# Rust toolchain + x86_64 cross target + bindgen (for Mesa NAK)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+rustup target add x86_64-apple-darwin
+cargo install bindgen-cli
+
+# Python dependencies (Mesa + firmware extraction)
+python3 -m pip install --user mako pyyaml
+```
+
+#### Lower Boot Security & Disable SIP (Required for `NVGPUDirect.kext`)
+Because `NVGPUDirect.kext` is an ad-hoc/self-signed `arm64e` kernel extension, you must lower local boot security and disable SIP in **Recovery OS (1TR)** before installing it:
+
+1. Shut down your Mac completely, then **press and hold the Power button** until *"Loading startup options"* appears.
+2. Open **Options → Continue**, authenticate, then open **Utilities → Startup Security Utility** → select your macOS disk → **Security Policy...**:
+   * Choose **Reduced Security**
+   * Enable **"Allow user management of kernel extensions from identified developers"**
+3. Open **Utilities → Terminal** and run:
+   ```bash
+   csrutil disable
+   ```
+4. Reboot back into macOS. See [SETUP.md](SETUP.md) for full details and troubleshooting.
+
+---
+
+### 3. Step-by-Step Software Setup
+
+#### Step A: Clone All Three Companion Repos Side-by-Side
+Keep all three repositories as sibling directories so default relative paths (`../nvgpu-apple-kext`, `../mesa-nvk-macos`) work without extra flags:
+
+```bash
+mkdir -p "$HOME/egpu" && cd "$HOME/egpu"
+git clone https://github.com/roman01la/nvgpu-apple-kext.git
+git clone https://github.com/roman01la/mesa-nvk-macos.git
+git clone https://github.com/roman01la/win-stack.git
+```
+
+#### Step B: Build & Install `NVGPUDirect.kext` v1.2.2
+```bash
+cd "$HOME/egpu/nvgpu-apple-kext"
+make clean && make && make verify
+sudo sh scripts/install_kext.sh
+```
+Approve the prompt in **System Settings → Privacy & Security** if shown, then **reboot once** to activate the rebuilt AuxKC.
+
+After reboot (with the eGPU powered on and connected):
+```bash
+kextstat | grep NVGPUDirect
+./build/nvgpu-ctl info
+./build/nvgpu-ctl regs
+```
+For extended capability, BAR0 latency, DMA stress (`dma-test`), and ISR checks, see [SETUP.md](SETUP.md).
+
+#### Step C: Extract Proprietary NVIDIA GSP-RM Firmware
+Proprietary NVIDIA firmware is **not** committed to this repo. Place the two inputs under `compute/`:
+1. `compute/ref/open-gpu-kernel-modules` — checkout of NVIDIA's open GPU kernel modules containing generated bindata C files (`src/nvidia/generated/g_bindata_kgspGetBinArchiveGspRmFmcGfwProdSigned_GB202.c` and `g_bindata_kgspGetBinArchiveGspRmBoot_GB202.c`).
+2. `compute/firmware/driver.run` — NVIDIA Linux driver installer (e.g., `NVIDIA-Linux-aarch64-620.85.02.run`).
+
+Then run:
+```bash
+cd "$HOME/egpu/nvgpu-apple-kext"
+python3 compute/scripts/extract_firmware.py
+```
+This populates `compute/firmware/` with:
+* `gb202_boot_desc.bin`, `gb202_boot_image.bin`
+* `gb202_fmc_hash.bin`, `gb202_fmc_image.bin`, `gb202_fmc_pkey.bin`, `gb202_fmc_sig.bin`
+* `gsp_ga10x.bin`, `ucodes_ga10x.bin`
+
+*(If you store firmware elsewhere, set `NVGPU_FW_DIR=/path/to/firmware`.)*
+
+#### Step D: Build Compute Runtime & Multi-Process Broker
+```bash
+cd "$HOME/egpu/nvgpu-apple-kext"
+make -C compute
+
+# Smoke test GSP-RM boot and compute execution
+./compute/build/nvgpu-boot
+./compute/build/nvgpu-compute-test
+```
+This builds `compute/build/libnvgpu_compute.dylib` and the Universal broker daemon `compute/build/nvgpu-brokerd`.
+
+#### Step E: Build Universal (`arm64` + `x86_64`) Mesa NVK
+Build both slices so native ARM64 macOS apps and Rosetta 2 `x86_64` Wine games share one Universal `libvulkan_nouveau.dylib`:
+
+```bash
+cd "$HOME/egpu/mesa-nvk-macos"
+export LIBCLANG_PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+export SDKROOT="$(xcrun --show-sdk-path)"
+export PATH="$PWD/.venv/bin:/opt/homebrew/opt/llvm/bin:/opt/homebrew/opt/bison/bin:/opt/homebrew/opt/flex/bin:$PATH"
+
+# 1. Native arm64 build
+meson setup build-macos \
+  -Dplatforms=macos \
+  -Dgallium-drivers= \
+  -Dvulkan-drivers=nouveau \
+  -Dglx=disabled -Degl=disabled -Dopengl=false \
+  -Dvideo-codecs=all \
+  -Dbuildtype=release
+ninja -C build-macos src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/nouveau/vulkan/libvulkan_nouveau.dylib
+
+# 2. Cross-compiled x86_64 build (for Rosetta 2 Wine / DXVK / VKD3D-Proton)
+meson setup build-macos-x86_64 \
+  --cross-file macos-x86_64.cross \
+  --native-file macos-native.ini \
+  -Dplatforms=macos \
+  -Dgallium-drivers= \
+  -Dvulkan-drivers=nouveau \
+  -Dglx=disabled -Degl=disabled -Dopengl=false \
+  -Dvideo-codecs=all \
+  -Dbuildtype=release
+# If Meson picked system /usr/bin/bison instead of Homebrew bison:
+sed -i '' 's|/usr/bin/bison|/opt/homebrew/opt/bison/bin/bison|g' build-macos-x86_64/build.ninja
+ninja -C build-macos-x86_64 src/nouveau/vulkan/libvulkan_nouveau.dylib
+
+# 3. Combine into a Universal dylib and ad-hoc sign
+cp build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib build-macos/src/nouveau/vulkan/libvulkan_nouveau.arm64.dylib
+lipo -create \
+  build-macos/src/nouveau/vulkan/libvulkan_nouveau.arm64.dylib \
+  build-macos-x86_64/src/nouveau/vulkan/libvulkan_nouveau.dylib \
+  -output build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib
+codesign --force --sign - --timestamp=none build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib
+```
+
+Verify Mesa NVK against a running `nvgpu-brokerd` (always stop with `SIGTERM`, never `kill -9`):
+```bash
+"$HOME/egpu/nvgpu-apple-kext/compute/build/nvgpu-brokerd" >/tmp/nvgpu_broker.log 2>&1 &
+BROKER_PID=$!
+sleep 5
+VK_ICD_FILENAMES="$PWD/build-macos/src/nouveau/vulkan/nouveau_devenv_icd.aarch64.json" vulkaninfo --summary
+kill -TERM "$BROKER_PID" && wait "$BROKER_PID"
+grep "CPUCTL=" /tmp/nvgpu_broker.log
+```
+
+#### Step F: Set Up `win-stack` (Windows Steam / DX11 / DX12 / Vulkan / CUDA)
+1. **Universal Vulkan-Loader:** Ensure a Universal (`arm64` + `x86_64`) Khronos Vulkan-Loader is available for Rosetta 2 `x86_64` processes (e.g., `/usr/local/lib/libvulkan.dylib`).
+2. **Sikarugir Steam wrapper:** Install Sikarugir and Steam at `$HOME/Applications/Sikarugir/Steam.app` (the `sikarugir-rtx5070` launcher is **non-destructive** and never edits the app bundle).
+3. **Populate third-party runtime DLLs** under `win-stack/sikarugir-rtx5070-dlls/` (excluded from git):
+   * `x86_64-windows/`:
+     * **DXVK 3.2.1:** `d3d8.dll`, `d3d9.dll`, `d3d10core.dll`, `d3d11.dll`, `dxgi.dll`
+     * **VKD3D-Proton 3.2:** `d3d12.dll`, `d3d12core.dll`
+     * **DXVK-NVAPI v0.9.3:** `nvapi64.dll`, `nvofapi64.dll`
+     * *(Optional, user-supplied proprietary)* `nvngx.dll`, `_nvngx.dll` (and `nvngx_dlss*.dll`) for real DLSS titles
+   * `i386-windows/`:
+     * **DXVK 3.2.1**, **VKD3D-Proton 3.2**, and **DXVK-NVAPI v0.9.3** (`nvapi.dll`)
+4. **Build and install the zero-TCP Wine 11 builtin CUDA shim + tests:**
+   ```bash
+   cd "$HOME/egpu/win-stack"
+   make shim && make install-shim && make tests
+   ```
+   `make install-shim` installs both:
+   * `sikarugir-rtx5070-dlls/x86_64-windows/nvcuda.dll` (Wine 11 builtin PE, loaded via `nvcuda=b`)
+   * `sikarugir-rtx5070-dlls/x86_64-unix/nvcuda.so` (macOS `x86_64` Unix-callout library linking `@rpath/libnvgpu_compute.dylib` over zero-copy `shm` + `/tmp/nvgpu_rtx5070.sock`)
+
+*(See [`win-stack/README.md`](https://github.com/roman01la/win-stack#readme) for standalone Wine Staging and Rosetta 2 probe details.)*
+
+---
+
+### 4. Running Games & Verification
+
+#### Native macOS ARM64 Vulkan Apps
+Use a self-cleaning broker pattern so `nvgpu-brokerd` shuts down cleanly via `SIGTERM` when the app exits:
+
+```bash
+"$HOME/egpu/nvgpu-apple-kext/compute/build/nvgpu-brokerd" >/tmp/nvgpu_broker.log 2>&1 &
+BROKER_PID=$!
+trap 'kill -TERM "$BROKER_PID" 2>/dev/null; wait "$BROKER_PID" 2>/dev/null || true' EXIT INT TERM
+sleep 5
+
+export VK_ICD_FILENAMES="$HOME/egpu/mesa-nvk-macos/build-macos/src/nouveau/vulkan/nouveau_devenv_icd.aarch64.json"
+export VK_DRIVER_FILES="$VK_ICD_FILENAMES"
+export VK_LOADER_DRIVERS_SELECT="*nouveau*"
+/path/to/native-vulkan-app
+```
+
+#### Windows Steam / DX11 / DX12 / Vulkan / CUDA (via `win-stack`)
+`sikarugir-rtx5070` automatically starts (or reuses) `nvgpu-brokerd`, sets all Wine/Vulkan/DLL overrides without modifying `Steam.app`, waits for `wineserver -w`, and sends a DART-safe `SIGTERM` on exit:
+
+```bash
+cd "$HOME/egpu/win-stack"
+
+# Launch Steam on the RTX 5070
+./sikarugir-rtx5070 --steam
+
+# Launch a specific Steam appid directly
+./sikarugir-rtx5070 --steam-app <appid>
+
+# Verification tests (DX11, DX12, CUDA, NVAPI)
+./sikarugir-rtx5070 tests/dx11_rtx5070_test.exe
+./sikarugir-rtx5070 tests/dx12_rtx5070_test.exe
+./sikarugir-rtx5070 tests/cuda_rtx5070_test.exe
+./sikarugir-rtx5070 dxvk-nvapi/x64/nvapi64-tests.exe
+```
+
+#### Key Environment Variables (`sikarugir-rtx5070`)
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SIKARUGIR_APP` | `$HOME/Applications/Sikarugir/Steam.app` | Path to Sikarugir Steam wrapper |
+| `WINEPREFIX` | `$SIKARUGIR_APP/Contents/SharedSupport/prefix` | Wine prefix directory |
+| `DLL_ROOT` | `./sikarugir-rtx5070-dlls` | Directory holding `x86_64-windows`, `x86_64-unix`, and `i386-windows` overrides |
+| `NVGPU_NO_BAR1` | unset | Set to `1` to disable 256 MB BAR1 WC mapping and fall back to GART |
+| `NVK_EXPERIMENTAL` | `dlss,dlss_backwards_compat` | Comma-separated experimental NVK feature flags |
+| `DXVK_NVAPI_GPU_ARCH` | `GB200` | Architecture reported by DXVK-NVAPI |
+| `DXVK_NVAPI_DRIVER_VERSION` | `57283` | Driver version reported by DXVK-NVAPI |
+
+*(Note: `VK_NV_optical_flow` runs on Blackwell compute; the hardware `OFA0` (`0xCFFA`) engine is exposed as a broker channel. Real DLSS titles require user-supplied proprietary `nvngx.dll` / `_nvngx.dll` / `nvngx_dlss*.dll`.)*
+
+---
+
+### 5. Safe Shutdown, Troubleshooting & Rollback
+
+#### Safe Shutdown Rule (DART Protection)
+* **Never run `kill -9` on `nvgpu-brokerd`.** Always terminate with `SIGTERM` (e.g., `kill -TERM <pid>` or `Ctrl+C` in `sikarugir-rtx5070`) so GSP-RM halts cleanly and DMA mappings are torn down before exit.
+* Verify a clean halt in the broker log:
+  ```bash
+  grep "CPUCTL=" /tmp/nvgpu_broker_sikarugir.log
+  # Expected: GSP RISC-V halted cleanly (CPUCTL=0x000002a0)
+  ```
+
+#### Common Gotchas
+* **Meson fails in `bison` during the `x86_64` Mesa build:** macOS ships an older `/usr/bin/bison`. Put `/opt/homebrew/opt/bison/bin` first in `PATH`, and if `build-macos-x86_64/build.ninja` still references `/usr/bin/bison`, replace it with `/opt/homebrew/opt/bison/bin/bison`.
+* **`bindgen` cannot find `libclang.dylib`:** Export `LIBCLANG_PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib"` and `SDKROOT="$(xcrun --show-sdk-path)"`.
+* **`nvcuda.dll` fails to load or hits the wrong DLL:** Wine builtin (`b`) DLLs (`nvcuda=b`) and their paired `x86_64-unix/nvcuda.so` are loaded from `WINEDLLPATH`. Native (`n`) DLLs (`nvapi,nvapi64,nvofapi64=n`) are loaded from `WINEPATH` (`Z:\...\sikarugir-rtx5070-dlls\x86_64-windows`). `sikarugir-rtx5070` configures both automatically.
+* **DLSS option greyed out or missing:** Proprietary `nvngx.dll`, `_nvngx.dll`, and `nvngx_dlss*.dll` are not distributed here; copy them into `sikarugir-rtx5070-dlls/x86_64-windows/` if you own them.
+
+#### Uninstall & Panic Recovery
+```bash
+# Unload and remove NVGPUDirect.kext
+sudo kmutil unload -b com.local.driver.NVGPUDirect
+sudo rm -rf /Library/Extensions/NVGPUDirect.kext
+sudo kmutil rebuild
+```
+If a kext change ever prevents booting, boot into **Recovery OS → Terminal** and run:
+```bash
+kmutil trigger-panic-medic --volume-root "/Volumes/Macintosh HD"
+```
+See [SETUP.md](SETUP.md) for restoring SIP and Full Security.
+
+---
 
 ## Repository Layout
 
@@ -26,7 +353,7 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `0x10de:0x2f04`, 12
   * **Direct Display (`compute/src/nvgpu_display.c`):** `NV_DISPLAY` HDMI/DisplayPort connector probing and VRAM scanout.
   * **Vulkan KMD Bridge & Multi-Process Broker (`compute/src/nvgpu_vk.c`, `nvgpu_vk_remote.c`, `nvgpu_brokerd.c`):** Backend library (`libnvgpu_compute.dylib`) powering Mesa NVK on macOS, plus a zero-copy `AF_UNIX` + shared-memory GPU broker daemon for concurrent processes.
 * `scripts/` — `verify_kext.sh` (`kmutil` symbol & diagnostics check) and `install_kext.sh`.
-* `SETUP.md` — Step-by-step Apple Silicon Recovery OS, SIP, AuxKC installation, testing, and rollback instructions.
+* `SETUP.md` — Detailed Apple Silicon Recovery OS, SIP, AuxKC installation, testing, and rollback instructions.
 
 ## Firmware Notice
 
