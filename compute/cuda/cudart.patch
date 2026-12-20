@@ -1,0 +1,132 @@
+--- cudart.c
++++ cudart.c
+@@ -3,2 +3,3 @@
+ #include <stdio.h>
++#include <pthread.h>
+ #include <ctype.h>
+@@ -9,2 +10,4 @@
+ #include "tinynv.h"
++extern int nvgpu_copy_kind(const void *, const void *);
++extern int nvgpu_threads_per_sm(void);
+ #include "hostpool.h"
+@@ -42,3 +45,3 @@
+
+-static tinynv_device_t g_dev; static tinynv_stream_t g_default_stream; static int g_init;
++static tinynv_device_t g_dev; static tinynv_stream_t g_default_stream; static pthread_once_t init_once=PTHREAD_ONCE_INIT;
+ static int stats_on(void); static void stats_dump(void);
+@@ -46,3 +49,3 @@
+ // hash on the stub address rather than a linear table; it grows by doubling.
+-typedef struct { const void* hostfun; tinynv_kernel_t k; const char* name; } func_t;
++typedef struct { const void* hostfun; tinynv_kernel_t k; const char* name; void **owner; } func_t;
+ static func_t* g_funcs; static size_t g_fcap, g_nfuncs;
+@@ -54,3 +57,3 @@
+     free(g_funcs); g_funcs=nf; g_fcap=ncap; }
+-  func_t* f=flookup(p); if (f){ f->k=k; return; }
++  func_t* f=flookup(p); if (f){ f->k=k; free((void*)f->name); f->name=name; return; }
+   size_t i=fslot(p,g_fcap); while (g_funcs[i].hostfun) i=(i+1)&(g_fcap-1); g_funcs[i].hostfun=p; g_funcs[i].k=k; g_funcs[i].name=name; g_nfuncs++;
+@@ -58,5 +61,5 @@
+ // classic-ABI launch state (globals for the scaffold; real impl = thread-local)
+-static dim3 g_grid, g_block; static size_t g_shmem; static tinynv_stream_t g_stream;
+-static unsigned char g_params[4096]; static size_t g_params_len;
+-static cudaError_t g_lasterr = cudaSuccess;
++static _Thread_local dim3 g_grid, g_block; static _Thread_local size_t g_shmem; static _Thread_local tinynv_stream_t g_stream;
++static _Thread_local unsigned char g_params[4096]; static _Thread_local size_t g_params_len;
++static _Thread_local cudaError_t g_lasterr = cudaSuccess;
+
+@@ -65,5 +68,3 @@
+ static int g_nodev;
+-static void ensure_init(void){
+-  if (g_init) return;
+-  g_init=1;
++static void init_device(void){
+   if (tinynv_init()!=TINYNV_OK || tinynv_device_get(&g_dev,0)!=TINYNV_OK || tinynv_stream_create(g_dev,&g_default_stream)!=TINYNV_OK){
+@@ -71,15 +72,2 @@
+   tinycudart_hostpool_init(g_dev);
+-  // Lend the driver a copy kernel for downloads (libtinycudart/copy1d.cu): a download served by a kernel on the compute
+-  // engine has no copy-engine handoff at the token boundary. Registration alone changes nothing; the driver takes the
+-  // path only under TINYNV_DOWNLOAD_VIA_COMPUTE=1 and names it at start-up. A refusal is loud and leaves the copy engine.
+-  { extern unsigned char copy1d_cubin[]; extern unsigned int copy1d_cubin_len; tinynv_module_t mod=NULL; tinynv_kernel_t k=NULL; tinynv_status_t r;
+-    if ((r=tinynv_module_load(g_dev,copy1d_cubin,copy1d_cubin_len,&mod))!=TINYNV_OK || (r=tinynv_get_kernel(mod,"tinycudart_copy1d",&k))!=TINYNV_OK ||
+-        (r=tinynv_set_download_kernel(g_dev,k,256,16))!=TINYNV_OK)
+-      fprintf(stderr,"[tinycudart] the download kernel was not registered (%s): downloads stay on the copy engine\n", tinynv_last_error()); }
+-  // And the keep-alive kernel (libtinycudart/keepalive.cu): one warp polling a host flag, launched by the driver after a
+-  // synchronisation under TINYNV_KEEPALIVE=1 so the compute engine stays scheduled across a token boundary.
+-  { extern unsigned char keepalive_cubin[]; extern unsigned int keepalive_cubin_len; tinynv_module_t mod=NULL; tinynv_kernel_t k=NULL; tinynv_status_t r;
+-    if ((r=tinynv_module_load(g_dev,keepalive_cubin,keepalive_cubin_len,&mod))!=TINYNV_OK || (r=tinynv_get_kernel(mod,"tinynv_keepalive",&k))!=TINYNV_OK ||
+-        (r=tinynv_set_keepalive_kernel(g_dev,k))!=TINYNV_OK)
+-      fprintf(stderr,"[tinycudart] the keep-alive kernel was not registered (%s): TINYNV_KEEPALIVE would do nothing\n", tinynv_last_error()); }
+   fprintf(stderr,"[tinycudart] libtinynv build %s\n", tinynv_build_id());  // a stale binary announces itself (B's 4892427)
+@@ -87,2 +75,3 @@
+ }
++static void ensure_init(void){ pthread_once(&init_once,init_device); }
+ // accessors for the sibling libraries (libtinycublas)
+@@ -99,3 +88,3 @@
+ static int g_modules, g_kernels_total, g_resolved_total, g_renamed_total, g_matched_total;
+-static fatbin_handle_t** g_handles; static int g_nhandles, g_hcap;
++
+ // every driver failure is reported with the driver's own words, since ggml only ever sees "CUDA error"
+@@ -125,4 +114,10 @@
+   for (size_t i=0;i<g_nkstats;i++) if (g_kstats[i].name==name){ g_kstats[i].launches++; return; }
+-  if (g_nkstats==g_kcap){ g_kcap=g_kcap?g_kcap*2:256; g_kstats=realloc(g_kstats,g_kcap*sizeof(*g_kstats)); }
+-  g_kstats[g_nkstats].name=name; g_kstats[g_nkstats].launches=1; g_nkstats++; }
++  if (g_nkstats==g_kcap){
++    size_t cap=g_kcap?g_kcap*2:256;
++    kstat_t *next=realloc(g_kstats,cap*sizeof(*next));
++    if (!next) return;
++    g_kstats=next; g_kcap=cap;
++  }
++  g_kstats[g_nkstats++]=(kstat_t){.name=name, .launches=1, .ns=0};
++}
+ // Wall time around tinynv_launch, per kernel. Under TINYNV_SYNC=1 TINYNV_CHAIN_DEPTH=1 every launch is waited on before
+@@ -181,4 +176,2 @@
+   h->canon=calloc((size_t)h->nnames,sizeof(char*)); for (int i=0;i<h->nnames;i++) h->canon[i]=canon(h->names[i]);
+-  if (g_nhandles==g_hcap){ g_hcap=g_hcap?g_hcap*2:256; g_handles=realloc(g_handles,(size_t)g_hcap*sizeof(*g_handles)); }
+-  g_handles[g_nhandles++]=h;
+   return (void**)h;
+@@ -192,3 +185,13 @@
+ }
+-void __cudaUnregisterFatBinary(void** hh){ fatbin_handle_t* h=(fatbin_handle_t*)hh; if (!h) return; if (h->mod) tinynv_module_unload(h->mod); h->mod=NULL; free(h); }
++void __cudaUnregisterFatBinary(void** hh){
++  fatbin_handle_t* h=(fatbin_handle_t*)hh;
++  if (!h) return;
++  for (size_t i=0; i<g_fcap; ++i) if (g_funcs[i].owner==hh) {
++    g_funcs[i].k=NULL;
++    g_funcs[i].owner=NULL;
++  }
++  if (h->mod) tinynv_module_unload(h->mod);
++  for (int i=0; i<h->nnames; ++i) { free(h->canon[i]); free(h->names[i]); }
++  free(h->canon); free(h->names); free(h);
++}
+ void __cudaRegisterFunction(void** hh,const char* hostFun,char* devFun,const char* name,int tl,void* a,void* b,void* c,void* d,int* e){
+@@ -212,3 +215,3 @@
+   if (!k && !quiet()) fprintf(stderr,"[tinycudart] kernel '%s' not in its module (fails only if launched)\n",name);
+-  finsert(hostFun,k,strdup(name));
++  finsert(hostFun,k,strdup(name)); flookup(hostFun)->owner=hh;
+ }
+@@ -221,3 +224,3 @@
+ cudaError_t cudaSetupArgument(const void* arg, size_t size, size_t offset){
+-  if (offset+size<=sizeof(g_params)){ memcpy(g_params+offset,arg,size); if (offset+size>g_params_len) g_params_len=offset+size; }
++  if (arg && offset<=sizeof(g_params) && size<=sizeof(g_params)-offset){ memcpy(g_params+offset,arg,size); if (offset+size>g_params_len) g_params_len=offset+size; } else return g_lasterr=cudaErrorInvalidValue;
+   return cudaSuccess;
+@@ -249,2 +252,3 @@
+   tinynv_status_t s=TINYNV_ERR_INVALID;
++  if (kind==cudaMemcpyDefault) kind=nvgpu_copy_kind(dst,src);
+   if (kind==cudaMemcpyHostToDevice) s=tinynv_memcpy_htod(g_default_stream,(tinynv_devptr_t)dst,src,n);
+@@ -252,4 +256,4 @@
+   else if (kind==cudaMemcpyDeviceToDevice) s=tinynv_memcpy_dtod(g_default_stream,(tinynv_devptr_t)dst,(tinynv_devptr_t)src,n);
+-  else { memcpy(dst,src,n); s=TINYNV_OK; }
+-  if (s==TINYNV_OK) tinynv_stream_sync(g_default_stream);
++  else if (kind==cudaMemcpyHostToHost) { memmove(dst,src,n); s=TINYNV_OK; }
++  if (s==TINYNV_OK) s=tinynv_stream_sync(g_default_stream);
+   return g_lasterr=(s==TINYNV_OK?cudaSuccess:cudaErrorUnknown);
+@@ -263,3 +267,4 @@
+ }
+-cudaError_t cudaSetDevice(int d){(void)d;return cudaSuccess;} cudaError_t cudaGetDevice(int* d){*d=0;return cudaSuccess;}
++cudaError_t cudaSetDevice(int d){ensure_init(); return g_lasterr=(d || !g_dev ? 10 : cudaSuccess);}
++cudaError_t cudaGetDevice(int* d){ensure_init(); if(!d || !g_dev) return g_lasterr=cudaErrorInvalidValue; *d=0; return cudaSuccess;}
+ cudaError_t cudaGetDeviceCount(int* n){
+@@ -276,3 +281,3 @@
+ cudaError_t cudaHostAlloc(void** p, size_t n, unsigned flags){ (void)flags; return cudaMallocHost(p,n); } // Mapped is accepted; GetDevicePointer says no
+-cudaError_t cudaFreeHost(void* p){ ensure_init(); return g_lasterr=(tinycudart_host_free(p)==0?cudaSuccess:cudaErrorInvalidValue); }
++cudaError_t cudaFreeHost(void* p){ ensure_init(); if(tinynv_stream_sync(g_default_stream)) return g_lasterr=cudaErrorUnknown; return g_lasterr=(tinycudart_host_free(p)==0?cudaSuccess:cudaErrorInvalidValue); }
+ cudaError_t cudaHostRegister(void* p, size_t n, unsigned flags){ (void)p;(void)n;(void)flags; return g_lasterr=cudaErrorNotSupported; } // ggml falls back to unpinned

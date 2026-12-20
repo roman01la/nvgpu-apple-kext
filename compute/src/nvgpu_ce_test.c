@@ -317,7 +317,8 @@ cleanup:
     nvgpu_rm_free_objects(&rm);
 
 shutdown:
-    nvgpu_gsp_shutdown(&gsp);
+    if (nvgpu_gsp_shutdown(&gsp) != 0) exit_rc = 1;
+    if (!client->conn) return 1;
     nvgpu_rm_free_dma(&rm);
     if (host_src.mapped_ptr || host_src.info.size) nvgpu_dma_free(client, &host_src);
     if (host_dst.mapped_ptr || host_dst.info.size) nvgpu_dma_free(client, &host_dst);

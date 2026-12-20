@@ -4,7 +4,7 @@ compute/benchmarks/bench_media_codecs.py
 
 Verification & benchmark suite for Blackwell (RTX 5070) hardware media codecs:
   - Baseline JPEG Encoder (Blackwell sm_120 GPU FDCT+Quant + NVJPEG0 HW struct)
-  - 6th-Gen NVDEC0 (0xCFB0, app_id=0xA) Hardware AV1 Decoder + OBU/IVF parser
+  - 6th-Gen NVDEC0 (0xCFB0, app_id=0x12, codec=0xA) Hardware AV1 Decoder + OBU/IVF parser
   - 9th-Gen NVENC0 (0xCFB7, app_id=1/3/7) Hardware H.264 / HEVC / AV1 Encoders
 
 Modes:
@@ -34,6 +34,8 @@ if _ROOT not in sys.path:
 
 from compute.video_codecs import (
     AV1BitReader,
+    NvencEngineError,
+    _av1_picture_payload,
     _AV1_INTER_FRAME,
     _AV1_KEY_FRAME,
     _AV1_OBU_FRAME,
@@ -60,6 +62,8 @@ from compute.video_codecs import (
     encode_hevc_sps,
     encode_hevc_vps,
     nvdec_decode_av1_sequence,
+    nvdec_decode_h264_sequence,
+    nvdec_decode_hevc_sequence,
     nvenc_encode_av1_sequence,
     nvenc_encode_h264_sequence,
     nvenc_encode_hevc_sequence,
@@ -102,9 +106,10 @@ def _gen_svtav1_ivf(w: int, h: int, frames: int = 6, tile_cols: int = 0, tile_ro
         "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate=30:duration={dur}",
         "-c:v", "libsvtav1", "-pix_fmt", "yuv420p",
     ]
-    if tile_cols or tile_rows:
-        cmd += ["-svtav1-params", f"tile-columns={tile_cols}:tile-rows={tile_rows}"]
-    cmd += ["-f", "ivf", "pipe:1"]
+    # The NVDEC baseline excludes intra-block copy. Keep explicit rejection
+    # in the decoder for other streams and encoders that ignore this switch.
+    cmd += ["-svtav1-params", f"scm=0:tile-columns={tile_cols}:tile-rows={tile_rows}"]
+    cmd += ["-frames:v", str(frames), "-f", "ivf", "pipe:1"]
     proc = subprocess.run(cmd, capture_output=True)
     assert proc.returncode == 0, f"ffmpeg libsvtav1 failed: {proc.stderr.decode()}"
     return proc.stdout
@@ -112,14 +117,17 @@ def _gen_svtav1_ivf(w: int, h: int, frames: int = 6, tile_cols: int = 0, tile_ro
 
 def _decode_ffmpeg_yuv420(stream: bytes, fmt: str, w: int, h: int) -> list[tuple[np.ndarray, np.ndarray, np.ndarray]]:
     proc = subprocess.run(
-        ["ffmpeg", "-v", "error", "-f", fmt, "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"],
+        ["ffmpeg", "-v", "error", "-xerror", "-f", fmt, "-i", "pipe:0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"],
         input=stream, capture_output=True,
     )
-    assert proc.returncode == 0, f"ffmpeg decode ({fmt}) failed: {proc.stderr.decode()}"
+    if proc.returncode:
+        raise RuntimeError(f"ffmpeg decode ({fmt}) failed: {proc.stderr.decode()}")
     raw = np.frombuffer(proc.stdout, dtype=np.uint8)
     y_sz = w * h
     c_sz = (w // 2) * (h // 2)
     f_sz = y_sz + 2 * c_sz
+    if not len(raw) or len(raw) % f_sz:
+        raise ValueError(f"ffmpeg returned {len(raw)} bytes for {w}x{h} YUV420")
     out = []
     for off in range(0, len(raw) - f_sz + 1, f_sz):
         y = raw[off : off + y_sz].reshape(h, w).copy()
@@ -127,6 +135,29 @@ def _decode_ffmpeg_yuv420(stream: bytes, fmt: str, w: int, h: int) -> list[tuple
         v = raw[off + y_sz + c_sz : off + f_sz].reshape(h // 2, w // 2).copy()
         out.append((y, u, v))
     return out
+
+
+def _verify_frames(codec, expected, decoded, *, min_psnr=None):
+    """Exact NVDEC comparison or minimum per-plane lossy encode quality."""
+    if not expected or len(expected) != len(decoded):
+        raise ValueError(f"{codec}: expected {len(expected)} frames, got {len(decoded)}")
+    worst = float("inf")
+    for i, (ref, got) in enumerate(zip(expected, decoded)):
+        if len(ref) != 3 or len(got) != 3:
+            raise ValueError(f"{codec} frame {i}: incomplete YUV data")
+        for channel, a, b in zip("YUV", ref, got):
+            if a.shape != b.shape or a.dtype != b.dtype or not a.size:
+                raise ValueError(f"{codec} frame {i} {channel}: invalid layout")
+            if min_psnr is None:
+                if not np.array_equal(a, b):
+                    error = np.abs(a.astype(np.int32) - b.astype(np.int32))
+                    raise ValueError(f"{codec} frame {i} {channel}: max error {error.max()}")
+            else:
+                score = _psnr(a, b)
+                if not score >= min_psnr:
+                    raise ValueError(f"{codec} frame {i} {channel}: PSNR {score:.2f} < {min_psnr} dB")
+                worst = min(worst, score)
+    return worst
 
 
 def run_cpu_tests() -> None:
@@ -188,13 +219,19 @@ def run_cpu_tests() -> None:
                     if fh.get("show_existing_frame"):
                         shown_cnt += 1
                         continue
+                    assert not fh["allow_intrabc"], "Unexpected intrabc in baseline AV1 fixture"
                     br.byte_align()
                     tg = br.byte_pos()
                     spans = parse_av1_tile_group(o["payload"][tg:], o["payload_offset"] + tg, fh)
                     assert len(spans) == fh["tile_cols"] * fh["tile_rows"]
                     max_tiles = max(max_tiles, len(spans))
-                    pic = build_av1_pic_setup(seq, fh, len(unit), decoded_cnt & 15, refs, flt)
-                    ti_b, ts_b = build_av1_tile_buffers(fh, spans)
+                    payload, offsets = _av1_picture_payload(unit, spans)
+                    for (a, b), (x, y) in zip(spans, offsets):
+                        assert payload[x:y] == unit[a:b]
+                    pic = build_av1_pic_setup(seq, fh, len(payload), decoded_cnt & 15, refs, flt)
+                    assert struct.unpack_from("<I", pic, 80)[0] == len(payload)
+                    assert bool(pic[95] & 8) == (len(spans) > 1)
+                    ti_b, ts_b = build_av1_tile_buffers(fh, offsets)
                     gm_b = build_av1_global_motion_buf(fh)
                     assert len(pic) == 572 and len(ti_b) == 1024 and len(ts_b) == 4096 and len(gm_b) == 256
                     for r_i in range(8):
@@ -203,6 +240,7 @@ def run_cpu_tests() -> None:
                     decoded_cnt += 1
                     if fh["show_frame"]:
                         shown_cnt += 1
+        assert max_tiles == (1 << (tc + tr)), f"Unexpected grid: {max_tiles} tiles"
         assert decoded_cnt >= 4 and shown_cnt == 6, f"Unexpected AV1 frame counts: decoded={decoded_cnt}, shown={shown_cnt}"
         print(f"  [PASS] AV1 SVT-AV1 ({label}): parsed {decoded_cnt} coded / {shown_cnt} shown frames, "
               f"max_tiles={max_tiles}, nvdec_av1_pic_s=572B")
@@ -253,20 +291,57 @@ def run_cpu_tests() -> None:
     print("=== ALL CPU-ONLY MEDIA CODEC CHECKS PASSED ===")
 
 
-def run_live_tests() -> None:
+def _gen_inter_stream(fmt):
+    """Generate a progressive I/P stream with two reference pictures."""
+    frames = [_make_test_yuv420(256, 256, i) for i in range(5)]
+    raw = b"".join(plane.tobytes() for frame in frames for plane in frame)
+    if fmt == "hevc":
+        opt = ["-c:v", "libx265", "-x265-params",
+               "log-level=error:bframes=0:ref=2:scenecut=0:no-wpp=1:qp=22:slices=1:no-weightp=1:no-open-gop=1"]
+    else:
+        opt = ["-c:v", "libx264", "-profile:v", "main", "-qp", "20", "-x264-params",
+               "cabac=1:weightp=0:bframes=0:ref=2:slices=1:aud=0:scenecut=0"]
+    proc = subprocess.run(["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "yuv420p",
+                           "-s", "256x256", "-r", "30", "-i", "pipe:0", *opt, "-f", fmt, "pipe:1"],
+                          input=raw, capture_output=True, check=True)
+    return proc.stdout
+
+
+_CASES = ("jpeg", "h264", "hevc", "av1", "av1tiles", "enc-av1", "enc-h264", "enc-hevc")
+
+
+def _run_media_cases(cases, selected=None):
+    """Run each engine test independently, then fail the process on any error."""
+    failures = []
+    encoder_failed = False
+    for key, (label, ready, test) in zip(_CASES, cases, strict=True):
+        if selected and key != selected:
+            continue
+        if key.startswith("enc-") and encoder_failed:
+            print(f"  [SKIP] {label}: encoder faulted, retry separately with --live --case {key}",
+                  file=sys.stderr, flush=True)
+            continue
+        try:
+            if not ready:
+                raise RuntimeError("engine unavailable")
+            test()
+        except Exception as exc:
+            if isinstance(exc, NvencEngineError):
+                encoder_failed = True
+            failures.append(f"{label}: {type(exc).__name__}: {exc}")
+            print(f"  [FAIL] {failures[-1]}", file=sys.stderr, flush=True)
+    if failures:
+        raise RuntimeError("Media verification failed: " + " | ".join(failures))
+
+
+def run_live_tests(selected=None) -> None:
     from compute.kernels import build_nvdec_kbl_unswizzle_kernel
     from compute.nvgpu_compute import Device
 
     print("=== [LIVE RTX 5070] Blackwell Hardware Media Codecs Suite ===")
-    with Device() as dev:
-        caps = dev.video_init()
-        assert caps.nvdec_ready and caps.nvenc_ready and caps.nvjpg_ready, (
-            f"Video engines not ready: nvdec={caps.nvdec_ready} nvenc={caps.nvenc_ready} nvjpg={caps.nvjpg_ready}"
-        )
-        k_kbl2 = dev.load_kernel(build_nvdec_kbl_unswizzle_kernel(gob_layout="kbl_16bx2"))
-        k_fdct = dev.load_kernel(build_jpeg_fdct_quant_kernel())
 
-        # 1. GPU Blackwell sm_120 JPEG Encode -> Hardware NVJPEG0 (0xCFD1) Decode
+    def jpeg():
+        k_fdct = dev.load_kernel(build_jpeg_fdct_quant_kernel())
         y, u, v = _make_test_yuv420(256, 144)
         j_enc = nvjpg_encode_jpeg(dev, y, u, v, quality=92, k_fdct=k_fdct, mode="gpu")
         j_dec = nvjpg_decode_jpeg(dev, j_enc.data)
@@ -277,51 +352,80 @@ def run_live_tests() -> None:
         print(f"  [PASS] GPU JPEG Encode ({j_enc.gpu_us:.1f} us, {len(j_enc.data)} B) -> "
               f"NVJPEG0 Decode ({j_dec.gpu_us:.1f} us) | PSNR Y={py:.2f} U={pu:.2f} V={pv:.2f} dB")
 
-        # 2. 6th-Gen NVDEC0 (0xCFB0, app_id=0x12 ID_AVD) Hardware AV1 Decode vs ffmpeg (libdav1d)
-        ivf_bytes = _gen_svtav1_ivf(256, 144, frames=4)
-        ref_frames = _decode_ffmpeg_yuv420(ivf_bytes, "ivf", 256, 144)
-        try:
-            av1_frames = nvdec_decode_av1_sequence(dev, ivf_bytes, k_kbl2)
-            assert len(av1_frames) == len(ref_frames), f"Frame count mismatch: {len(av1_frames)} vs {len(ref_frames)}"
-            max_y = max(int(np.max(np.abs(a.y.astype(int) - r[0].astype(int)))) for a, r in zip(av1_frames, ref_frames))
-            max_u = max(int(np.max(np.abs(a.u.astype(int) - r[1].astype(int)))) for a, r in zip(av1_frames, ref_frames))
-            max_v = max(int(np.max(np.abs(a.v.astype(int) - r[2].astype(int)))) for a, r in zip(av1_frames, ref_frames))
-            avg_us = float(np.mean([f.gpu_us for f in av1_frames if f.gpu_us > 0]))
-            print(f"  [{'PASS' if max_y == 0 and max_u == 0 and max_v == 0 else 'WARN'}] "
-                  f"NVDEC0 AV1 Decode ({len(av1_frames)} frames, avg {avg_us:.1f} us/frame) | "
-                  f"max_err vs libdav1d: Y={max_y} U={max_u} V={max_v}")
-        except Exception as exc:
-            print(f"  [INFO] NVDEC0 AV1 probe returned: {exc}")
+    kernels = {}
 
-        # 3. 9th-Gen NVENC0 (0xCFB7) AV1 / H.264 / HEVC Hardware Encode Probes
+    def unswizzle(layout):
+        if layout not in kernels:
+            kernel = build_nvdec_kbl_unswizzle_kernel(gob_layout=layout)
+            kernels[layout] = dev.load_kernel(kernel)
+        return kernels[layout]
+
+    def decode_inter(fmt):
+        stream = _gen_inter_stream(fmt)
+        ref = _decode_ffmpeg_yuv420(stream, fmt, 256, 256)
+        if len(ref) != 5:
+            raise ValueError(f"{fmt} reference: expected 5 frames, got {len(ref)}")
+        if fmt == "h264":
+            frames = nvdec_decode_h264_sequence(dev, stream, unswizzle("kbl_16bx1"), unswizzle("kbl_16bx2_h264c"), max_refs=2)
+        else:
+            frames = nvdec_decode_hevc_sequence(dev, stream, unswizzle("kbl_16bx2"), max_refs=2)
+        _verify_frames(fmt, ref, [(a.y, a.u, a.v) for a in frames])
+        print(f"  [PASS] NVDEC {fmt}: all {len(ref)} YUV frames exact")
+
+    def decode_av1(grid):
+        ivf_bytes = _gen_svtav1_ivf(256, 144, frames=4, tile_cols=grid, tile_rows=grid)
+        ref = _decode_ffmpeg_yuv420(ivf_bytes, "ivf", 256, 144)
+        if len(ref) != 4:
+            raise ValueError(f"AV1 reference: expected 4 frames, got {len(ref)}")
+        frames = nvdec_decode_av1_sequence(dev, ivf_bytes, unswizzle("kbl_16bx2"))
+        _verify_frames("NVDEC AV1", ref, [(a.y, a.u, a.v) for a in frames])
+        print(f"  [PASS] NVDEC AV1 {1 << grid}x{1 << grid} tiles: all {len(ref)} YUV frames exact")
+
+    def encode(name, fn, fmt, **options):
         frames_in = [_make_test_yuv420(256, 144, fi) for fi in range(3)]
-        for name, fn, fmt in (
-            ("AV1", lambda: nvenc_encode_av1_sequence(dev, frames_in, qindex=100), "ivf"),
-            ("H.264", lambda: nvenc_encode_h264_sequence(dev, frames_in, qp=26), "h264"),
-            ("HEVC", lambda: nvenc_encode_hevc_sequence(dev, frames_in, qp=26), "hevc"),
+        seq_res = fn(dev, frames_in, **options)
+        if len(seq_res.frames) != len(frames_in) or not seq_res.bitstream or any(
+            not frame.data for frame in seq_res.frames
         ):
-            try:
-                seq_res = fn()
-                dec = _decode_ffmpeg_yuv420(seq_res.bitstream, fmt, 256, 144)
-                py_e = _psnr(frames_in[0][0], dec[0][0]) if dec else 0.0
-                avg_e = float(np.mean([f.gpu_us for f in seq_res.frames]))
-                print(f"  [PASS] NVENC0 {name} Encode ({len(seq_res.frames)} frames, {len(seq_res.bitstream)} B, "
-                      f"avg {avg_e:.1f} us/frame) | ffmpeg decode PSNR={py_e:.2f} dB")
-            except Exception as exc:
-                print(f"  [INFO] NVENC0 {name} probe returned: {exc}")
+            raise ValueError(f"NVENC {name}: incomplete output")
+        dec = _decode_ffmpeg_yuv420(seq_res.bitstream, fmt, 256, 144)
+        # Conservative smoke-test floor for these generated frames at the fixed QPs above.
+        worst = _verify_frames(name, frames_in, dec, min_psnr=28.0)
+        avg_e = float(np.mean([f.gpu_us for f in seq_res.frames]))
+        print(f"  [PASS] NVENC0 {name} Encode ({len(seq_res.frames)} frames, {len(seq_res.bitstream)} B, "
+              f"avg {avg_e:.1f} us/frame) | worst YUV PSNR={worst:.2f} dB")
+
+    # Leave the device context even if initialization or a case fails.
+    with Device() as dev:
+        caps = dev.video_init()
+        _run_media_cases([
+            ("NVJPEG", caps.nvjpg_ready, jpeg),
+            ("NVDEC H.264", caps.nvdec_ready, lambda: decode_inter("h264")),
+            ("NVDEC HEVC", caps.nvdec_ready, lambda: decode_inter("hevc")),
+            ("NVDEC AV1 1x1", caps.nvdec_ready, lambda: decode_av1(0)),
+            ("NVDEC AV1 2x2", caps.nvdec_ready, lambda: decode_av1(1)),
+            ("NVENC AV1", caps.nvenc_ready, lambda: encode("AV1", nvenc_encode_av1_sequence, "ivf", qindex=100)),
+            ("NVENC H.264", caps.nvenc_ready, lambda: encode("H.264", nvenc_encode_h264_sequence, "h264", qp=26)),
+            ("NVENC HEVC", caps.nvenc_ready, lambda: encode("HEVC", nvenc_encode_hevc_sequence, "hevc", qp=26)),
+        ], selected)
 
 
 def main() -> None:
+    if not __debug__:
+        raise RuntimeError("Run without python -O so all codec assertions are checked")
     ap = argparse.ArgumentParser(description="Blackwell (RTX 5070) media codec verification suite")
     ap.add_argument("--cpu-only", action="store_true", help="Run clash-free CPU-only verification")
     ap.add_argument("--live", action="store_true", help="Run live RTX 5070 hardware tests")
+    ap.add_argument("--case", choices=_CASES, help="Run only this live case (requires --live)")
     args = ap.parse_args()
+    if args.case and not args.live:
+        ap.error("--case requires --live")
     if not args.cpu_only and not args.live:
         args.cpu_only = True
     if args.cpu_only:
         run_cpu_tests()
     if args.live:
-        run_live_tests()
+        run_live_tests(args.case)
 
 
 if __name__ == "__main__":

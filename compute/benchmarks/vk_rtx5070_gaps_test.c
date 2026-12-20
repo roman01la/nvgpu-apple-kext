@@ -2,8 +2,8 @@
  * vk_rtx5070_gaps_test.c
  *
  * Live RTX 5070 hardware verification suite for:
- *   1. 256 MB Write-Combining BAR1 Direct VRAM (DEVICE_LOCAL | HOST_VISIBLE)
- *   2. GDDR7 Color Compression (has_compression=true) correctness + fill-rate
+ *   1. Host-visible coherent device-local memory (DEVICE_LOCAL | HOST_VISIBLE)
+ *   2. Tiled color clear/readback correctness + fill-rate
  *   3. Vulkan Video H.264 Decode on 6th-Gen NVDEC0 (0xCFB0)
  *   4. Multi-Process GPU Sharing (nvgpu-brokerd) + Cross-Process VK_KHR_external_memory_fd
  *      + SIGKILL Client Crash Isolation (--multiprocess)
@@ -21,7 +21,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <vulkan/vulkan.h>
+#include "vk_rtx5070_test.h"
 
 static const char *g_self_exe = NULL;
 
@@ -70,32 +70,14 @@ static int find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t ty
 static int pick_rtx5070(VkInstance inst, VkPhysicalDevice *out_pd,
                         VkPhysicalDeviceMemoryProperties *out_mp,
                         uint32_t *out_gfx_qf, uint32_t *out_vdec_qf) {
-    uint32_t count = 0;
-    VK_CHECK(vkEnumeratePhysicalDevices(inst, &count, NULL));
-    if (count == 0) return -1;
-    VkPhysicalDevice *pds = (VkPhysicalDevice *)calloc(count, sizeof(*pds));
-    VK_CHECK(vkEnumeratePhysicalDevices(inst, &count, pds));
-
-    VkPhysicalDevice chosen = VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < count; i++) {
-        VkPhysicalDeviceProperties props;
-        vkGetPhysicalDeviceProperties(pds[i], &props);
-        if (props.vendorID == 0x10de) {
-            chosen = pds[i];
-            break;
-        }
-    }
-    free(pds);
-    if (chosen == VK_NULL_HANDLE) {
-        fprintf(stderr, "RTX 5070 (vendor 0x10de) not found!\n");
-        return -1;
-    }
+    VkPhysicalDevice chosen = rtx_select(inst);
     *out_pd = chosen;
     vkGetPhysicalDeviceMemoryProperties(chosen, out_mp);
 
     uint32_t qfc = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qfc, NULL);
     VkQueueFamilyProperties *qfs = (VkQueueFamilyProperties *)calloc(qfc, sizeof(*qfs));
+    if (!qfs) return -1;
     vkGetPhysicalDeviceQueueFamilyProperties(chosen, &qfc, qfs);
     *out_gfx_qf = UINT32_MAX;
     *out_vdec_qf = UINT32_MAX;
@@ -114,7 +96,7 @@ static int pick_rtx5070(VkInstance inst, VkPhysicalDevice *out_pd,
     return (*out_gfx_qf != UINT32_MAX) ? 0 : -1;
 }
 
-/* Helper: run fma.comp.spv on three buffers A, B, C (C[i] = A[i] * 2.5 + B[i]) */
+/* Helper: run fma.comp.spv on three buffers A, B, C (C[i] = A[i] * B[i] + i * 0.125) */
 static int run_fma_compute(VkDevice dev, VkQueue q, VkCommandPool pool,
                            const char *shader_dir,
                            VkBuffer bufA, VkBuffer bufB, VkBuffer bufC, uint32_t n) {
@@ -222,6 +204,12 @@ static int run_fma_compute(VkDevice dev, VkQueue q, VkCommandPool pool,
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
     vkCmdDispatch(cb, (n + 255) / 256, 1, 1);
+    VkMemoryBarrier host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &host, 0, NULL, 0, NULL);
     VK_CHECK(vkEndCommandBuffer(cb));
 
     VkSubmitInfo si = {
@@ -242,12 +230,12 @@ static int run_fma_compute(VkDevice dev, VkQueue q, VkCommandPool pool,
 }
 
 /* =========================================================================
- * TEST 1: 256 MB Write-Combining BAR1 Direct VRAM (DEVICE_LOCAL | HOST_VISIBLE)
+ * TEST 1: Host-visible coherent device-local memory (DEVICE_LOCAL | HOST_VISIBLE)
  * ========================================================================= */
 static int test_bar1_vram(VkDevice dev, VkQueue q, VkCommandPool pool,
                           const VkPhysicalDeviceMemoryProperties *mp,
                           const char *shader_dir) {
-    printf("\n--- [1/3] 256 MB Write-Combining BAR1 Direct VRAM (DEVICE_LOCAL|HOST_VISIBLE) ---\n");
+    printf("\n--- [1/3] Host-visible coherent device-local memory (DEVICE_LOCAL|HOST_VISIBLE) ---\n");
     const uint32_t N = 65536; /* 256 KB per buffer; also test a 4 MB WC burst */
     const VkDeviceSize sz = (VkDeviceSize)N * sizeof(float);
 
@@ -265,7 +253,7 @@ static int test_bar1_vram(VkDevice dev, VkQueue q, VkCommandPool pool,
         VkMemoryRequirements mr;
         vkGetBufferMemoryRequirements(dev, bufs[i], &mr);
         int mt = find_mem_type(mp, mr.memoryTypeBits,
-                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT,
+                               VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                                0);
         if (mt < 0) {
             fprintf(stderr, "  FAIL: No DEVICE_LOCAL | HOST_VISIBLE BAR1 memory type!\n");
@@ -302,7 +290,7 @@ static int test_bar1_vram(VkDevice dev, VkQueue q, VkCommandPool pool,
         float expected = a * b + (float)i * 0.125f;
         float err = fabsf(ptrs[2][i] - expected);
         if (err > max_err) max_err = err;
-        if (err > 1e-2f) errors++;
+        if (!isfinite(err) || err > 1e-2f) errors++;
     }
 
     /* 4 MB BAR1 WC write bandwidth microbench */
@@ -315,7 +303,8 @@ static int test_bar1_vram(VkDevice dev, VkQueue q, VkCommandPool pool,
     VkMemoryRequirements bw_mr;
     vkGetBufferMemoryRequirements(dev, bw_buf, &bw_mr);
     int mt = find_mem_type(mp, bw_mr.memoryTypeBits,
-                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0);
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    if (mt < 0) return -1;
     VkMemoryAllocateInfo bw_mai = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .allocationSize = bw_mr.size,
@@ -326,6 +315,7 @@ static int test_bar1_vram(VkDevice dev, VkQueue q, VkCommandPool pool,
     void *bw_ptr = NULL;
     VK_CHECK(vkMapMemory(dev, bw_mem, 0, bw_sz, 0, &bw_ptr));
     void *src_buf = malloc(bw_sz);
+    if (!src_buf) return -1;
     memset(src_buf, 0x5A, bw_sz);
     double w0 = now_ms();
     for (int it = 0; it < 16; it++) memcpy(bw_ptr, src_buf, bw_sz);
@@ -342,17 +332,17 @@ static int test_bar1_vram(VkDevice dev, VkQueue q, VkCommandPool pool,
         vkFreeMemory(dev, mems[i], NULL);
     }
 
-    printf("  BAR1 Direct VRAM PASS=%s | errors=%u max_err=%.6f | compute=%.2f ms | 64MB BAR1 WC write=%.1f MB/s\n",
+    printf("  Mapped device-local memory PASS=%s | errors=%u max_err=%.6f | compute=%.2f ms | 64 MiB mapped writes=%.1f MB/s\n",
            errors == 0 ? "YES" : "NO", errors, max_err, elapsed, wc_mbs);
     return errors == 0 ? 0 : -1;
 }
 
 /* =========================================================================
- * TEST 2: GDDR7 Color Compression Fill-Rate & Correctness (2048x2048x30)
+ * TEST 2: Tiled render target clear and readback (2048x2048x40)
  * ========================================================================= */
-static int test_compression_fillrate(VkDevice dev, VkQueue q, VkCommandPool pool,
+static int test_tiled_clear(VkDevice dev, VkQueue q, VkCommandPool pool,
                                      const VkPhysicalDeviceMemoryProperties *mp) {
-    printf("\n--- [2/3] GDDR7 Color Compression (2048x2048 Tiled RT Clear/Blit, 40 passes) ---\n");
+    printf("\n--- [2/3] 2048x2048 tiled RT clear and readback, 40 passes ---\n");
     const uint32_t W = 2048, H = 2048;
 
     VkImageCreateInfo ici = {
@@ -477,7 +467,17 @@ static int test_compression_fillrate(VkDevice dev, VkQueue q, VkCommandPool pool
 
     const int PASSES = 40;
     for (int p = 0; p < PASSES; p++) {
-        VkClearValue cv = { .color = { .float32 = { 0.25f, 0.5f, 0.75f, 1.0f } } };
+        if (p > 0) {
+            VkMemoryBarrier clear = {
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            };
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                 0, 1, &clear, 0, NULL, 0, NULL);
+        }
+        VkClearValue cv = { .color = { .float32 = { (p & 1) ? 1.0f : 0.0f, 0.5f, 0.75f, 1.0f } } };
         if (p == PASSES - 1) {
             cv.color.float32[0] = 64.0f / 255.0f;
             cv.color.float32[1] = 128.0f / 255.0f;
@@ -526,7 +526,7 @@ static int test_compression_fillrate(VkDevice dev, VkQueue q, VkCommandPool pool
     uint8_t *px = NULL;
     VK_CHECK(vkMapMemory(dev, rmem, 0, rsz, 0, (void **)&px));
     uint32_t bad = 0;
-    for (uint32_t i = 0; i < W * H; i += 257) {
+    for (uint32_t i = 0; i < W * H; i++) {
         if (abs((int)px[i*4+0] - 64) > 1 || abs((int)px[i*4+1] - 128) > 1 ||
             abs((int)px[i*4+2] - 192) > 1 || px[i*4+3] != 255) {
             bad++;
@@ -537,7 +537,7 @@ static int test_compression_fillrate(VkDevice dev, VkQueue q, VkCommandPool pool
     double total_gb = (double)PASSES * (double)rsz / (1024.0 * 1024.0 * 1024.0);
     double gbs = total_gb / (fill_ms / 1000.0);
     const char *dbg = getenv("NVK_DEBUG");
-    printf("  GDDR7 Compression PASS=%s (NVK_DEBUG=%s) | bad_px=%u | 40x 2048x2048 in %.2f ms (%.1f GB/s effective)\n",
+    printf("  Tiled clear/readback PASS=%s (NVK_DEBUG=%s) | bad_px=%u | 40x 2048x2048 in %.2f ms (%.1f GB/s effective)\n",
            bad == 0 ? "YES" : "NO", dbg ? dbg : "none", bad, fill_ms, gbs);
 
     vkFreeCommandBuffers(dev, pool, 1, &cb);
@@ -554,7 +554,33 @@ static int test_compression_fillrate(VkDevice dev, VkQueue q, VkCommandPool pool
 /* =========================================================================
  * TEST 3: Vulkan Video H.264 Decode on 6th-Gen NVDEC0 (0xCFB0)
  * ========================================================================= */
+#include "vk_rtx5070_h264.h"
+
+static int video_buffer(VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
+                        VkDeviceSize size, VkBufferUsageFlags usage, const VkVideoProfileListInfoKHR *profiles,
+                        VkBuffer *buf, VkDeviceMemory *memory, uint8_t **ptr) {
+    VkBufferCreateInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = profiles,
+        .size = size, .usage = usage, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    VK_CHECK(vkCreateBuffer(dev, &ci, NULL, buf));
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(dev, *buf, &mr);
+    int index = find_mem_type(mp, mr.memoryTypeBits,
+                              VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0);
+    if (index < 0) return -1;
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size, .memoryTypeIndex = (uint32_t)index,
+    };
+    VK_CHECK(vkAllocateMemory(dev, &mai, NULL, memory));
+    VK_CHECK(vkBindBufferMemory(dev, *buf, *memory, 0));
+    VK_CHECK(vkMapMemory(dev, *memory, 0, size, 0, (void **)ptr));
+    return 0;
+}
+
 static int test_vulkan_video_nvdec(VkInstance inst, VkPhysicalDevice pd, VkDevice dev,
+                                   uint32_t gfx_qf, VkQueue gfx_queue, VkCommandPool gfx_pool,
                                    uint32_t vdec_qf, const VkPhysicalDeviceMemoryProperties *mp) {
     printf("\n--- [3/3] Vulkan Video H.264 Decode (6th-Gen NVDEC0 0xCFB0) ---\n");
     if (vdec_qf == UINT32_MAX) {
@@ -579,7 +605,8 @@ static int test_vulkan_video_nvdec(VkInstance inst, VkPhysicalDevice pd, VkDevic
     PFN_vkCmdEndVideoCodingKHR fn_end_vc =
         (PFN_vkCmdEndVideoCodingKHR)vkGetDeviceProcAddr(dev, "vkCmdEndVideoCodingKHR");
 
-    if (!fn_get_caps || !fn_create_vs || !fn_begin_vc || !fn_ctrl_vc || !fn_end_vc) {
+    if (!fn_get_caps || !fn_create_vs || !fn_destroy_vs || !fn_get_vsmr || !fn_bind_vsm ||
+        !fn_begin_vc || !fn_ctrl_vc || !fn_end_vc) {
         fprintf(stderr, "  FAIL: Missing Vulkan Video entrypoints!\n");
         return -1;
     }
@@ -614,15 +641,17 @@ static int test_vulkan_video_nvdec(VkInstance inst, VkPhysicalDevice pd, VkDevic
            caps.maxCodedExtent.width, caps.maxCodedExtent.height,
            caps.maxDpbSlots, h264_caps.maxLevelIdc);
 
+    if (!(dec_caps.flags & VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR))
+        return -1;
     VkVideoSessionCreateInfoKHR vsci = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
         .queueFamilyIndex = vdec_qf,
         .pVideoProfile = &prof,
         .pictureFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-        .maxCodedExtent = { 1920, 1080 },
+        .maxCodedExtent = { IDR_EDGE, IDR_EDGE },
         .referencePictureFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-        .maxDpbSlots = 4,
-        .maxActiveReferencePictures = 4,
+        .maxDpbSlots = 2,
+        .maxActiveReferencePictures = 1,
         .pStdHeaderVersion = &caps.stdHeaderVersion,
     };
     VkVideoSessionKHR vs = VK_NULL_HANDLE;
@@ -632,6 +661,7 @@ static int test_vulkan_video_nvdec(VkInstance inst, VkPhysicalDevice pd, VkDevic
     VK_CHECK(fn_get_vsmr(dev, vs, &mrc, NULL));
     VkVideoSessionMemoryRequirementsKHR *mrs =
         (VkVideoSessionMemoryRequirementsKHR *)calloc(mrc ? mrc : 1, sizeof(*mrs));
+    if (!mrs) return -1;
     for (uint32_t i = 0; i < mrc; i++)
         mrs[i].sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR;
     if (mrc > 0) VK_CHECK(fn_get_vsmr(dev, vs, &mrc, mrs));
@@ -639,10 +669,11 @@ static int test_vulkan_video_nvdec(VkInstance inst, VkPhysicalDevice pd, VkDevic
     VkDeviceMemory *vmems = (VkDeviceMemory *)calloc(mrc ? mrc : 1, sizeof(*vmems));
     VkBindVideoSessionMemoryInfoKHR *binds =
         (VkBindVideoSessionMemoryInfoKHR *)calloc(mrc ? mrc : 1, sizeof(*binds));
+    if (!vmems || !binds) return -1;
     for (uint32_t i = 0; i < mrc; i++) {
         int mt = find_mem_type(mp, mrs[i].memoryRequirements.memoryTypeBits,
                                VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
-        if (mt < 0) mt = find_mem_type(mp, mrs[i].memoryRequirements.memoryTypeBits, 0, 0);
+        if (mt < 0) return -1;
         VkMemoryAllocateInfo mai = {
             .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             .allocationSize = mrs[i].memoryRequirements.size,
@@ -656,6 +687,91 @@ static int test_vulkan_video_nvdec(VkInstance inst, VkPhysicalDevice pd, VkDevic
         binds[i].memorySize = mrs[i].memoryRequirements.size;
     }
     if (mrc > 0) VK_CHECK(fn_bind_vsm(dev, vs, mrc, binds));
+
+    PFN_vkCreateVideoSessionParametersKHR create_params =
+        (PFN_vkCreateVideoSessionParametersKHR)vkGetDeviceProcAddr(dev, "vkCreateVideoSessionParametersKHR");
+    PFN_vkDestroyVideoSessionParametersKHR destroy_params =
+        (PFN_vkDestroyVideoSessionParametersKHR)vkGetDeviceProcAddr(dev, "vkDestroyVideoSessionParametersKHR");
+    PFN_vkCmdDecodeVideoKHR decode =
+        (PFN_vkCmdDecodeVideoKHR)vkGetDeviceProcAddr(dev, "vkCmdDecodeVideoKHR");
+    if (!create_params || !destroy_params || !decode) return -1;
+    StdVideoH264SequenceParameterSet sps = {
+        .flags = {.constraint_set1_flag = 1, .frame_mbs_only_flag = 1, .direct_8x8_inference_flag = 1},
+        .profile_idc = STD_VIDEO_H264_PROFILE_IDC_MAIN, .level_idc = STD_VIDEO_H264_LEVEL_IDC_1_1,
+        .chroma_format_idc = STD_VIDEO_H264_CHROMA_FORMAT_IDC_420, .pic_order_cnt_type = STD_VIDEO_H264_POC_TYPE_2,
+        .max_num_ref_frames = 1, .pic_width_in_mbs_minus1 = 15, .pic_height_in_map_units_minus1 = 15,
+    };
+    StdVideoH264PictureParameterSet pps = {
+        .flags = {.entropy_coding_mode_flag = 1, .deblocking_filter_control_present_flag = 1},
+        .pic_init_qp_minus26 = -4, .chroma_qp_index_offset = -2, .second_chroma_qp_index_offset = -2,
+    };
+    VkVideoDecodeH264SessionParametersAddInfoKHR add = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_ADD_INFO_KHR,
+        .stdSPSCount = 1, .pStdSPSs = &sps, .stdPPSCount = 1, .pStdPPSs = &pps,
+    };
+    VkVideoDecodeH264SessionParametersCreateInfoKHR h264 = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_SESSION_PARAMETERS_CREATE_INFO_KHR,
+        .maxStdSPSCount = 1, .maxStdPPSCount = 1, .pParametersAddInfo = &add,
+    };
+    VkVideoSessionParametersCreateInfoKHR params_ci = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
+        .pNext = &h264, .videoSession = vs,
+    };
+    VkVideoSessionParametersKHR params;
+    VK_CHECK(create_params(dev, &params_ci, NULL, &params));
+
+    VkVideoProfileListInfoKHR profiles = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, .profileCount = 1, .pProfiles = &prof,
+    };
+    VkDeviceSize align = caps.minBitstreamBufferSizeAlignment;
+    if (!align) return -1;
+    VkDeviceSize size = sizeof(idr_slice) > sizeof(p_slice) ? sizeof(idr_slice) : sizeof(p_slice);
+    VkDeviceSize range = (size + align - 1) / align * align;
+    VkDeviceSize offset_align = caps.minBitstreamBufferOffsetAlignment;
+    if (!offset_align) return -1;
+    VkDeviceSize p_offset = (range + offset_align - 1) / offset_align * offset_align;
+    VkBuffer src, dst;
+    VkDeviceMemory src_mem, dst_mem;
+    uint8_t *in, *out;
+    if (video_buffer(dev, mp, p_offset + range, VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR,
+                     &profiles, &src, &src_mem, &in) != 0 ||
+        video_buffer(dev, mp, 2 * IDR_BYTES, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     NULL, &dst, &dst_mem, &out) != 0) return -1;
+    memset(in, 0, p_offset + range);
+    memcpy(in, idr_slice, sizeof(idr_slice));
+    memcpy(in + p_offset, p_slice, sizeof(p_slice));
+    memset(out, 0, 2 * IDR_BYTES);
+
+    const uint32_t families[] = {vdec_qf, gfx_qf};
+    VkImageCreateInfo image_ci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &profiles,
+        .imageType = VK_IMAGE_TYPE_2D, .format = vsci.pictureFormat,
+        .extent = {IDR_EDGE, IDR_EDGE, 1}, .mipLevels = 1, .arrayLayers = 2,
+        .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR | VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR |
+                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+        .sharingMode = gfx_qf == vdec_qf ? VK_SHARING_MODE_EXCLUSIVE : VK_SHARING_MODE_CONCURRENT,
+        .queueFamilyIndexCount = gfx_qf == vdec_qf ? 0 : 2, .pQueueFamilyIndices = families,
+    };
+    VkImage image;
+    VkDeviceMemory image_mem;
+    VK_CHECK(vkCreateImage(dev, &image_ci, NULL, &image));
+    VkMemoryRequirements req;
+    vkGetImageMemoryRequirements(dev, image, &req);
+    int mt = find_mem_type(mp, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
+    if (mt < 0) return -1;
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = req.size,
+        .memoryTypeIndex = (uint32_t)mt,
+    };
+    VK_CHECK(vkAllocateMemory(dev, &mai, NULL, &image_mem));
+    VK_CHECK(vkBindImageMemory(dev, image, image_mem, 0));
+    VkImageViewCreateInfo view_ci = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY,
+        .format = image_ci.format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 2},
+    };
+    VkImageView view;
+    VK_CHECK(vkCreateImageView(dev, &view_ci, NULL, &view));
 
     VkQueue vq = VK_NULL_HANDLE;
     vkGetDeviceQueue(dev, vdec_qf, 0, &vq);
@@ -679,9 +795,27 @@ static int test_vulkan_video_nvdec(VkInstance inst, VkPhysicalDevice pd, VkDevic
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     VK_CHECK(vkBeginCommandBuffer(vcb, &vbi));
+    VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .image = image,
+        .subresourceRange = view_ci.subresourceRange,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR,
+        .dstAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+    };
+    vkCmdPipelineBarrier(vcb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 0, NULL, 0, NULL, 1, &barrier);
+    VkVideoPictureResourceInfoKHR picture = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR,
+        .codedExtent = vsci.maxCodedExtent, .imageViewBinding = view,
+    };
+    VkVideoReferenceSlotInfoKHR unbound = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .slotIndex = -1,
+        .pPictureResource = &picture,
+    };
     VkVideoBeginCodingInfoKHR bci = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_BEGIN_CODING_INFO_KHR,
-        .videoSession = vs,
+        .videoSession = vs, .videoSessionParameters = params,
+        .referenceSlotCount = 1, .pReferenceSlots = &unbound,
     };
     fn_begin_vc(vcb, &bci);
     VkVideoCodingControlInfoKHR cci = {
@@ -689,28 +823,143 @@ static int test_vulkan_video_nvdec(VkInstance inst, VkPhysicalDevice pd, VkDevic
         .flags = VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR,
     };
     fn_ctrl_vc(vcb, &cci);
+    StdVideoDecodeH264ReferenceInfo ref = {0};
+    VkVideoDecodeH264DpbSlotInfoKHR slot = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_DPB_SLOT_INFO_KHR, .pStdReferenceInfo = &ref,
+    };
+    VkVideoReferenceSlotInfoKHR setup = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .pNext = &slot,
+        .slotIndex = 0, .pPictureResource = &picture,
+    };
+    StdVideoDecodeH264PictureInfo info = {
+        .flags = {.IdrPicFlag = 1, .is_reference = 1, .is_intra = 1},
+    };
+    uint32_t offset = 0;
+    VkVideoDecodeH264PictureInfoKHR idr = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PICTURE_INFO_KHR, .pStdPictureInfo = &info,
+        .sliceCount = 1, .pSliceOffsets = &offset,
+    };
+    VkVideoDecodeInfoKHR di = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, .pNext = &idr,
+        .srcBuffer = src, .srcBufferRange = range, .dstPictureResource = picture,
+        .pSetupReferenceSlot = &setup,
+    };
+    decode(vcb, &di);
     VkVideoEndCodingInfoKHR eci = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR,
     };
     fn_end_vc(vcb, &eci);
+
+    /* Make the IDR in DPB slot 0 visible before using it to predict layer 1.
+     * The picture-order-count type is 2, so frame_num 1 has POC 2. */
+    VkMemoryBarrier reference = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+    };
+    vkCmdPipelineBarrier(vcb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                         0, 1, &reference, 0, NULL, 0, NULL);
+    VkVideoPictureResourceInfoKHR p_frame = picture;
+    p_frame.baseArrayLayer = 1;
+    VkVideoReferenceSlotInfoKHR slots[2] = {setup, unbound};
+    slots[1].pPictureResource = &p_frame;
+    bci.pReferenceSlots = slots;
+    bci.referenceSlotCount = 2;
+    fn_begin_vc(vcb, &bci);
+    StdVideoDecodeH264ReferenceInfo p_ref = {.FrameNum = 1, .PicOrderCnt = {2, 2}};
+    VkVideoDecodeH264DpbSlotInfoKHR p_slot = slot;
+    p_slot.pStdReferenceInfo = &p_ref;
+    VkVideoReferenceSlotInfoKHR p_setup = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR, .pNext = &p_slot,
+        .slotIndex = 1, .pPictureResource = &p_frame,
+    };
+    StdVideoDecodeH264PictureInfo p_info = {
+        .flags = {.is_reference = 1}, .frame_num = 1, .PicOrderCnt = {2, 2},
+    };
+    VkVideoDecodeH264PictureInfoKHR predictive = idr;
+    predictive.pStdPictureInfo = &p_info;
+    VkVideoDecodeInfoKHR p_decode = di;
+    p_decode.pNext = &predictive;
+    p_decode.srcBufferOffset = p_offset;
+    p_decode.dstPictureResource = p_frame;
+    p_decode.pSetupReferenceSlot = &p_setup;
+    p_decode.referenceSlotCount = 1;
+    p_decode.pReferenceSlots = &setup;
+    decode(vcb, &p_decode);
+    fn_end_vc(vcb, &eci);
     VK_CHECK(vkEndCommandBuffer(vcb));
 
+    // Use the graphics queue for the plane copies. A decode-only queue may
+    // lack transfer support. Concurrent image sharing avoids ownership races.
+    VkCommandBuffer copy;
+    vcbai.commandPool = gfx_pool;
+    VK_CHECK(vkAllocateCommandBuffers(dev, &vcbai, &copy));
+    VK_CHECK(vkBeginCommandBuffer(copy, &vbi));
+    barrier.oldLayout = barrier.newLayout;
+    barrier.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(copy, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 0, NULL, 0, NULL, 1, &barrier);
+    VkBufferImageCopy planes[2] = {
+        {.imageSubresource = {VK_IMAGE_ASPECT_PLANE_0_BIT, 0, 0, 1},
+         .imageExtent = {IDR_EDGE, IDR_EDGE, 1}},
+        {.bufferOffset = IDR_LUMA, .imageSubresource = {VK_IMAGE_ASPECT_PLANE_1_BIT, 0, 0, 1},
+         .imageExtent = {IDR_EDGE/2, IDR_EDGE/2, 1}},
+    };
+    vkCmdCopyImageToBuffer(copy, image, barrier.newLayout, dst, 2, planes);
+    for (int plane = 0; plane < 2; plane++) {
+        planes[plane].imageSubresource.baseArrayLayer = 1;
+        planes[plane].bufferOffset += IDR_BYTES;
+    }
+    vkCmdCopyImageToBuffer(copy, image, barrier.newLayout, dst, 2, planes);
+    VkMemoryBarrier host = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(copy, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &host, 0, NULL, 0, NULL);
+    VK_CHECK(vkEndCommandBuffer(copy));
+    VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    VkSemaphore decoded;
+    VK_CHECK(vkCreateSemaphore(dev, &sci, NULL, &decoded));
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &vcb,
+        .signalSemaphoreCount = 1, .pSignalSemaphores = &decoded,
+    };
+    VkPipelineStageFlags stages = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    VkSubmitInfo ci = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &copy,
+        .waitSemaphoreCount = 1, .pWaitSemaphores = &decoded, .pWaitDstStageMask = &stages,
+    };
     double t0 = now_ms();
-    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &vcb };
     VK_CHECK(vkQueueSubmit(vq, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueSubmit(gfx_queue, 1, &ci, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(gfx_queue));
     VK_CHECK(vkQueueWaitIdle(vq));
     double v_ms = now_ms() - t0;
-
-    printf("  Vulkan Video H.264 NVDEC0 PASS=YES | qf=%u memBinds=%u | NVDEC0 submit+sync=%.2f ms\n",
-           vdec_qf, mrc, v_ms);
-
+    uint32_t idr_errors = h264_bad_bytes(out, 0);
+    uint32_t p_errors = h264_bad_bytes(out + IDR_BYTES, 1);
+    uint32_t errors = idr_errors + p_errors;
+    printf("  H.264 Main IDR + P decode + NV12 readback PASS=%s | qf=%u | bad bytes IDR=%u P=%u | %.2f ms\n",
+           errors ? "NO" : "YES", vdec_qf, idr_errors, p_errors, v_ms);
+    vkDestroySemaphore(dev, decoded, NULL);
+    vkFreeCommandBuffers(dev, gfx_pool, 1, &copy);
+    vkUnmapMemory(dev, src_mem);
+    vkUnmapMemory(dev, dst_mem);
+    vkDestroyBuffer(dev, src, NULL);
+    vkDestroyBuffer(dev, dst, NULL);
+    vkFreeMemory(dev, src_mem, NULL);
+    vkFreeMemory(dev, dst_mem, NULL);
+    vkDestroyImageView(dev, view, NULL);
+    vkDestroyImage(dev, image, NULL);
+    vkFreeMemory(dev, image_mem, NULL);
+    destroy_params(dev, params, NULL);
     vkDestroyCommandPool(dev, vpool, NULL);
     fn_destroy_vs(dev, vs, NULL);
     for (uint32_t i = 0; i < mrc; i++) vkFreeMemory(dev, vmems[i], NULL);
     free(vmems);
     free(binds);
     free(mrs);
-    return 0;
+    return errors ? -1 : 0;
 }
 
 /* =========================================================================
@@ -743,7 +992,9 @@ static int recv_fd(int sock, int *out_fd, uint64_t *out_tag) {
     };
     if (recvmsg(sock, &msg, 0) != (ssize_t)sizeof(tag)) return -1;
     struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
-    if (!cm || cm->cmsg_type != SCM_RIGHTS) return -1;
+    if (!cm || msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC) ||
+        cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS ||
+        cm->cmsg_len != CMSG_LEN(sizeof(int))) return -1;
     memcpy(out_fd, CMSG_DATA(cm), sizeof(int));
     *out_tag = tag;
     return 0;
@@ -844,11 +1095,11 @@ static int test_multiprocess_broker(const char *shader_dir) {
         uint32_t N = (uint32_t)(gart_sz / sizeof(float));
         uint32_t gart_err = 0;
         for (uint32_t i = 0; i < N; i++) {
-            if (fabsf(gptr[i] - ((float)(i % 64) * 0.25f + 1.0f)) > 1e-4f) gart_err++;
+            if (!isfinite(gptr[i]) || fabsf(gptr[i] - ((float)(i % 64) * 0.25f + 1.0f)) > 1e-4f) gart_err++;
         }
 
         /* Import shared DEVICE_LOCAL VRAM buffer and run child's own GPU compute shader:
-         * C_gart[i] = VRAM_imported[i] * 2.5 + GART_imported[i] */
+         * C_gart[i] = VRAM_imported[i] * GART_imported[i] + i * 0.125 */
         VkBufferCreateInfo vbci = gbci;
         vbci.size = vram_sz;
         VkBuffer vbuf = VK_NULL_HANDLE;
@@ -973,7 +1224,7 @@ static int test_multiprocess_broker(const char *shader_dir) {
     for (uint32_t i = 0; i < N; i++) gptr[i] = (float)(i % 64) * 0.25f + 1.0f;
 
     /* 2. Exportable DEVICE_LOCAL VRAM buffer filled by parent's GPU compute:
-     * VRAM[i] = GART[i] * 2.5 + GART[i] = 3.5 * GART[i] */
+     * VRAM[i] = GART[i] * GART[i] + i * 0.125 */
     VkBuffer vbuf = VK_NULL_HANDLE;
     VK_CHECK(vkCreateBuffer(dev, &bci, NULL, &vbuf));
     VkMemoryRequirements vmr;
@@ -1005,6 +1256,14 @@ static int test_multiprocess_broker(const char *shader_dir) {
     VK_CHECK(fn_get_fd(dev, &vfi, &vram_fd));
     VK_CHECK(fn_get_fd(dev, &gfi, &gart_fd));
 
+    /* The exported handle must retain the allocation even when the
+     * exporter frees it before the receiver can import. */
+    vkDestroyBuffer(dev, vbuf, NULL);
+    vkFreeMemory(dev, vmem, NULL);
+    vbuf = VK_NULL_HANDLE;
+    vmem = VK_NULL_HANDLE;
+    VkDeviceMemory pressure;
+    VK_CHECK(vkAllocateMemory(dev, &vmai, NULL, &pressure));
     if (send_fd(sp[0], vram_fd, sz) != 0) return -1;
     if (send_fd(sp[0], gart_fd, sz) != 0) return -1;
     close(vram_fd);
@@ -1013,7 +1272,7 @@ static int test_multiprocess_broker(const char *shader_dir) {
     uint32_t child_err = 999;
     if (read(sp[0], &child_err, sizeof(child_err)) != (ssize_t)sizeof(child_err)) return -1;
     int cst = 0;
-    waitpid(child, &cst, 0);
+    if (waitpid(child, &cst, 0) != child) return -1;
     close(sp[0]);
 
     /* Parent verifies child's GPU write into shared GART:
@@ -1024,7 +1283,7 @@ static int test_multiprocess_broker(const char *shader_dir) {
         float orig = (float)(i % 64) * 0.25f + 1.0f;
         float vram_val = orig * orig + (float)i * 0.125f;
         float expected = vram_val * orig + (float)i * 0.125f;
-        if (fabsf(gptr[i] - expected) > 0.5f) parent_err++;
+        if (!isfinite(gptr[i]) || fabsf(gptr[i] - expected) > 0.5f) parent_err++;
     }
     printf("  [parent pid=%d] Broker startup=%.2f ms | Cross-Process VRAM+GART FD PASS=%s (child_err=%u parent_err=%u)\n",
            (int)getpid(), parent_boot_ms,
@@ -1035,6 +1294,7 @@ static int test_multiprocess_broker(const char *shader_dir) {
     int pfd[2];
     if (pipe(pfd) != 0) return -1;
     pid_t victim = fork();
+    if (victim < 0) { perror("fork"); close(pfd[0]); close(pfd[1]); return -1; }
     if (victim == 0) {
         close(pfd[0]);
         char fd_str[32];
@@ -1051,9 +1311,10 @@ static int test_multiprocess_broker(const char *shader_dir) {
         return -1;
     }
     close(pfd[0]);
-    kill(victim, SIGKILL);
+    if (kill(victim, SIGKILL) != 0) return -1;
     int vst = 0;
-    waitpid(victim, &vst, 0);
+    if (waitpid(victim, &vst, 0) != victim || !WIFSIGNALED(vst) || WTERMSIG(vst) != SIGKILL)
+        return -1;
     usleep(100000); /* give broker 100 ms to reclaim dead client */
 
     /* Verify parent can still submit live GPU work cleanly after victim's SIGKILL! */
@@ -1063,23 +1324,22 @@ static int test_multiprocess_broker(const char *shader_dir) {
     for (uint32_t i = 0; i < N; i++) {
         float a = (float)(i % 64) * 0.25f + 1.0f;
         float exp = a * a + (float)i * 0.125f;
-        if (fabsf(gptr[i] - exp) > 0.1f) post_err++;
+        if (!isfinite(gptr[i]) || fabsf(gptr[i] - exp) > 0.1f) post_err++;
     }
-    printf("  [SIGKILL isolation] Killed client pid=%d (sig=%d) -> Broker reclaimed cleanly & post-crash GPU PASS=%s (err=%u, gptr[0..3]=%.2f,%.2f,%.2f,%.2f)\n",
+    printf("  [SIGKILL isolation] Killed client pid=%d (sig=%d) -> post-crash parent compute PASS=%s (err=%u, gptr[0..3]=%.2f,%.2f,%.2f,%.2f)\n",
            (int)victim, WIFSIGNALED(vst) ? WTERMSIG(vst) : -1,
            (post_rc == 0 && post_err == 0) ? "YES" : "NO", post_err,
            gptr[0], gptr[1], gptr[2], gptr[3]);
 
     vkUnmapMemory(dev, gmem);
-    vkDestroyBuffer(dev, vbuf, NULL);
-    vkFreeMemory(dev, vmem, NULL);
+    vkFreeMemory(dev, pressure, NULL);
     vkDestroyBuffer(dev, gbuf, NULL);
     vkFreeMemory(dev, gmem, NULL);
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);
 
-    return (child_err == 0 && parent_err == 0 && post_rc == 0 && post_err == 0) ? 0 : -1;
+    return (WIFEXITED(cst) && WEXITSTATUS(cst) == 0 && child_err == 0 && parent_err == 0 && post_rc == 0 && post_err == 0) ? 0 : -1;
 }
 
 int main(int argc, char **argv) {
@@ -1112,19 +1372,25 @@ int main(int argc, char **argv) {
             .memoryTypeIndex = 0,
         };
         VkDeviceMemory dm1 = VK_NULL_HANDLE;
-        (void)vkAllocateMemory(vdev, &vm1, NULL, &dm1);
+        if (vkAllocateMemory(vdev, &vm1, NULL, &dm1) != VK_SUCCESS) _exit(33);
         char ok = 'R';
-        (void)write(wfd, &ok, 1);
+        if (write(wfd, &ok, 1) != 1) _exit(34);
+        alarm(30); /* Also leave if the parent disappears. */
         for (;;) pause();
     }
     bool multiprocess = (argc > 2 && strcmp(argv[2], "--multiprocess") == 0);
 
+    if (argc > 3 || (argc == 3 && !multiprocess)) return 2;
     if (multiprocess) {
+        if (getenv("NVGPU_NO_BROKER") || !getenv("NVGPU_BROKER_SOCK") || !*getenv("NVGPU_BROKER_SOCK")) {
+            fprintf(stderr, "--multiprocess requires an explicit NVGPU_BROKER_SOCK\n");
+            return 2;
+        }
         return test_multiprocess_broker(shader_dir) == 0 ? 0 : 1;
     }
 
     printf("=========================================================================\n");
-    printf(" RTX 5070 Remaining Driver Gaps Live Verification (BAR1 + Comp + NVDEC0)\n");
+    printf(" RTX 5070 Remaining Driver Gaps Live Verification (host-visible VRAM + tiled clear + H264)\n");
     printf("=========================================================================\n");
 
     VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_4 };
@@ -1145,7 +1411,7 @@ int main(int argc, char **argv) {
     qcis[0].queueCount = 1;
     qcis[0].pQueuePriorities = &prio;
     uint32_t qci_cnt = 1;
-    if (vdec_qf != UINT32_MAX) {
+    if (vdec_qf != UINT32_MAX && vdec_qf != gfx_qf) {
         qcis[1].sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
         qcis[1].queueFamilyIndex = vdec_qf;
         qcis[1].queueCount = 1;
@@ -1182,8 +1448,8 @@ int main(int argc, char **argv) {
 
     int fails = 0;
     if (test_bar1_vram(dev, q, pool, &mp, shader_dir) != 0) fails++;
-    if (test_compression_fillrate(dev, q, pool, &mp) != 0) fails++;
-    if (test_vulkan_video_nvdec(inst, pd, dev, vdec_qf, &mp) != 0) fails++;
+    if (test_tiled_clear(dev, q, pool, &mp) != 0) fails++;
+    if (test_vulkan_video_nvdec(inst, pd, dev, gfx_qf, q, pool, vdec_qf, &mp) != 0) fails++;
 
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyDevice(dev, NULL);

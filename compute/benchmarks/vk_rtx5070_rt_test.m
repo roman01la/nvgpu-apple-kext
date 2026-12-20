@@ -2,11 +2,8 @@
  * vk_rtx5070_rt_test.m
  *
  * Live RTX 5070 Native macOS ARM64 Vulkan 1.4 Ray Tracing Verification
- * (VK_KHR_deferred_host_operations + VK_KHR_acceleration_structure + VK_KHR_ray_query)
- *
- * Builds 3 BLASes (floor, rotated copper cube, 2 crystal octahedra) + 1 TLAS
- * 100% on the RTX 5070 GPU via vkCmdBuildAccelerationStructuresKHR, then traces
- * primary + shadow + mirror-reflection rays at 1024x1024 via GL_EXT_ray_query!
+ * Build three BLASes and one TLAS, round-trip the scene, dispatch an RT
+ * pipeline with a known hit and miss, then verify one ray query per pixel.
  */
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -21,7 +18,7 @@
 #include <string.h>
 #include <sys/time.h>
 
-#include <vulkan/vulkan.h>
+#include "vk_rtx5070_test.h"
 
 static double now_ms(void) {
     struct timeval tv;
@@ -122,13 +119,17 @@ static void save_png_rgba8(const char *path, const uint8_t *rgba, uint32_t w, ui
     CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)url,
                                                                  (__bridge CFStringRef)UTTypePNG.identifier,
                                                                  1, NULL);
+    if (!dest || !img) exit(1);
     CGImageDestinationAddImage(dest, img, NULL);
-    CGImageDestinationFinalize(dest);
+    if (!CGImageDestinationFinalize(dest)) exit(1);
     CFRelease(dest);
     CGImageRelease(img);
     CGDataProviderRelease(dp);
     CGColorSpaceRelease(cs);
 }
+
+#include "nvk_as_roundtrip_test.h"
+#include "vk_rtx5070_pipeline.h"
 
 int main(int argc, char **argv) {
     const char *spv_path = (argc > 1) ? argv[1] : "./raytrace.comp.spv";
@@ -143,28 +144,13 @@ int main(int argc, char **argv) {
     VkInstance inst = VK_NULL_HANDLE;
     VK_CHECK(vkCreateInstance(&ici, NULL, &inst));
 
-    uint32_t pdc = 0;
-    VK_CHECK(vkEnumeratePhysicalDevices(inst, &pdc, NULL));
-    VkPhysicalDevice *pds = calloc(pdc, sizeof(*pds));
-    VK_CHECK(vkEnumeratePhysicalDevices(inst, &pdc, pds));
-    VkPhysicalDevice pd = VK_NULL_HANDLE;
-    for (uint32_t i = 0; i < pdc; i++) {
-        VkPhysicalDeviceProperties p;
-        vkGetPhysicalDeviceProperties(pds[i], &p);
-        if (p.vendorID == 0x10de) {
-            pd = pds[i];
-            printf("Physical Device: %s (Vulkan %u.%u.%u)\n", p.deviceName,
-                   VK_API_VERSION_MAJOR(p.apiVersion),
-                   VK_API_VERSION_MINOR(p.apiVersion),
-                   VK_API_VERSION_PATCH(p.apiVersion));
-            break;
-        }
-    }
-    free(pds);
-    if (!pd) { fprintf(stderr, "RTX 5070 not found!\n"); return 1; }
-
-    /* Verify Ray Tracing features & properties */
-    VkPhysicalDeviceRayQueryFeaturesKHR rq_feat = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+    VkPhysicalDevice pd = rtx_select(inst);
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR rt_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+    };
+    VkPhysicalDeviceRayQueryFeaturesKHR rq_feat = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR, .pNext = &rt_feat,
+    };
     VkPhysicalDeviceAccelerationStructureFeaturesKHR as_feat = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR,
         .pNext = &rq_feat,
@@ -177,7 +163,7 @@ int main(int argc, char **argv) {
     vkGetPhysicalDeviceFeatures2(pd, &feat2);
     printf("  accelerationStructure=%d rayQuery=%d bufferDeviceAddress=%d\n",
            as_feat.accelerationStructure, rq_feat.rayQuery, vk12_feat.bufferDeviceAddress);
-    if (!as_feat.accelerationStructure || !rq_feat.rayQuery) {
+    if (!as_feat.accelerationStructure || !rq_feat.rayQuery || !rt_feat.rayTracingPipeline || !vk12_feat.bufferDeviceAddress) {
         fprintf(stderr, "FAIL: RT features not exposed!\n");
         return 1;
     }
@@ -185,17 +171,24 @@ int main(int argc, char **argv) {
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(pd, &mp);
 
+    uint32_t family = rtx_family(pd, VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT);
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &prio,
+        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &prio,
     };
     const char *exts[] = {
         "VK_KHR_deferred_host_operations",
         "VK_KHR_acceleration_structure",
         "VK_KHR_ray_query",
+        "VK_KHR_ray_tracing_pipeline",
+    };
+    VkPhysicalDeviceRayTracingPipelineFeaturesKHR en_rt = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR,
+        .rayTracingPipeline = VK_TRUE,
     };
     VkPhysicalDeviceRayQueryFeaturesKHR en_rq = {
+        .pNext = &en_rt,
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR,
         .rayQuery = VK_TRUE,
     };
@@ -213,7 +206,7 @@ int main(int argc, char **argv) {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &en_12,
         .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
-        .enabledExtensionCount = 3, .ppEnabledExtensionNames = exts,
+        .enabledExtensionCount = 4, .ppEnabledExtensionNames = exts,
     };
     VkDevice dev = VK_NULL_HANDLE;
     VK_CHECK(vkCreateDevice(pd, &dci, NULL, &dev));
@@ -229,13 +222,14 @@ int main(int argc, char **argv) {
     PFN_vkCmdBuildAccelerationStructuresKHR fn_cmd_build_as =
         (PFN_vkCmdBuildAccelerationStructuresKHR)vkGetDeviceProcAddr(dev, "vkCmdBuildAccelerationStructuresKHR");
 
+    if (!fn_get_sizes || !fn_create_as || !fn_destroy_as || !fn_get_as_addr || !fn_cmd_build_as) return 1;
     VkQueue q = VK_NULL_HANDLE;
-    vkGetDeviceQueue(dev, 0, 0, &q);
+    vkGetDeviceQueue(dev, family, 0, &q);
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandPoolCreateInfo pci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = 0,
+        .queueFamilyIndex = family,
     };
     VK_CHECK(vkCreateCommandPool(dev, &pci, NULL, &pool));
 
@@ -357,6 +351,7 @@ int main(int argc, char **argv) {
     VkResult wr0 = vkWaitForFences(dev, 1, &bfence, VK_TRUE, 3000000000ULL);
     printf("  [diag] BLAS[0..2] submit wr=%d (%.2f ms)\n", wr0, now_ms() - b0);
     fflush(stdout);
+    VK_CHECK(wr0);
     VK_CHECK(vkResetFences(dev, 1, &bfence));
     VK_CHECK(vkResetCommandBuffer(cb, 0));
     VK_CHECK(vkBeginCommandBuffer(cb, &bi));
@@ -407,7 +402,8 @@ int main(int argc, char **argv) {
     VkAccelerationStructureBuildGeometryInfoKHR tlas_bgi = {
         .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR,
         .type = VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR,
-        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR,
+        .flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR |
+                 VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR,
         .mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR,
         .geometryCount = 1,
         .pGeometries = &tlas_geom,
@@ -439,16 +435,13 @@ int main(int argc, char **argv) {
 
     VK_CHECK(vkQueueSubmit(q, 1, &si, bfence));
     VkResult wr = vkWaitForFences(dev, 1, &bfence, VK_TRUE, 3000000000ULL);
-    if (wr != VK_SUCCESS) {
-        fprintf(stderr, "TIMEOUT waiting for TLAS build (wr=%d)!\n", wr);
-        vkDestroyFence(dev, bfence, NULL);
-        vkDestroyDevice(dev, NULL);
-        vkDestroyInstance(inst, NULL);
-        return 2;
-    }
+    VK_CHECK(wr);
     vkDestroyFence(dev, bfence, NULL);
     double bvh_ms = now_ms() - b0;
     printf("  GPU BVH Build (3 BLAS + 1 TLAS via vkCmdBuildAccelerationStructuresKHR): %.2f ms\n", bvh_ms);
+
+    nvk_test_tlas_roundtrip(dev, q, cb, &mp, tlas, inst_cnt, tlas_bsi.accelerationStructureSize,
+                            blas[0], blas_buf[0].size);
 
     /* Create Ray Query compute pipeline */
     size_t spv_sz = 0;
@@ -459,8 +452,8 @@ int main(int argc, char **argv) {
     free(spv);
 
     VkDescriptorSetLayoutBinding bindings[2] = {
-        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
-        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT },
+        { .binding = 0, .descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR },
+        { .binding = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .descriptorCount = 1, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR },
     };
     VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
     VkDescriptorSetLayoutCreateInfo dslci = {
@@ -484,7 +477,7 @@ int main(int argc, char **argv) {
 
     const uint32_t W = 1024, H = 1024;
     GpuBuf out_buf = create_buf(dev, &mp, (VkDeviceSize)W * H * 4,
-                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, false, NULL);
+                                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, false, NULL);
     GpuBuf stage_buf = create_buf(dev, &mp, (VkDeviceSize)W * H * 4,
                                   VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, NULL);
 
@@ -517,11 +510,20 @@ int main(int argc, char **argv) {
     };
     vkUpdateDescriptorSets(dev, 2, writes, 0, NULL);
 
-    /* Warmup + timed 1024x1024 ray-trace pass (primary + shadow + reflection rays!) */
+    test_trace_pipeline(pd, dev, q, cb, &mp, pl, ds, out_buf, stage_buf, spv_path);
+    bi.flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
+    /* Each iteration traces one primary ray per pixel. */
     VK_CHECK(vkResetCommandBuffer(cb, 0));
     VK_CHECK(vkBeginCommandBuffer(cb, &bi));
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
+    VkMemoryBarrier memory = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &memory, 0, NULL, 0, NULL);
     vkCmdDispatch(cb, W / 8, H / 8, 1);
     VK_CHECK(vkEndCommandBuffer(cb));
 
@@ -535,34 +537,51 @@ int main(int argc, char **argv) {
     }
     VK_CHECK(vkQueueWaitIdle(q));
     double rt_ms = (now_ms() - r0) / (double)ITERS;
-    /* ~2.5 rays/pixel (primary + shadow + reflection) */
-    double mrays = (2.5 * (double)W * H) / (rt_ms * 1000.0);
+    double mrays = ((double)W * H) / (rt_ms * 1000.0);
 
     /* Copy GDDR7 ray-traced output to staging buffer for PNG verification */
     VK_CHECK(vkResetCommandBuffer(cb, 0));
     VK_CHECK(vkBeginCommandBuffer(cb, &bi));
     VkBufferCopy reg = { .size = (VkDeviceSize)W * H * 4 };
+    memory.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    memory.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0, 1, &memory, 0, NULL, 0, NULL);
     vkCmdCopyBuffer(cb, out_buf.buf, stage_buf.buf, 1, &reg);
+    memory.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    memory.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &memory, 0, NULL, 0, NULL);
     VK_CHECK(vkEndCommandBuffer(cb));
     VK_CHECK(vkQueueSubmit(q, 1, &si, VK_NULL_HANDLE));
     VK_CHECK(vkQueueWaitIdle(q));
 
     const uint8_t *px = (const uint8_t *)stage_buf.mapped;
-    uint32_t non_sky = 0;
-    uint32_t unique_check = 0;
+    /* Classify all pixels, including alpha, then check fixed rays into the
+     * sky, center, floor, and both octahedra. Matches raytrace.comp. */
+    uint32_t sky = 0, floor = 0, cube = 0, left = 0, right = 0, bad = 0;
     for (uint32_t i = 0; i < W * H; i++) {
-        if (px[i*4+0] > 90 || px[i*4+1] > 120) non_sky++;
+        int r = px[4*i], g = px[4*i+1], b = px[4*i+2];
+        if (px[4*i+3] != 255) bad++;
+        else if (r == 30 && g == 50 && b == 78) sky++;
+        else if (r == g && g == b && (r == 132 || r == 193)) floor++;
+        else if (r >= 166 && r <= 230 && abs(230*g - 74*r) <= 160 && abs(230*b - 38*r) <= 160) cube++;
+        else if (b >= 196 && b <= 235 && abs(235*r - 45*b) <= 160 && abs(235*g - 146*b) <= 200) {
+            if (i % W < W/2) left++;
+            else right++;
+        } else bad++;
     }
-    uint32_t c_idx = (H / 2) * W + (W / 2);
-    uint32_t s_idx = 20 * W + 20;
-    unique_check = (px[c_idx*4+0] != px[s_idx*4+0] || px[c_idx*4+1] != px[s_idx*4+1]);
+    const uint8_t *mid = px + 4 * W * (H/2);
+    const uint8_t *bottom = px + 4 * ((H-1)*W + W/2);
+    bool passed = !bad && sky > 10000 && floor > 10000 && cube > 10000 &&
+        left > 1000 && right > 1000 && px[0] == 30 && mid[4*(W/2)] >= 166 &&
+        mid[4*(W/2)+2] <= 38 && bottom[0] == bottom[1] &&
+        mid[4*170+2] >= 196 && mid[4*845+2] >= 196;
     save_png_rgba8(out_png, px, W, H);
-
-    printf("  1024x1024 Vulkan Ray Query PASS=%s | %.2f ms/frame (%.1f FPS, ~%.1f MRays/s)\n",
-           (non_sky > 50000 && unique_check) ? "YES" : "NO", rt_ms, 1000.0 / rt_ms, mrays);
-    printf("  Sky RGB=(%u,%u,%u) | Center Cube RGB=(%u,%u,%u) | Lit Scene Pixels=%u\n",
-           px[s_idx*4+0], px[s_idx*4+1], px[s_idx*4+2],
-           px[c_idx*4+0], px[c_idx*4+1], px[c_idx*4+2], non_sky);
+    printf("  1024x1024 Vulkan Ray Query PASS=%s | %.2f ms/frame (%.1f FPS, %.1f MRays/s)\n",
+           passed ? "YES" : "NO", rt_ms, 1000.0 / rt_ms, mrays);
+    printf("  Pixels: sky=%u floor=%u cube=%u left=%u right=%u invalid=%u\n",
+           sky, floor, cube, left, right, bad);
     printf("  Saved Ray-Traced PNG: %s\n", out_png);
 
     vkDestroyDescriptorPool(dev, dp, NULL);
@@ -572,8 +591,19 @@ int main(int argc, char **argv) {
     vkDestroyShaderModule(dev, sm, NULL);
     fn_destroy_as(dev, tlas, NULL);
     for (int g = 0; g < 3; g++) fn_destroy_as(dev, blas[g], NULL);
+    for (int g = 0; g < 3; g++) {
+        free_gpu_buf(dev, vb[g]);
+        free_gpu_buf(dev, ib[g]);
+        free_gpu_buf(dev, blas_buf[g]);
+        free_gpu_buf(dev, blas_scratch[g]);
+    }
+    free_gpu_buf(dev, inst_buf);
+    free_gpu_buf(dev, tlas_buf);
+    free_gpu_buf(dev, tlas_scratch);
+    free_gpu_buf(dev, out_buf);
+    free_gpu_buf(dev, stage_buf);
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyDevice(dev, NULL);
     vkDestroyInstance(inst, NULL);
-    return (non_sky > 50000 && unique_check) ? 0 : 1;
+    return passed ? 0 : 1;
 }

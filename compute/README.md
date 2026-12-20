@@ -2,6 +2,8 @@
 
 From-scratch, zero-VM, zero-CUDA native macOS ARM64 GPU compute, ray-tracing, and hardware media stack driving an external **NVIDIA RTX 5070 (Blackwell GB205, `sm_120`, 48 SMs, 48 4th-Gen RT Cores, 12 GB GDDR7)** over USB4/PCIe Gen4 x4 via `NVGPUDirect.kext`.
 
+The optional [native ARM64 CUDA runtime and cuBLAS client](cuda/README.md) connects macuda to the existing GPU broker. Use `make -C compute cuda-check` for offline validation or `make -C compute cuda-hardware` for the self-cleaning RTX 5070 test.
+
 ## Architecture
 
 | Layer | Files | Purpose |
@@ -15,6 +17,34 @@ From-scratch, zero-VM, zero-CUDA native macOS ARM64 GPU compute, ray-tracing, an
 | **High-Utilization Kernel Library** | `kernels.py` | Dense & **2:4 Sparse** Tensor Core GEMMs (`MXFP4`, `NVFP4`, `FP8→FP16`, `FP8→FP32`, `INT8`, `FP16`, `BF16`, `TF32`), **Persistent Stream-K TC GEMM**, Split-K + `.ef` reduction, arbitrary-shape `NN`/`NT` TC GEMM, **FP64 `DGEMM` (`DFMA`)**, `+4`-padded `LDS.128` & dual-issue FP32 `SGEMM`, **Blackwell TMA bulk copy (`UBLKCP.G.S` / `UBLKCP.S.G`)**, `.ef` GDDR7 streaming `vecadd`/copy, **GPU-side 1/2/3-level BVH builder (`GR0 → TTU`)**, **4th-Gen RT Core ray-query, primary+shadow, Any-Hit cutout, and procedural AABB ray-sphere kernels**, and **NVDEC0 KBL 16Bx1 / 16Bx2 unswizzle kernels** |
 | **Python Compute SDK** | `nvgpu_compute.py` | Clean `ctypes` + `numpy` wrapper (`Device`, `Buffer`, `PinnedBuffer`, `Kernel`, `telemetry()`, `vram_stats()`, `pin_host()`, `memcpy_async(..., ce=0|1)`, `gr_wait_ce()`, `ce_wait_gr()`, `video_init()`, `video_sync_nop()`, `nvdec_decode()`, `nvjpg_execute()`, `nvenc_encode()`, `launch_chain()`, `launch_batch()`, `launch_async()`) |
 | **Benchmarks & Tests** | `src/nvgpu_boot_test.c`, `src/nvgpu_ce_test.c`, `src/nvgpu_compute_test.c`, `benchmarks/bench_rtx5070.py`, `benchmarks/bench_tensor_cores.py`, `benchmarks/bench_peak_utilization.py`, `benchmarks/bench_video_and_rt.py`, `benchmarks/bench_section_a.py` | End-to-end live hardware verification suites across every engine and microarchitecture feature |
+
+## Verification
+
+Build the parent userspace SDK first. Native verification uses sibling Mesa headers, the Homebrew Vulkan loader, glslangValidator and spirv-val. From the repository root run
+
+```sh
+make -C compute verify-build verify-host
+python3 compute/compiler/fetch_tinymesa.py --check
+python3 -B -m unittest compute.benchmarks.test_media_validation
+python3 -B compute/benchmarks/bench_media_codecs.py --cpu-only
+```
+
+See [restoring the compiler](compiler/TINYMESA.md) for the pinned ARM64 dependency. The live runner requires exclusive ownership, retains logs under `compute/build`, verifies the firmware halt and fails on reset fallback.
+
+```sh
+compute/tests/run_vulkan.sh
+compute/tests/run_vulkan.sh gaps multi aaa
+```
+
+Run `compute/tests/run_vulkan.sh upload` to isolate the shader upload test from the default suite. It specializes and executes 8,192 compute pipelines in eight batches. Each batch forces a zero-initialized device-local allocation after shader uploads, checks the shader writes and the entire untouched region on readback, then dirties the VRAM before freeing it. The graphics queue waits on a signal from the separate compute queue. A host timeline gate holds both queues pending while the next pipeline grows shader scratch memory and each queue receives a replacement submission. The size exercises both whole rows and a partial row in the copy engine.
+
+Vulkan GART mappings now use the coherent system aperture with GPU L2 caching disabled. This covers command streams and staging buffers that the CPU rewrites between submissions. Completion releases still wait for GPU work. The broker no longer uses `NVGPU_GART_UNCACHED` or `NVGPU_L2_FLUSH_MODE` to select this path. If the private upload timeline misses its five-second deadline, NVK requests a channel drain of up to ten seconds and checks the original timeline again. A failed full drain ends that client session so disconnect cleanup can drain the channels before freeing memory.
+
+The default tests check memory accounting, concurrent devices, NVX indices, compute, graphics, ray tracing and optical flow. The extended run opts into BAR1 for the mapped-memory, tiled-clear and H.264 case. The multiprocess fixture terminates only its disposable test client with remote BAR1 disabled. The stress suite creates windows at two resolutions. Set `NVGPU_DUAL_CE=1` before the stress run to try the second physical copy engine.
+
+Opaque FDs refer to allocations within a single live owner. They cannot cross broker restarts or act as Linux DMA-BUF handles. Each live token consumes an observer descriptor. Synchronize access separately. Memory budget estimates cannot reserve contiguous DART space.
+
+Run standalone media with the broker stopped. `python3 -B compute/benchmarks/bench_media_codecs.py --live --case hevc` checks five decoded frames against ffmpeg. Native AV1 decode and encode probes have known firmware failures. Keep failed encoders isolated. Benchmark tables below are workload-specific historical measurements. The native GPU BLAS builder supports 1–1,728 triangles per BLAS. Run `python3 -B compute/tests/test_bvh.py` with NumPy to validate all GPU layout sizes and CPU-built triangle records through 20,737 triangles offline.
 
 ## Build & Run
 

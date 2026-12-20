@@ -10,6 +10,7 @@
 #include "nvgpu_rm.h"
 
 #include <errno.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,7 +38,6 @@
 #define NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2      0x00731381U
 
 #define NV0073_CTRL_SET_OD_MAX_PACKET_SIZE            36U
-#define NV0073_CTRL_DP_CMD_ENABLE_VRR_STAGE_DRIVER_BEGIN 3U
 #define NV0073_CTRL_DP_CMD_ENABLE_VRR_STAGE_RESET_MONITOR 6U
 
 /* Exact 620.85.02 Wire Structs */
@@ -191,11 +191,21 @@ static uint32_t disp_next_handle(NVGPURm *rm) {
     return rm->next_handle++;
 }
 
+static bool edid_block_valid(const uint8_t *block) {
+    unsigned sum = 0;
+    for (size_t i = 0; i < 128; i++) sum += block[i];
+    return (sum & 255U) == 0;
+}
+
 static void parse_edid_preferred_timing(NVGPUDisplayOutput *out) {
-    if (!out->edid_valid || out->edid_size < 128) return;
+    static const uint8_t header[8] = { 0, 255, 255, 255, 255, 255, 255, 0 };
+    out->edid_valid = out->edid_size >= 128 &&
+                      !memcmp(out->edid, header, sizeof(header)) &&
+                      edid_block_valid(out->edid);
+    if (!out->edid_valid) return;
     const uint8_t *dtd = out->edid + 54; /* 1st Detailed Timing Descriptor */
     uint32_t pclk_10khz = (uint32_t)dtd[0] | ((uint32_t)dtd[1] << 8);
-    if (pclk_10khz != 0) {
+    if (pclk_10khz != 0 && !(dtd[17] & 0x80)) {
         uint32_t h_active = (uint32_t)dtd[2] | (((uint32_t)(dtd[4] >> 4)) << 8);
         uint32_t h_blank  = (uint32_t)dtd[3] | (((uint32_t)(dtd[4] & 0xFU)) << 8);
         uint32_t v_active = (uint32_t)dtd[5] | (((uint32_t)(dtd[7] >> 4)) << 8);
@@ -208,23 +218,11 @@ static void parse_edid_preferred_timing(NVGPUDisplayOutput *out) {
         }
     }
 
-    /* Parse Monitor Range Limits (tag 0xFD) in base block descriptors 1..4 for Adaptive-Sync VRR */
-    for (uint32_t i = 0; i < 4; i++) {
-        const uint8_t *d = out->edid + 54 + i * 18;
-        if (d[0] == 0 && d[1] == 0 && d[2] == 0 && d[3] == 0xFD) {
-            uint32_t vmin = d[5] + ((d[4] & 0x01U) ? 255U : 0U);
-            uint32_t vmax = d[6] + ((d[4] & 0x02U) ? 255U : 0U);
-            if (vmax > vmin && vmin >= 24 && vmax <= 1000) {
-                out->vrr_capable = true;
-                out->vrr_min_hz  = vmin;
-                out->vrr_max_hz  = vmax;
-            }
-        }
-    }
-
-    /* Parse CTA-861 extension block (block 1, offset 128) for HDR10 Static Metadata & HDMI 2.1 VRR */
-    if (out->edid_size >= 256 && out->edid[128] == 0x02U) {
-        const uint8_t *ext = out->edid + 128;
+    /* A generic vertical range descriptor does not prove variable refresh.
+     * Only use explicit capability data in complete, checksummed CTA blocks. */
+    for (uint32_t i = 1; i <= out->edid[126] && (i + 1) * 128 <= out->edid_size; i++) {
+        const uint8_t *ext = out->edid + i * 128;
+        if (ext[0] != 0x02 || !edid_block_valid(ext)) continue;
         uint32_t dtd_off = ext[2];
         if (dtd_off > 4 && dtd_off <= 127) {
             uint32_t pos = 4;
@@ -236,22 +234,16 @@ static void parse_edid_preferred_timing(NVGPUDisplayOutput *out) {
                 const uint8_t *db = ext + pos + 1;
                 if (tag == 7 && len >= 3 && db[0] == 0x06U) {
                     /* HDR Static Metadata Data Block: byte 1 = supported EOTF mask (bit 2 = ST2084 PQ) */
-                    if (db[1] & (1U << 2)) {
+                    if ((db[1] & (1U << 2)) && (db[2] & 1U)) {
                         out->hdr10_supported = true;
-                        if (len >= 4) {
-                            /* 50 * 2^(CV / 32) nits approximation via table-free exp2 */
-                            uint32_t cv = db[3];
-                            double lum = 50.0;
-                            if (cv > 0) {
-                                /* pow(2, cv/32.0) via simple scaling without linking -lm */
-                                double x = (double)cv / 32.0;
-                                int xi = (int)x;
-                                double xf = x - (double)xi;
-                                double frac = 1.0 + xf * (0.693147 + xf * (0.240226 + xf * 0.055504));
-                                lum = 50.0 * frac;
-                                for (int k = 0; k < xi && k < 12; k++) lum *= 2.0;
-                            }
+                        if (len >= 4 && db[3]) {
+                            double lum = 50.0 * exp2((double)db[3] / 32.0);
                             out->hdr_max_lum_nits = (uint32_t)(lum + 0.5);
+                            if (len >= 6 && db[5]) {
+                                double fraction = db[5] / 255.0;
+                                out->hdr_min_lum_nits =
+                                    (uint32_t)(lum * fraction * fraction / 100.0 + 0.5);
+                            }
                         }
                     }
                 } else if (tag == 3 && len >= 10 &&
@@ -274,8 +266,12 @@ static void parse_edid_preferred_timing(NVGPUDisplayOutput *out) {
 int nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info) {
     if (!disp || !disp->ctx) return -1;
     NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm) return -ENODEV;
     uint32_t st = 0;
 
+    if (out_info) memset(out_info, 0, sizeof(*out_info));
+    memset(disp->info.outputs, 0, sizeof(disp->info.outputs));
+    disp->info.num_heads = 0;
     disp->info.num_outputs    = 0;
     disp->info.supported_mask = 0;
     disp->info.connected_mask = 0;
@@ -284,7 +280,7 @@ int nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info) {
     Nv0073NumHeadsParams nh;
     memset(&nh, 0, sizeof(nh));
     if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS,
-                      &nh, sizeof(nh), &st) == 0) {
+                      &nh, sizeof(nh), &st) == 0 && !st) {
         disp->info.num_heads = nh.numHeads;
     }
 
@@ -292,18 +288,18 @@ int nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info) {
     Nv0073SupportedParams sup;
     memset(&sup, 0, sizeof(sup));
     if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED,
-                      &sup, sizeof(sup), &st) == 0) {
+                      &sup, sizeof(sup), &st) == 0 && !st) {
         disp->info.supported_mask = sup.displayMask;
-    }
+    } else return -EIO;
 
     /* 3. Query currently connected (hotplug) display ID bitmask */
     Nv0073ConnectStateParams cs;
     memset(&cs, 0, sizeof(cs));
     cs.displayMask = disp->info.supported_mask;
-    if (disp->info.supported_mask != 0 &&
-        nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
-                      &cs, sizeof(cs), &st) == 0) {
-        disp->info.connected_mask = cs.displayMask;
+    if (disp->info.supported_mask != 0) {
+        if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE,
+                      &cs, sizeof(cs), &st) != 0 || st) return -EIO;
+        disp->info.connected_mask = cs.displayMask & disp->info.supported_mask;
     }
 
     /* 4. Enumerate each supported display output + connector + EDID */
@@ -319,7 +315,7 @@ int nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info) {
 
         Nv0073GetTypeParams tp = { .subDeviceInstance = 0, .displayId = bit, .displayType = 0 };
         if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_GET_TYPE,
-                          &tp, sizeof(tp), &st) == 0) {
+                          &tp, sizeof(tp), &st) == 0 && !st) {
             out->display_type = tp.displayType;
         }
 
@@ -327,7 +323,7 @@ int nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info) {
         memset(&cd, 0, sizeof(cd));
         cd.displayId = bit;
         if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_GET_CONNECTOR_DATA,
-                          &cd, sizeof(cd), &st) == 0 && cd.count > 0) {
+                          &cd, sizeof(cd), &st) == 0 && !st && cd.count > 0) {
             out->connector_type = cd.data[0].type;
         }
 
@@ -337,11 +333,10 @@ int nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info) {
                 ed->displayId  = bit;
                 ed->bufferSize = sizeof(ed->edidBuffer);
                 if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_GET_EDID_V2,
-                                  ed, sizeof(*ed), &st) == 0 && ed->bufferSize >= 128) {
+                                  ed, sizeof(*ed), &st) == 0 && !st && ed->bufferSize >= 128) {
                     uint32_t cpy = ed->bufferSize > sizeof(out->edid) ? sizeof(out->edid) : ed->bufferSize;
                     memcpy(out->edid, ed->edidBuffer, cpy);
                     out->edid_size  = cpy;
-                    out->edid_valid = true;
                     parse_edid_preferred_timing(out);
                 }
                 free(ed);
@@ -369,7 +364,7 @@ int nvgpu_disp_init(NVGPUContext *ctx, NVGPUDisplay **out_disp, NVGPUDisplayInfo
     /* 1. Allocate NV04_DISPLAY_COMMON (0x0073) under h_device */
     disp->h_disp_common = disp_next_handle(rm);
     if (nvgpu_rm_alloc(rm, rm->h_device, disp->h_disp_common, NV04_DISPLAY_COMMON,
-                       NULL, 0, &st) != 0) {
+                       NULL, 0, &st) != 0 || st) {
         fprintf(stderr, "[disp] NV04_DISPLAY_COMMON (0x0073) alloc failed: status=0x%x\n", st);
         disp->h_disp_common = 0;
         free(disp);
@@ -382,14 +377,18 @@ int nvgpu_disp_init(NVGPUContext *ctx, NVGPUDisplay **out_disp, NVGPUDisplayInfo
     };
     for (size_t i = 0; i < sizeof(disp_classes) / sizeof(disp_classes[0]); i++) {
         uint32_t h = disp_next_handle(rm);
-        if (nvgpu_rm_alloc(rm, rm->h_device, h, disp_classes[i], NULL, 0, &st) == 0) {
+        if (nvgpu_rm_alloc(rm, rm->h_device, h, disp_classes[i], NULL, 0, &st) == 0 && !st) {
             disp->h_disp          = h;
             disp->info.disp_class = disp_classes[i];
             break;
         }
     }
 
-    nvgpu_disp_probe(disp, out_info);
+    int rc = nvgpu_disp_probe(disp, out_info);
+    if (rc != 0) {
+        nvgpu_disp_destroy(disp);
+        return rc;
+    }
 
     printf("[disp] NV_DISPLAY online: common=0x0073 class=0x%04x heads=%u supported=0x%x connected=0x%x (%u outputs)\n",
            disp->info.disp_class, disp->info.num_heads,
@@ -399,41 +398,23 @@ int nvgpu_disp_init(NVGPUContext *ctx, NVGPUDisplay **out_disp, NVGPUDisplayInfo
     return 0;
 }
 
-static void disp_try_init_channels(NVGPUDisplay *disp) {
-    if (!disp || !disp->h_disp || disp->info.connected_mask == 0 || disp->info.core_chan_ready)
-        return;
-    NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
-    uint32_t st = 0;
-    uint32_t core_cls = (disp->info.disp_class & 0xFFF0U) | 0x000DU; /* NVC97D / NVCA7D / NVCC7D */
-    uint32_t win_cls  = (disp->info.disp_class & 0xFFF0U) | 0x000EU; /* NVC97E / NVCA7E / NVCC7E */
-    uint32_t hc = disp_next_handle(rm);
-    if (nvgpu_rm_alloc(rm, disp->h_disp, hc, core_cls, NULL, 0, &st) == 0) {
-        disp->h_core_chan = hc;
-        disp->info.core_chan_ready = true;
+static const NVGPUDisplayOutput *connected_output(const NVGPUDisplay *disp, uint32_t id) {
+    for (uint32_t i = 0; i < disp->info.num_outputs; ++i) {
+        const NVGPUDisplayOutput *out = &disp->info.outputs[i];
+        if (out->connected && out->display_id == id) return out;
     }
-    uint32_t hw = disp_next_handle(rm);
-    if (nvgpu_rm_alloc(rm, disp->h_disp, hw, win_cls, NULL, 0, &st) == 0) {
-        disp->h_win_chan = hw;
-        disp->info.win_chan_ready = true;
-        disp->info.num_windows = 1;
-    }
+    return NULL;
 }
 
 int nvgpu_disp_scanout_vram(NVGPUDisplay *disp, uint32_t display_id,
                             uint64_t vram_pa, uint32_t width, uint32_t height,
                             uint32_t stride_bytes) {
-    if (!disp || !disp->h_disp || vram_pa == 0 || width == 0 || height == 0 || stride_bytes == 0)
-        return -1;
-    if ((disp->info.connected_mask & display_id) == 0) {
-        fprintf(stderr, "[disp] display_id=0x%x is not physically connected (connected_mask=0x%x)\n",
-                display_id, disp->info.connected_mask);
-        return -ENODEV;
-    }
-    disp_try_init_channels(disp);
-    printf("[disp] Scanout requested for connected display 0x%x (%ux%u stride=%u vram_pa=0x%llx core=%d win=%d)\n",
-           display_id, width, height, stride_bytes, (unsigned long long)vram_pa,
-           disp->info.core_chan_ready ? 1 : 0, disp->info.win_chan_ready ? 1 : 0);
-    return 0;
+    if (!disp || !display_id || !vram_pa || !width || !height || !stride_bytes)
+        return -EINVAL;
+    if (!connected_output(disp, display_id)) return -ENODEV;
+    /* RM channel allocation alone cannot flip an image.  Until a modeset,
+     * pitch/format selection and flip completion exist, leave the GPU alone. */
+    return -ENOTSUP;
 }
 
 static uint16_t cie_to_u16_le(float v) {
@@ -450,61 +431,47 @@ static uint8_t infoframe_checksum(const uint8_t *pkt, size_t len) {
 
 int nvgpu_disp_set_vrr(NVGPUDisplay *disp, const NVGPUDisplayVrrConfig *cfg) {
     if (!disp || !disp->ctx || !disp->h_disp_common || !cfg) return -EINVAL;
-    if ((disp->info.connected_mask & cfg->display_id) == 0) {
-        return -ENODEV;
-    }
+    if (!connected_output(disp, cfg->display_id)) return -ENODEV;
+    /* DRIVER_ENABLE_BEGIN alone does not complete link negotiation. Do
+     * not change monitor state until the complete modeset path exists.
+     * Keep the reset path available for cleanup. */
+    if (cfg->enable) return -ENOTSUP;
     NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm) return -ENODEV;
     uint32_t st = 0;
 
-    /* 1. Register VRR display info with GSP-RM */
-    Nv0073VrrDisplayInfoParams vinfo;
-    memset(&vinfo, 0, sizeof(vinfo));
-    vinfo.displayId = cfg->display_id;
-    vinfo.bAddition = cfg->enable ? 1U : 0U;
-    (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SYSTEM_VRR_DISPLAY_INFO,
-                        &vinfo, sizeof(vinfo), &st);
-
-    /* 2. Enable / disable DP Adaptive-Sync MSA ignore timing param */
-    Nv0073DpSetMsaV2Params msa;
-    memset(&msa, 0, sizeof(msa));
-    msa.displayId = cfg->display_id;
-    msa.bEnableMSA = 1U;
-    msa.featureMask.miscMask[1] = (1U << 6); /* IGNORE_MSA_TIMING_PARAM */
-    msa.featureValues.misc[1] = cfg->enable ? (1U << 6) : 0U;
-    (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2,
-                        &msa, sizeof(msa), &st);
-
-    /* 3. Enable / reset DP VRR state machine */
-    Nv0073DpEnableVrrParams evrr;
-    memset(&evrr, 0, sizeof(evrr));
-    evrr.displayId = cfg->display_id;
-    evrr.cmd = cfg->enable ? NV0073_CTRL_DP_CMD_ENABLE_VRR_STAGE_DRIVER_BEGIN
-                           : NV0073_CTRL_DP_CMD_ENABLE_VRR_STAGE_RESET_MONITOR;
+    Nv0073DpEnableVrrParams evrr = {
+        .displayId = cfg->display_id,
+        .cmd = NV0073_CTRL_DP_CMD_ENABLE_VRR_STAGE_RESET_MONITOR,
+    };
     int rc = nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_ENABLE_VRR,
                            &evrr, sizeof(evrr), &st);
-
-    /* 4. Configure VRR pstate switching / vblank stretch */
-    Nv0073ConfigVrrPstateSwitchParams ps;
-    memset(&ps, 0, sizeof(ps));
-    ps.displayId = cfg->display_id;
-    ps.bVrrState = cfg->enable ? 1U : 0U;
-    ps.bVrrDirty = 1U;
-    ps.bVrrEnabled = cfg->enable ? 1U : 0U;
-    if (cfg->enable && cfg->min_refresh_hz > 0 && cfg->max_refresh_hz > cfg->min_refresh_hz) {
-        ps.maxVblankExtension = (cfg->max_refresh_hz * 1000U) / cfg->min_refresh_hz;
-    }
-    (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SYSTEM_CONFIG_VRR_PSTATE_SWITCH,
-                        &ps, sizeof(ps), &st);
-
-    return rc == 0 ? 0 : -EIO;
+    if (rc || st || evrr.result) return -EIO;
+    Nv0073DpSetMsaV2Params msa = { .displayId = cfg->display_id, .bEnableMSA = 1 };
+    msa.featureMask.miscMask[1] = (1U << 6);
+    if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2,
+                      &msa, sizeof(msa), &st) || st) return -EIO;
+    Nv0073ConfigVrrPstateSwitchParams ps = { .displayId = cfg->display_id, .bVrrDirty = 1 };
+    if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SYSTEM_CONFIG_VRR_PSTATE_SWITCH,
+                      &ps, sizeof(ps), &st) || st) return -EIO;
+    Nv0073VrrDisplayInfoParams vinfo = { .displayId = cfg->display_id };
+    rc = nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SYSTEM_VRR_DISPLAY_INFO,
+                       &vinfo, sizeof(vinfo), &st);
+    return !rc && !st ? 0 : -EIO;
 }
 
 int nvgpu_disp_set_hdr10_metadata(NVGPUDisplay *disp, const NVGPUDisplayHdr10Metadata *meta) {
     if (!disp || !disp->ctx || !disp->h_disp_common || !meta) return -EINVAL;
-    if ((disp->info.connected_mask & meta->display_id) == 0) {
-        return -ENODEV;
-    }
+    const NVGPUDisplayOutput *out = connected_output(disp, meta->display_id);
+    if (!out) return -ENODEV;
+    if (meta->enable && (!out->hdr10_supported || meta->eotf != 2)) return -ENOTSUP;
+    if (!isfinite(meta->max_mastering_lum) || !isfinite(meta->min_mastering_lum) ||
+        meta->min_mastering_lum < 0 || meta->max_mastering_lum < meta->min_mastering_lum ||
+        !isfinite(meta->white_x) || !isfinite(meta->white_y)) return -EINVAL;
+    for (int i = 0; i < 3; i++)
+        if (!isfinite(meta->primaries_x[i]) || !isfinite(meta->primaries_y[i])) return -EINVAL;
     NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm) return -ENODEV;
     uint32_t st = 0;
 
     /* Pack CTA-861.3 Dynamic Range and Mastering (DRM) InfoFrame (type 0x87, ver 0x01, len 26) */
@@ -544,14 +511,15 @@ int nvgpu_disp_set_hdr10_metadata(NVGPUDisplay *disp, const NVGPUDisplayHdr10Met
 
     int rc = nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET,
                            &pkt, sizeof(pkt), &st);
+    if (rc || st) return -EIO;
 
     Nv0073SetOdPacketCtrlParams ctrl;
     memset(&ctrl, 0, sizeof(ctrl));
     ctrl.displayId = meta->display_id;
     ctrl.type = 0x87U;
     ctrl.transmitControl = meta->enable ? 1U : 0U;
-    (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET_CTRL,
-                        &ctrl, sizeof(ctrl), &st);
+    if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET_CTRL,
+                        &ctrl, sizeof(ctrl), &st) || st) return -EIO;
 
     if (meta->bt2020) {
         /* AVI InfoFrame (type 0x82, ver 0x02, len 13) signaling BT.2020 RGB colorimetry */
@@ -563,14 +531,14 @@ int nvgpu_disp_set_hdr10_metadata(NVGPUDisplay *disp, const NVGPUDisplayHdr10Met
         avi.aPacket[0] = 0x82U;
         avi.aPacket[1] = 0x02U;
         avi.aPacket[2] = 13U;
-        avi.aPacket[6] = (3U << 6);          /* C1:C0 = Extended Colorimetry */
-        avi.aPacket[7] = (6U << 4);          /* EC2:EC0 = BT.2020 RGB/YCbCr */
+        avi.aPacket[5] = (3U << 6);          /* C1:C0 = Extended Colorimetry */
+        avi.aPacket[6] = (6U << 4);          /* EC2:EC0 = BT.2020 RGB/YCbCr */
         avi.aPacket[3] = infoframe_checksum(avi.aPacket, avi.packetSize);
-        (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET,
+        rc = nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET,
                             &avi, sizeof(avi), &st);
     }
 
-    return rc == 0 ? 0 : -EIO;
+    return !rc && !st ? 0 : -EIO;
 }
 
 void nvgpu_disp_destroy(NVGPUDisplay *disp) {

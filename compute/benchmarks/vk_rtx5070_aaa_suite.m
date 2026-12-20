@@ -12,7 +12,7 @@
  *       - Write via placed pointer -> GPU copy -> readback bit-exact -> UNMAP_RESERVE verify
  *   [3] VK_EXT_memory_budget Live GDDR7 VRAM Usage:
  *       - Allocate 256 MB DEVICE_LOCAL GDDR7, verify heapUsage delta matches live RM stats
- *   [4] Dual-CE Dedicated Async Transfer Queues (Family 1, Queues 0 & 1: COPY5 + COPY0):
+ *   [4] Two Transfer Queues:
  *       - Parallel cross-queue H2D/D2D/D2H transfers synchronized with 64-bit Vulkan
  *         timeline semaphores (VK_KHR_timeline_semaphore) + bit-exact verify & GB/s
  *   [5] >512 MB Host-Visible Staging Stress (768 MB GART Pool, zero redundant memset):
@@ -23,12 +23,12 @@
  *       - Create sparse VkBuffer, queue GPU work -> async vkQueueBindSparse (non-blocking) ->
  *         GPU write+readback verify with zero page faults
  *   [8] High-Resolution Native macOS CAMetalLayer 3D Benchmark (1080p & 1440p):
- *       - 64 rotating lit 3D cubes (2,304 tris/frame) rendered via 0xCE97 + D32 depth ->
+ *       - 64 rotating lit 3D cubes (768 tris/frame) rendered via 0xCE97 + D32 depth ->
  *         zero-copy 16KB-aligned Metal WSI at 1920x1080 and 2560x1440 (60 frames each)
  */
 
 #define VK_USE_PLATFORM_METAL_EXT
-#include <vulkan/vulkan.h>
+#include "vk_rtx5070_test.h"
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <mach/mach_vm.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -83,14 +84,15 @@ static uint32_t *load_spv(const char *path, size_t *out_bytes) {
     return buf;
 }
 
-static void create_buf(VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
+static void create_buf_for_queues(const uint32_t *families, VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
                        VkDeviceSize size, VkBufferUsageFlags usage,
                        VkMemoryPropertyFlags props, VkBuffer *out_buf, VkDeviceMemory *out_mem) {
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = size,
         .usage = usage,
-        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .sharingMode = families ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
+        .queueFamilyIndexCount = families ? 2 : 0, .pQueueFamilyIndices = families,
     };
     VK_CHECK(vkCreateBuffer(dev, &bci, NULL, out_buf));
     VkMemoryRequirements mr;
@@ -102,6 +104,12 @@ static void create_buf(VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
     };
     VK_CHECK(vkAllocateMemory(dev, &mai, NULL, out_mem));
     VK_CHECK(vkBindBufferMemory(dev, *out_buf, *out_mem, 0));
+}
+
+static void create_buf(VkDevice dev, const VkPhysicalDeviceMemoryProperties *mp,
+                       VkDeviceSize size, VkBufferUsageFlags usage,
+                       VkMemoryPropertyFlags props, VkBuffer *out_buf, VkDeviceMemory *out_mem) {
+    create_buf_for_queues(NULL, dev, mp, size, usage, props, out_buf, out_mem);
 }
 
 /* =========================================================================
@@ -185,8 +193,8 @@ static void test_persistent_multi_device(VkPhysicalDevice pdev, uint32_t gfx_fam
     double cold_ms = (double)(t1 - t0) / 1e6;
     double warm_ms = (double)(t3 - t2) / 1e6;
     double conc_ms = (double)(t4 - t3) / 1e6;
-    printf("  PASS=YES | Cold boot=%.1f ms | Warm recreate=%.2f ms (%.0fx faster!) | Concurrent 2nd VkDevice=%.2f ms\n",
-           cold_ms, warm_ms, cold_ms / (warm_ms > 0.01 ? warm_ms : 0.01), conc_ms);
+    printf("  PASS=%s | First device=%.1f ms | Recreate=%.2f ms | Concurrent 2nd VkDevice=%.2f ms\n",
+           warm_ms <= 500.0 ? "YES" : "NO", cold_ms, warm_ms, conc_ms);
     if (warm_ms > 500.0) {
         fprintf(stderr, "FAIL: Warm recreate took %.1f ms (expected persistent context <500 ms)!\n", warm_ms);
         exit(1);
@@ -273,7 +281,22 @@ static void test_map_memory_placed(VkDevice dev, VkQueue queue, VkCommandPool po
         .memory = src_mem,
     };
     VK_CHECK(pfnUnmapMemory2(dev, &unmap_info));
-    munmap(reserved, sz);
+    /* Verify the reservation still covers the address range, with no access.
+     * Do not dereference it (and never probe an unmapped page by faulting). */
+    mach_vm_address_t base = (mach_vm_address_t)reserved;
+    mach_vm_size_t length = 0;
+    vm_region_basic_info_data_64_t info = {0};
+    mach_msg_type_number_t ninfo = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    kern_return_t kr = mach_vm_region(mach_task_self(), &base, &length, VM_REGION_BASIC_INFO_64,
+                                      (vm_region_info_t)&info, &ninfo, &object);
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    if (kr != KERN_SUCCESS || base > (mach_vm_address_t)reserved ||
+        base + length < (mach_vm_address_t)reserved + sz || info.protection != VM_PROT_NONE) {
+        fprintf(stderr, "FAIL: placed reservation missing or accessible after unmap\n");
+        exit(1);
+    }
+    if (munmap(reserved, sz)) { perror("munmap"); exit(1); }
 
     printf("  PASS=%s | Placed VA=%p (2 MB) | GPU copy verify errors=%u | UNMAP_RESERVE OK\n",
            errors == 0 ? "YES" : "NO", reserved, errors);
@@ -324,22 +347,23 @@ static void test_memory_budget(VkPhysicalDevice pdev, VkDevice dev,
 }
 
 /* =========================================================================
- * [Test 4] Dual-CE Dedicated Async Transfer Queues + 64-bit Timeline Sync
+ * [Test 4] Two Transfer Queues + 64-bit Timeline Sync
  * ========================================================================= */
 static void test_dual_transfer_queues(VkDevice dev, VkQueue gfx_q, VkQueue xfer_q0, VkQueue xfer_q1,
                                       uint32_t gfx_fam, uint32_t xfer_fam,
                                       const VkPhysicalDeviceMemoryProperties *mp) {
-    printf("\n--- [4/8] Dual-CE Dedicated Async Transfer Queues (COPY5 + COPY0) + 64-bit Timeline Sync ---\n");
+    printf("\n--- [4/8] Two Transfer Queues + 64-bit Timeline Sync ---\n");
     const VkDeviceSize sz = 32ULL * 1024ULL * 1024ULL; /* 32 MB per stream = 64 MB total */
     VkMemoryPropertyFlags host_props = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     VkMemoryPropertyFlags dev_props  = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 
+    const uint32_t families[] = {xfer_fam, gfx_fam};
     VkBuffer s_in0, s_in1, v_buf0, v_buf1, s_out0, s_out1;
     VkDeviceMemory m_in0, m_in1, m_v0, m_v1, m_out0, m_out1;
     create_buf(dev, mp, sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_props, &s_in0, &m_in0);
     create_buf(dev, mp, sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_props, &s_in1, &m_in1);
-    create_buf(dev, mp, sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, dev_props, &v_buf0, &m_v0);
-    create_buf(dev, mp, sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, dev_props, &v_buf1, &m_v1);
+    create_buf_for_queues(families, dev, mp, sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, dev_props, &v_buf0, &m_v0);
+    create_buf_for_queues(families, dev, mp, sz, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, dev_props, &v_buf1, &m_v1);
     create_buf(dev, mp, sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_props, &s_out0, &m_out0);
     create_buf(dev, mp, sz, VK_BUFFER_USAGE_TRANSFER_DST_BIT, host_props, &s_out1, &m_out1);
 
@@ -424,7 +448,7 @@ static void test_dual_transfer_queues(VkDevice dev, VkQueue gfx_q, VkQueue xfer_
     VK_CHECK(vkMapMemory(dev, m_out0, 0, sz, 0, (void **)&o0));
     VK_CHECK(vkMapMemory(dev, m_out1, 0, sz, 0, (void **)&o1));
     uint32_t errs = 0;
-    for (uint32_t i = 0; i < n32; i += 64) {
+    for (uint32_t i = 0; i < n32; i++) {
         if (o0[i] != 0xAA000000U + i) errs++;
         if (o1[i] != 0xBB000000U + i) errs++;
     }
@@ -467,19 +491,28 @@ static void test_large_gart_staging(VkDevice dev, const VkPhysicalDeviceMemoryPr
     }
     uint64_t t1 = now_ns();
 
-    /* Touch first & last allocation to prove coherent CPU visibility */
-    uint32_t *p = NULL;
-    VK_CHECK(vkMapMemory(dev, mems[N - 1], 0, 4096, 0, (void **)&p));
-    p[0] = 0xCAFE5070U;
-    uint32_t check = p[0];
-    vkUnmapMemory(dev, mems[N - 1]);
+    /* Check independent mappings across the whole pool before releasing it. */
+    uint32_t check = 0;
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t *p = NULL;
+        VK_CHECK(vkMapMemory(dev, mems[i], 0, chunk, 0, (void **)&p));
+        p[0] = 0xcafe5070U ^ i;
+        p[chunk / sizeof(*p) - 1] = ~p[0];
+        vkUnmapMemory(dev, mems[i]);
+    }
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t *p = NULL;
+        VK_CHECK(vkMapMemory(dev, mems[i], 0, chunk, 0, (void **)&p));
+        if (p[0] != (0xcafe5070U ^ i) || p[chunk / sizeof(*p) - 1] != ~p[0]) check++;
+        vkUnmapMemory(dev, mems[i]);
+    }
 
     for (uint32_t i = 0; i < N; i++) {
         vkDestroyBuffer(dev, bufs[i], NULL);
         vkFreeMemory(dev, mems[i], NULL);
     }
 
-    /* Second pass: allocate 48 x 16 MB from warm freelist (proves zero redundant memset!) */
+    /* Second pass: allocate 48 x 16 MB after freeing the initial pool */
     uint64_t t2 = now_ns();
     for (uint32_t i = 0; i < N; i++) {
         create_buf(dev, mp, chunk, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host_props, &bufs[i], &mems[i]);
@@ -490,10 +523,10 @@ static void test_large_gart_staging(VkDevice dev, const VkPhysicalDeviceMemoryPr
         vkFreeMemory(dev, mems[i], NULL);
     }
 
-    printf("  PASS=%s | 768 MB (48x16 MB) cold=%.1f ms | warm reuse=%.1f ms | check=0x%08x\n",
-           check == 0xCAFE5070U ? "YES" : "NO",
+    printf("  PASS=%s | 768 MB (48x16 MB) cold=%.1f ms | warm reuse=%.1f ms | mapping_errors=%u\n",
+           check == 0 ? "YES" : "NO",
            (double)(t1 - t0) / 1e6, (double)(t3 - t2) / 1e6, check);
-    if (check != 0xCAFE5070U) exit(1);
+    if (check != 0) exit(1);
 }
 
 /* =========================================================================
@@ -604,6 +637,20 @@ static void test_async_sparse_bind(VkDevice dev, VkQueue queue, VkCommandPool po
         .signalSemaphoreCount = 1, .pSignalSemaphores = &tl_sem,
     };
 
+    /* A regressed synchronous bind must not wait forever for this thread to
+     * release its own gate. A separate task releases it on timeout as well. */
+    dispatch_semaphore_t release = dispatch_semaphore_create(0);
+    dispatch_group_t group = dispatch_group_create();
+    __block bool timed_out = false;
+    dispatch_group_async(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        timed_out = dispatch_semaphore_wait(release, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0;
+        VkSemaphoreSignalInfo trigger = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+            .semaphore = tl_sem, .value = wait_v,
+        };
+        VK_CHECK(vkSignalSemaphore(dev, &trigger));
+    });
+
     uint64_t t_call0 = now_ns();
     VK_CHECK(vkQueueBindSparse(queue, 1, &bsi, VK_NULL_HANDLE));
     uint64_t t_call1 = now_ns();
@@ -637,9 +684,15 @@ static void test_async_sparse_bind(VkDevice dev, VkQueue queue, VkCommandPool po
     };
     VK_CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
 
-    /* Now release the trigger (val=1) so background VM_BIND worker fires -> unblocks GPU! */
-    VkSemaphoreSignalInfo trigger = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = tl_sem, .value = wait_v };
-    VK_CHECK(vkSignalSemaphore(dev, &trigger));
+    dispatch_semaphore_signal(release);
+    if (dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) {
+        fprintf(stderr, "FAIL: sparse bind release stalled\n");
+        exit(1);
+    }
+#if !__has_feature(objc_arc)
+    dispatch_release(group);
+    dispatch_release(release);
+#endif
 
     VkSemaphoreWaitInfo wi = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, .semaphoreCount = 1, .pSemaphores = &tl_sem, .pValues = &done_v };
     VK_CHECK(vkWaitSemaphores(dev, &wi, 5000000000ULL));
@@ -647,18 +700,20 @@ static void test_async_sparse_bind(VkDevice dev, VkQueue queue, VkCommandPool po
     uint32_t *pout = NULL;
     VK_CHECK(vkMapMemory(dev, m_out, 0, total_sz, 0, (void **)&pout));
     uint32_t sparse_errs = 0, bound_errs = 0;
-    for (uint32_t i = 0; i < (tile_sz / 4); i += 16) {
-        if (pout[i] != 0U) sparse_errs++;
-    }
-    for (uint32_t i = (tile_sz / 4); i < (2 * tile_sz / 4); i += 16) {
-        if (pout[i] != (0x5A5A0000U | (i & 0xFFFFU))) bound_errs++;
+    for (uint32_t i = 0; i < total_sz / 4; i++) {
+        if (i >= tile_sz / 4 && i < 2 * tile_sz / 4) {
+            if (pout[i] != (0x5A5A0000U | (i & 0xFFFFU))) bound_errs++;
+        } else if (pout[i]) {
+            sparse_errs++;
+        }
     }
     vkUnmapMemory(dev, m_out);
 
-    printf("  PASS=%s | Async vkQueueBindSparse returned in %.3f ms (non-blocking!) | unmapped_zero_errs=%u bound_errs=%u\n",
-           (sparse_errs == 0 && bound_errs == 0 && bind_call_ms < 50.0) ? "YES" : "NO",
+    bool passed = !timed_out && !sparse_errs && !bound_errs && bind_call_ms < 50.0;
+    printf("  PASS=%s | Async vkQueueBindSparse returned in %.3f ms | unmapped_zero_errs=%u bound_errs=%u\n",
+           passed ? "YES" : "NO",
            bind_call_ms, sparse_errs, bound_errs);
-    if (sparse_errs != 0 || bound_errs != 0) exit(1);
+    if (!passed) exit(1);
 
     vkFreeCommandBuffers(dev, pool, 1, &cmd);
     vkDestroySemaphore(dev, tl_sem, NULL);
@@ -737,20 +792,27 @@ static void run_wsi_resolution_bench(VkInstance inst, VkPhysicalDevice pdev, VkD
         VkBool32 sup = VK_FALSE;
         VK_CHECK(vkGetPhysicalDeviceSurfaceSupportKHR(pdev, gfx_fam, surface, &sup));
 
+        if (!sup) { fprintf(stderr, "FAIL: unsupported Metal surface\n"); exit(1); }
+        VkSurfaceCapabilitiesKHR caps;
+        VK_CHECK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(pdev, surface, &caps));
+        uint32_t images = caps.minImageCount < 3 ? 3 : caps.minImageCount;
+        if (caps.maxImageCount && images > caps.maxImageCount) images = caps.maxImageCount;
         VkExtent2D ext = { W, H };
+        VkPresentModeKHR mode = rtx_present_mode(pdev, surface);
         VkSwapchainCreateInfoKHR swci = {
             .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-            .surface = surface, .minImageCount = 3,
+            .surface = surface, .minImageCount = images,
             .imageFormat = VK_FORMAT_B8G8R8A8_UNORM, .imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR,
             .imageExtent = ext, .imageArrayLayers = 1, .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
             .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE, .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
-            .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR,
+            .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, .presentMode = mode,
             .clipped = VK_TRUE,
         };
         VkSwapchainKHR sc;
         VK_CHECK(vkCreateSwapchainKHR(dev, &swci, NULL, &sc));
         uint32_t sc_cnt = 0;
         VK_CHECK(vkGetSwapchainImagesKHR(dev, sc, &sc_cnt, NULL));
+        if (!sc_cnt || sc_cnt > 8) { fprintf(stderr, "Unexpected swapchain image count\n"); exit(1); }
         VkImage sc_imgs[8];
         VK_CHECK(vkGetSwapchainImagesKHR(dev, sc, &sc_cnt, sc_imgs));
 
@@ -815,10 +877,12 @@ static void run_wsi_resolution_bench(VkInstance inst, VkPhysicalDevice pdev, VkD
         VkCommandBuffer cmd;
         VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
         VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cmd));
-        VkSemaphore img_avail, render_done;
+        /* A submit fence does not guarantee the presentation wait has retired. */
+        VkSemaphore img_avail, render_done[8];
         VkSemaphoreCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         VK_CHECK(vkCreateSemaphore(dev, &smci, NULL, &img_avail));
-        VK_CHECK(vkCreateSemaphore(dev, &smci, NULL, &render_done));
+        for (uint32_t i = 0; i < sc_cnt; i++)
+            VK_CHECK(vkCreateSemaphore(dev, &smci, NULL, &render_done[i]));
         VkFence fence; VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
         VK_CHECK(vkCreateFence(dev, &fci, NULL, &fence));
 
@@ -845,7 +909,7 @@ static void run_wsi_resolution_bench(VkInstance inst, VkPhysicalDevice pdev, VkD
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
             vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &vb_off);
             vkCmdBindIndexBuffer(cmd, ib, 0, VK_INDEX_TYPE_UINT16);
-            /* 64 draw calls (8x8 grid of spinning lit 3D cubes = 2,304 triangles/frame) */
+            /* 64 draw calls (8x8 grid of spinning lit 3D cubes = 768 triangles/frame) */
             for (int gy = 0; gy < 8; gy++) {
                 for (int gx = 0; gx < 8; gx++) {
                     PushMVP pc;
@@ -863,22 +927,23 @@ static void run_wsi_resolution_bench(VkInstance inst, VkPhysicalDevice pdev, VkD
             VK_CHECK(vkEndCommandBuffer(cmd));
 
             VkPipelineStageFlags ws = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &img_avail, .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &render_done };
+            VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1, .pWaitSemaphores = &img_avail, .pWaitDstStageMask = &ws, .commandBufferCount = 1, .pCommandBuffers = &cmd, .signalSemaphoreCount = 1, .pSignalSemaphores = &render_done[idx] };
             VK_CHECK(vkResetFences(dev, 1, &fence));
             VK_CHECK(vkQueueSubmit(queue, 1, &si, fence));
-            VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &render_done, .swapchainCount = 1, .pSwapchains = &sc, .pImageIndices = &idx };
+            VkPresentInfoKHR pi = { .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1, .pWaitSemaphores = &render_done[idx], .swapchainCount = 1, .pSwapchains = &sc, .pImageIndices = &idx };
             VkResult pr = vkQueuePresentKHR(queue, &pi);
             if (pr != VK_SUCCESS && pr != VK_SUBOPTIMAL_KHR) { fprintf(stderr, "present failed: %d\n", (int)pr); exit(1); }
             VK_CHECK(vkWaitForFences(dev, 1, &fence, VK_TRUE, 5000000000ULL));
         }
         uint64_t t1 = now_ns();
         double s = (double)(t1 - t0) / 1e9;
-        printf("  %ux%u Metal WSI PASS=YES | 64 draws/frame x %u frames in %.3f s -> %.1f FPS (%.2f ms/frame)\n",
+        printf("  %ux%u Metal WSI submit/present PASS=YES | 64 draws/frame x %u frames in %.3f s -> %.1f FPS (%.2f ms/frame)\n",
                W, H, frames, s, (double)frames / s, (s * 1000.0) / (double)frames);
 
         VK_CHECK(vkDeviceWaitIdle(dev));
         vkDestroyFence(dev, fence, NULL);
-        vkDestroySemaphore(dev, render_done, NULL);
+        for (uint32_t i = 0; i < sc_cnt; i++)
+            vkDestroySemaphore(dev, render_done[i], NULL);
         vkDestroySemaphore(dev, img_avail, NULL);
         vkFreeCommandBuffers(dev, pool, 1, &cmd);
         for (uint32_t i = 0; i < sc_cnt; i++) { vkDestroyFramebuffer(dev, fbs[i], NULL); vkDestroyImageView(dev, views[i], NULL); }
@@ -901,42 +966,28 @@ int main(int argc, char **argv) {
     printf("===========================================================================\n");
 
     const char *inst_exts[] = { VK_KHR_SURFACE_EXTENSION_NAME, VK_EXT_METAL_SURFACE_EXTENSION_NAME };
-    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "rtx5070-aaa-suite", .apiVersion = VK_API_VERSION_1_3 };
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "rtx5070-aaa-suite", .apiVersion = VK_API_VERSION_1_4 };
     VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app, .enabledExtensionCount = 2, .ppEnabledExtensionNames = inst_exts };
     VkInstance inst;
     VK_CHECK(vkCreateInstance(&ici, NULL, &inst));
 
-    /* Find the RTX 5070 (vendor 0x10de) explicitly even when Apple M2 Max is also present! */
-    uint32_t pcnt = 0;
-    VK_CHECK(vkEnumeratePhysicalDevices(inst, &pcnt, NULL));
-    VkPhysicalDevice pdevs[8];
-    if (pcnt > 8) pcnt = 8;
-    VK_CHECK(vkEnumeratePhysicalDevices(inst, &pcnt, pdevs));
-    VkPhysicalDevice pdev = VK_NULL_HANDLE;
-    VkPhysicalDeviceProperties props;
-    for (uint32_t i = 0; i < pcnt; i++) {
-        vkGetPhysicalDeviceProperties(pdevs[i], &props);
-        if (props.vendorID == 0x10de) { pdev = pdevs[i]; break; }
-    }
-    if (!pdev) { fprintf(stderr, "RTX 5070 (vendor 0x10de) not found!\n"); exit(1); }
-    printf("Selected GPU: %s (Vulkan %u.%u.%u, %u total Vulkan GPUs discovered)\n",
-           props.deviceName, VK_API_VERSION_MAJOR(props.apiVersion),
-           VK_API_VERSION_MINOR(props.apiVersion), VK_API_VERSION_PATCH(props.apiVersion), pcnt);
-
+    VkPhysicalDevice pdev = rtx_select(inst);
     uint32_t qfcnt = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(pdev, &qfcnt, NULL);
-    VkQueueFamilyProperties qfps[8];
+    VkQueueFamilyProperties *qfps = calloc(qfcnt, sizeof(*qfps));
+    if (!qfps) exit(1);
     vkGetPhysicalDeviceQueueFamilyProperties(pdev, &qfcnt, qfps);
-    uint32_t gfx_fam = UINT32_MAX, xfer_fam = UINT32_MAX;
+    uint32_t gfx_fam = rtx_family(pdev, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_SPARSE_BINDING_BIT);
+    uint32_t xfer_fam = rtx_transfer_family(qfcnt, qfps);
     for (uint32_t i = 0; i < qfcnt; i++) {
         printf("  QueueFamily[%u]: count=%u flags=0x%x\n", i, qfps[i].queueCount, qfps[i].queueFlags);
-        if ((qfps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && gfx_fam == UINT32_MAX) gfx_fam = i;
-        else if ((qfps[i].queueFlags & VK_QUEUE_TRANSFER_BIT) && !(qfps[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) && xfer_fam == UINT32_MAX) xfer_fam = i;
     }
-    if (gfx_fam == UINT32_MAX || xfer_fam == UINT32_MAX) {
-        fprintf(stderr, "FAIL: Expected both Graphics and dedicated Transfer queue families!\n");
+    free(qfps);
+    if (xfer_fam == UINT32_MAX) {
+        fprintf(stderr, "FAIL: Expected a non-graphics transfer family with two queues!\n");
         exit(1);
     }
+    printf("Using transfer family %u (queues 0 and 1)\n", xfer_fam);
 
     VkPhysicalDeviceMemoryProperties mp;
     vkGetPhysicalDeviceMemoryProperties(pdev, &mp);

@@ -1,0 +1,28 @@
+#version 460
+#extension GL_EXT_ray_query : require
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform accelerationStructureEXT scene;
+layout(binding=1, std430) writeonly buffer Output { uint pixels[]; };
+void main() {
+    uvec2 size = gl_NumWorkGroups.xy * gl_WorkGroupSize.xy;
+    uvec2 p = gl_GlobalInvocationID.xy;
+    vec2 uv = ((vec2(p) + 0.5) / vec2(size) - 0.5) * vec2(1, -1);
+    vec3 eye = vec3(0, 2.4, 6);
+    vec3 forward = normalize(vec3(0, 0.75, 0) - eye);
+    vec3 up = cross(vec3(1, 0, 0), forward);
+    vec3 dir = normalize(forward + vec3(uv.x, 0, 0) + uv.y * up);
+    rayQueryEXT q;
+    rayQueryInitializeEXT(q, scene, gl_RayFlagsOpaqueEXT, 255, eye, 0.01, dir, 40.0);
+    while (rayQueryProceedEXT(q)) {}
+    vec3 rgb = vec3(30, 50, 78);
+    if (rayQueryGetIntersectionTypeEXT(q, true) == gl_RayQueryCommittedIntersectionTriangleEXT) {
+        uint id = rayQueryGetIntersectionInstanceIdEXT(q, true);
+        vec3 pos = eye + dir * rayQueryGetIntersectionTEXT(q, true);
+        float checker = mod(floor(pos.x) + floor(pos.z), 2.0);
+        if (id == 0) rgb = vec3(132 + checker * 61);
+        else if (id == 1) rgb = vec3(230, 74, 38);
+        else rgb = vec3(45, 146, 235);
+        if (id != 0) rgb *= 1.0 - float(rayQueryGetIntersectionPrimitiveIndexEXT(q, true) / 2) * 0.055;
+    }
+    pixels[p.y * size.x + p.x] = packUnorm4x8(vec4(rgb / 255.0, 1.0));
+}

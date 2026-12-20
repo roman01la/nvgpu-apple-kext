@@ -16,6 +16,8 @@
 #include "nvgpu_gsp.h"
 #include "nvgpu_rm.h"
 #include "nvgpu_internal.h"
+#include "nvgpu_profile.h"
+#include "nvgpu_vk.h"
 
 #include <execinfo.h>
 #include <signal.h>
@@ -416,6 +418,7 @@ struct NVGPUContext {
     bool             ofa_ready;
     bool             video_inited;
     NVGPUVideoCaps   video_caps;
+    bool             media_faulted;
 
     /* Queried GPU geometry */
     NVGPUDeviceProps props;
@@ -1079,16 +1082,21 @@ fail:
 }
 
 void nvgpu_ctx_destroy(NVGPUContext *ctx) {
-    if (!ctx) return;
+    (void)nvgpu_ctx_destroy_checked(ctx);
+}
+
+int nvgpu_ctx_destroy_checked(NVGPUContext *ctx) {
+    if (!ctx) return 0;
+    int shutdown_status = 0;
     if (g_dart_guard_ctx == ctx) {
         g_dart_guard_ctx = NULL;
     }
 
-    bool channels_clean = true;
-    if (ctx->gr_ready) {
+    bool channels_clean = !ctx->gsp_booted || !nvgpu_vk_device_lost(ctx);
+    if (channels_clean && ctx->gr_ready) {
         if (nvgpu_sync(ctx, 2000) != 0) channels_clean = false;
     }
-    if (ctx->rm.ce_ready) {
+    if (channels_clean && ctx->rm.ce_ready) {
         if (nvgpu_ce_sync(ctx, 2000) != 0) channels_clean = false;
     }
     if (!channels_clean) {
@@ -1097,6 +1105,12 @@ void nvgpu_ctx_destroy(NVGPUContext *ctx) {
 
     /* PHASE 1 (DART SAFETY): Free RM objects while GSP is running (ZERO DMA unmaps!) */
     nvgpu_vk_teardown_phase1_rm(ctx, channels_clean);
+    if (ctx->gsp_booted && nvgpu_vk_device_lost(ctx)) {
+        /* No BAR/mailbox access after a reset. Keep the quiesce/FLR path. */
+        ctx->gsp.rx_linked = false;
+        ctx->gsp.force_flr = true;
+        channels_clean = false;
+    }
     if (ctx->rm_ready && ctx->gsp_booted && channels_clean) {
         if (ctx->rusd_active) {
             uint32_t rst = 0;
@@ -1158,12 +1172,12 @@ void nvgpu_ctx_destroy(NVGPUContext *ctx) {
     /* PHASE 2 (DART SAFETY): Halt GSP / FLR GPU + drain PCIe BEFORE unmapping ANY DART DMA! */
     nvgpu_vk_teardown_phase2_pre_flr(ctx);
     if (ctx->gsp_booted) {
-        nvgpu_gsp_shutdown(&ctx->gsp);
+        shutdown_status = nvgpu_gsp_shutdown(&ctx->gsp);
         ctx->gsp_booted = false;
     }
 
     /* PHASE 3: Safe to unmap all DART DMA buffers (BusMaster is guaranteed 0) */
-    if (ctx->client_open) {
+    if (ctx->client_open && ctx->client.conn) {
         nvgpu_set_bus_control(&ctx->client, /* mem_en */ true, /* bus_master_en */ false);
         nvgpu_vk_teardown_phase3_dma(ctx);
         if (ctx->pinned) {
@@ -1196,6 +1210,7 @@ void nvgpu_ctx_destroy(NVGPUContext *ctx) {
     }
 
     free(ctx);
+    return shutdown_status;
 }
 
 int nvgpu_ctx_get_props(NVGPUContext *ctx, NVGPUDeviceProps *out_props) {
@@ -1268,6 +1283,18 @@ static uint64_t read_bar0_ptimer_ns(NVGPUContext *ctx) {
         hi2 = *t_hi;
     } while (hi1 != hi2);
     return ((uint64_t)hi2 << 32) | (uint64_t)lo;
+}
+
+/* Broker listener only, after device health check and before context teardown.
+ * No GSP control RPCs or shared PMUMON cursors on this path. */
+void nvgpu_ctx_profile_sample(NVGPUContext *ctx, ProfileSample *s) {
+    uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    s->gpu_ns = read_bar0_ptimer_ns(ctx);
+    s->wall_ns = clock_gettime_nsec_np(CLOCK_REALTIME);
+    profile_decode(s, ctx->rusd_active && ctx->dma_rusd.mapped_size >= 2040
+                       ? ctx->dma_rusd.mapped_ptr : NULL);
+    s->read_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - before;
+    s->mono_ns = before + s->read_ns / 2;
 }
 
 int nvgpu_get_telemetry(NVGPUContext *ctx, NVGPUTelemetry *out_tel) {
@@ -2261,7 +2288,7 @@ int nvgpu_video_sync_nop(NVGPUContext *ctx, uint32_t engine_idx, uint32_t timeou
 }
 
 static int nvdec_submit_h264_internal(NVGPUContext *ctx, const NVGPUNvdecH264Job *job, uint32_t *out_seq) {
-    if (!ctx || !ctx->nvdec_ready || !job) return -1;
+    if (!ctx || ctx->media_faulted || !ctx->nvdec_ready || !job) return -1;
     /* All NVDEC offsets are 256B-aligned 40-bit addresses (va >> 8 fits in u32) */
     if ((job->pic_setup_va & 0xFFULL) || (job->bitstream_va & 0xFFULL) ||
         (job->slice_offsets_va & 0xFFULL) || (job->coloc_va & 0xFFULL) ||
@@ -2365,6 +2392,10 @@ int nvgpu_nvdec_decode_h264(NVGPUContext *ctx, const NVGPUNvdecH264Job *job,
     uint64_t t0 = now_ns();
     if (nvdec_submit_h264_internal(ctx, job, &seq) != 0) return -1;
     if (wait_channel_sem_u32(ctx->nvdec_chan.sem_cpu, seq, timeout_ms) != 0) {
+        /* Completion is unknown. Reject further media submits on this
+         * context and require hardware recovery before releasing DMA. */
+        ctx->media_faulted = true;
+        ctx->gsp.force_flr = true;
         fprintf(stderr, "[video] NVDEC H.264 decode timed out (seq=%u, cur=%u)\n",
                 seq, *ctx->nvdec_chan.sem_cpu);
         return -1;
@@ -2384,7 +2415,7 @@ int nvgpu_nvdec_decode_h264(NVGPUContext *ctx, const NVGPUNvdecH264Job *job,
 
 int nvgpu_nvdec_decode(NVGPUContext *ctx, const NVGPUNvdecJob *job,
                        uint32_t timeout_ms, double *out_gpu_us, uint32_t *out_nvdec_seq) {
-    if (!ctx || !ctx->nvdec_ready || !job || job->num_extra > 24U) return -1;
+    if (!ctx || ctx->media_faulted || !ctx->nvdec_ready || !job || job->num_extra > 24U) return -1;
     NVGPUChannel *ch = &ctx->nvdec_chan;
     uint32_t seq = ++ch->sem_seq;
     uint64_t ts_start_va = ch->sem_gpu_va + 16ULL;
@@ -2467,6 +2498,10 @@ int nvgpu_nvdec_decode(NVGPUContext *ctx, const NVGPUNvdecJob *job,
     uint64_t t0 = now_ns();
     if (nvgpu_channel_submit(&ctx->rm, ch, pb, n) != 0) return -1;
     if (wait_channel_sem_u32(ch->sem_cpu, seq, timeout_ms) != 0) {
+        /* Completion is unknown. Reject further media submits on this
+         * context and require hardware recovery before releasing DMA. */
+        ctx->media_faulted = true;
+        ctx->gsp.force_flr = true;
         fprintf(stderr, "[video] NVDEC multi-codec decode (app=%u) timed out (seq=%u, cur=%u)\n",
                 job->app_id, seq, *ch->sem_cpu);
         nvgpu_gsp_drain_events(&ctx->gsp);
@@ -2485,7 +2520,7 @@ int nvgpu_nvdec_decode(NVGPUContext *ctx, const NVGPUNvdecJob *job,
 
 int nvgpu_nvjpg_execute(NVGPUContext *ctx, const NVGPUNvjpgJob *job,
                         uint32_t timeout_ms, double *out_gpu_us) {
-    if (!ctx || !ctx->nvjpg_ready || !job) return -1;
+    if (!ctx || ctx->media_faulted || !ctx->nvjpg_ready || !job) return -1;
     NVGPUChannel *ch = &ctx->nvjpg_chan;
     uint32_t seq = ++ch->sem_seq;
     uint64_t ts_start_va = ch->sem_gpu_va + 16ULL;
@@ -2554,6 +2589,10 @@ int nvgpu_nvjpg_execute(NVGPUContext *ctx, const NVGPUNvjpgJob *job,
     uint64_t t0 = now_ns();
     if (nvgpu_channel_submit(&ctx->rm, ch, pb, n) != 0) return -1;
     if (wait_channel_sem_u32(ch->sem_cpu, seq, timeout_ms) != 0) {
+        /* Completion is unknown. Reject further media submits on this
+         * context and require hardware recovery before releasing DMA. */
+        ctx->media_faulted = true;
+        ctx->gsp.force_flr = true;
         fprintf(stderr, "[video] NVJPEG0 execute (app=%u) timed out (seq=%u, cur=%u)\n",
                 job->app_id, seq, *ch->sem_cpu);
         nvgpu_gsp_drain_events(&ctx->gsp);
@@ -2571,7 +2610,7 @@ int nvgpu_nvjpg_execute(NVGPUContext *ctx, const NVGPUNvjpgJob *job,
 
 int nvgpu_nvenc_encode(NVGPUContext *ctx, const NVGPUNvencJob *job,
                        uint32_t timeout_ms, double *out_gpu_us) {
-    if (!ctx || !ctx->nvenc_ready || !job || job->num_extra > 24U) return -1;
+    if (!ctx || ctx->media_faulted || !ctx->nvenc_ready || !job || job->num_extra > 24U) return -1;
     NVGPUChannel *ch = &ctx->nvenc_chan;
     uint32_t seq = ++ch->sem_seq;
     uint64_t ts_start_va = ch->sem_gpu_va + 16ULL;
@@ -2656,6 +2695,10 @@ int nvgpu_nvenc_encode(NVGPUContext *ctx, const NVGPUNvencJob *job,
     uint64_t t0 = now_ns();
     if (nvgpu_channel_submit(&ctx->rm, ch, pb, n) != 0) return -1;
     if (wait_channel_sem_u32(ch->sem_cpu, seq, timeout_ms) != 0) {
+        /* Completion is unknown. Reject further media submits on this
+         * context and require hardware recovery before releasing DMA. */
+        ctx->media_faulted = true;
+        ctx->gsp.force_flr = true;
         fprintf(stderr, "[video] NVENC0 encode (app=%u) timed out (seq=%u, cur=%u)\n",
                 job->app_id, seq, *ch->sem_cpu);
         nvgpu_gsp_drain_events(&ctx->gsp);

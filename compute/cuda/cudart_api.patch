@@ -1,0 +1,59 @@
+--- cudart_api.c
++++ cudart_api.c
+@@ -12,2 +12,4 @@
+ #include "tinynv.h"
++extern int nvgpu_copy_kind(const void *, const void *);
++extern int nvgpu_threads_per_sm(void);
+ #include "hostpool.h"
+@@ -123,3 +125,3 @@
+ cudaError_t cudaEventCreateWithFlags(cudaEvent_t *e, unsigned flags) { (void)flags; tinynv_event_t t = NULL; tinynv_status_t r = tinynv_event_create(tinycudart_device(), &t); *e = (cudaEvent_t)t; return S(r); }
+-cudaError_t cudaEventDestroy(cudaEvent_t e) { (void)e; return E(cudaSuccess); } // the contract has no event destroy; a timeline value is a few bytes, kept for the process lifetime
++cudaError_t cudaEventDestroy(cudaEvent_t e) { return S(tinynv_event_destroy((tinynv_event_t)e)); }
+ cudaError_t cudaEventRecord(cudaEvent_t e, cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { _r=S(tinynv_event_record((tinynv_event_t)e, st(s))); } tinycudart_time_api(4, tinycudart_now_ns()-_t0); return _r; }
+@@ -131,3 +133,3 @@
+ static tinynv_status_t copy(tinynv_stream_t s, void *dst, const void *src, size_t n, enum cudaMemcpyKind kind) {
+-  if (kind == cudaMemcpyDefault) kind = tinycudart_host_owns(dst) ? cudaMemcpyDeviceToHost : tinycudart_host_owns(src) ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++  if (kind == cudaMemcpyDefault) kind = nvgpu_copy_kind(dst,src);
+   // DEVICE-TO-DEVICE COPIES AS A KERNEL, ON BY DEFAULT: EVERY device-to-device copy runs as the copy2d kernel on the
+@@ -202,3 +204,3 @@
+   if (dpitch == width && spitch == width) return S(copy(st(s), dst, src, width * height, kind));
+-  if (kind == cudaMemcpyDefault) kind = tinycudart_host_owns(dst) ? cudaMemcpyDeviceToHost : tinycudart_host_owns(src) ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice;
++  if (kind == cudaMemcpyDefault) kind = nvgpu_copy_kind(dst,src);
+   if (kind == cudaMemcpyDeviceToDevice && height > 1 && copy2d_kernel(st(s), dst, dpitch, src, spitch, width, height) == TINYNV_OK) return E(cudaSuccess);
+@@ -210,3 +212,8 @@
+ cudaError_t cudaMallocManaged(void **p, size_t n, unsigned flags) { (void)p; (void)n; (void)flags; return E(cudaErrorNotSupported); } // only under GGML_CUDA_ENABLE_UNIFIED_MEMORY
+-cudaError_t cudaMemGetInfo(size_t *free_, size_t *total) { tinynv_device_props_t p = props(); if (total) *total = p.total_mem; if (free_) *free_ = p.total_mem; return E(cudaSuccess); } // TODO: subtract live cudaMalloc bytes
++cudaError_t cudaMemGetInfo(size_t *avail, size_t *total) {
++  uint64_t a=0,t=0;
++  if (!avail || !total) return E(cudaErrorInvalidValue);
++  tinynv_status_t r=tinynv_mem_info(tinycudart_device(), &a, &t);
++  *avail=a; *total=t; return S(r);
++}
+
+@@ -214,3 +221,4 @@
+ cudaError_t cudaGetDeviceProperties(struct cudaDeviceProp *d, int dev) {
+-  (void)dev; tinynv_device_props_t p = props(); memset(d, 0, sizeof *d);
++  if (dev || !d || !tinycudart_device()) return E(cudaErrorInvalidDevice);
++  tinynv_device_props_t p = props(); memset(d, 0, sizeof *d);
+   snprintf(d->name, sizeof d->name, "%s", p.name);
+@@ -221,3 +229,3 @@
+   d->sharedMemPerMultiprocessor = p.max_shared_per_sm; d->regsPerBlock = 65536; d->regsPerMultiprocessor = 65536;
+-  d->maxThreadsPerMultiProcessor = 2048; d->maxThreadsDim[0] = 1024; d->maxThreadsDim[1] = 1024; d->maxThreadsDim[2] = 64;
++  d->maxThreadsPerMultiProcessor = nvgpu_threads_per_sm(); d->maxThreadsDim[0] = 1024; d->maxThreadsDim[1] = 1024; d->maxThreadsDim[2] = 64;
+   d->maxGridSize[0] = 2147483647; d->maxGridSize[1] = 65535; d->maxGridSize[2] = 65535; d->integrated = 0; d->pciDomainID = 0; d->pciBusID = 1; d->pciDeviceID = 0;
+@@ -227,3 +235,4 @@
+ cudaError_t cudaDeviceGetAttribute(int *v, enum cudaDeviceAttr a, int dev) {
+-  (void)dev; tinynv_device_props_t p = props();
++  if (dev || !v || !tinycudart_device()) return E(cudaErrorInvalidDevice);
++  tinynv_device_props_t p = props();
+   switch (a) {
+@@ -314,3 +323,3 @@
+   tinynv_device_props_t p = props(); int warps = (block + 31) / 32, regs = ki.regs ? ki.regs : 8;
+-  int by_regs = 65536 / (regs * warps * 32), by_threads = 2048 / (warps * 32);
++  int by_regs = 65536 / (regs * warps * 32), by_threads = nvgpu_threads_per_sm() / (warps * 32);
+   size_t smem = (size_t)ki.static_smem + dyn + 1024, per_sm = p.max_shared_per_sm ? (size_t)p.max_shared_per_sm : 100 * 1024;
+@@ -327,3 +336,3 @@
+     size_t off = (size_t)ki.params[i].offset, sz = (size_t)ki.params[i].size;
+-    if (off + sz > sizeof blob) return E(cudaErrorInvalidValue);
++    if (!args || !args[i] || off > sizeof blob || sz > sizeof blob-off) return E(cudaErrorInvalidValue);
+     memcpy(blob + off, args[i], sz); if (off + sz > len) len = off + sz;

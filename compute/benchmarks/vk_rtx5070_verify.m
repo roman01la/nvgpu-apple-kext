@@ -11,7 +11,7 @@
  */
 
 #define VK_USE_PLATFORM_METAL_EXT
-#include <vulkan/vulkan.h>
+#include "vk_rtx5070_test.h"
 
 #import <Cocoa/Cocoa.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -101,8 +101,9 @@ static void save_bgra_png(const char *path, const uint8_t *bgra, uint32_t w, uin
     CGImageRef img = CGBitmapContextCreateImage(cg);
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
     CGImageDestinationRef dst = CGImageDestinationCreateWithURL(url, CFSTR("public.png"), 1, NULL);
+    if (!dst || !img) exit(1);
     CGImageDestinationAddImage(dst, img, NULL);
-    CGImageDestinationFinalize(dst);
+    if (!CGImageDestinationFinalize(dst)) exit(1);
     CFRelease(dst);
     CFRelease(url);
     CGImageRelease(img);
@@ -268,7 +269,7 @@ static void run_compute_test(VkDevice dev, VkQueue queue, VkCommandPool pool,
         float expect = a * b + (float)i * 0.125f;
         float err = fabsf(po[i] - expect);
         if (err > max_err) max_err = err;
-        if (err > 1e-3f) errors++;
+        if (!isfinite(err) || err > 1e-3f) errors++;
     }
     printf("  Compute PASS=%s | N=%u | errors=%u | max_err=%.6g | sample[0]=%.2f sample[1000]=%.2f | elapsed=%.2f ms\n",
            errors == 0 ? "YES" : "NO", N, errors, max_err, po[0], po[1000], (double)(t1 - t0) / 1e6);
@@ -581,8 +582,16 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
             .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
         },
     };
+    VkSubpassDependency to_readback = {
+        .srcSubpass = 0, .dstSubpass = VK_SUBPASS_EXTERNAL,
+        .srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+        .dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+    };
     VkRenderPassCreateInfo rpci = {
         .sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
+        .dependencyCount = 1, .pDependencies = &to_readback,
         .attachmentCount = 2, .pAttachments = atts,
         .subpassCount = 1, .pSubpasses = &sub,
     };
@@ -645,18 +654,22 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
 
     uint8_t *pixels = NULL;
     VK_CHECK(vkMapMemory(dev, rb_mem, 0, img_bytes, 0, (void **)&pixels));
-    uint64_t lit_pixels = 0;
+    uint64_t lit_pixels = 0, bad_alpha = 0;
     uint32_t bg_b = pixels[0], bg_g = pixels[1], bg_r = pixels[2];
     uint32_t cx_b = pixels[(H/2 * W + W/2) * 4 + 0];
     uint32_t cx_g = pixels[(H/2 * W + W/2) * 4 + 1];
     uint32_t cx_r = pixels[(H/2 * W + W/2) * 4 + 2];
     for (size_t i = 0; i < (size_t)W * H; i++) {
+        if (pixels[i * 4 + 3] != 255) bad_alpha++;
         uint8_t b = pixels[i * 4 + 0], g = pixels[i * 4 + 1], r = pixels[i * 4 + 2];
         if (abs((int)r - (int)bg_r) > 10 || abs((int)g - (int)bg_g) > 10 || abs((int)b - (int)bg_b) > 10)
             lit_pixels++;
     }
+    bool valid_cube = !bad_alpha && lit_pixels > 50000 && lit_pixels < W * H * 3 / 4 &&
+        bg_r == 13 && bg_g == 18 && bg_b == 33 &&
+        (abs((int)cx_r - 13) > 10 || abs((int)cx_g - 18) > 10 || abs((int)cx_b - 33) > 10);
     printf("  3D Render PASS=%s | 1024x1024 tiled GDDR7 -> detile D2H in %.2f ms\n",
-           lit_pixels > 50000 ? "YES" : "NO", (double)(t1 - t0) / 1e6);
+           valid_cube ? "YES" : "NO", (double)(t1 - t0) / 1e6);
     printf("  Corner BG RGB=(%u,%u,%u) | Center Cube RGB=(%u,%u,%u) | Shaded Cube Pixels=%llu (%.1f%%)\n",
            bg_r, bg_g, bg_b, cx_r, cx_g, cx_b, (unsigned long long)lit_pixels,
            100.0 * (double)lit_pixels / (double)(W * H));
@@ -666,7 +679,7 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
         printf("  Saved 3D hardware render proof PNG: %s\n", png_out);
     }
     vkUnmapMemory(dev, rb_mem);
-    if (lit_pixels < 50000) { fprintf(stderr, "FAIL: 3D cube not rendered!\n"); exit(1); }
+    if (!valid_cube) { fprintf(stderr, "FAIL: 3D cube not rendered!\n"); exit(1); }
 
     vkDestroyFence(dev, fence, NULL);
     vkFreeCommandBuffers(dev, pool, 1, &cmd);
@@ -721,6 +734,7 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
         uint32_t img_cnt = caps.minImageCount < 3 ? 3 : caps.minImageCount;
         if (caps.maxImageCount > 0 && img_cnt > caps.maxImageCount) img_cnt = caps.maxImageCount;
 
+        VkPresentModeKHR mode = rtx_present_mode(pdev, surface);
         VkSwapchainCreateInfoKHR swci = {
             .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
             .surface = surface,
@@ -733,7 +747,7 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
             .imageSharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .preTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR,
             .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
-            .presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR,
+            .presentMode = mode,
             .clipped = VK_TRUE,
         };
         VkSwapchainKHR swapchain;
@@ -741,9 +755,10 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
 
         uint32_t sc_count = 0;
         VK_CHECK(vkGetSwapchainImagesKHR(dev, swapchain, &sc_count, NULL));
+        if (!sc_count || sc_count > 8) { fprintf(stderr, "Unexpected swapchain image count\n"); exit(1); }
         VkImage sc_imgs[8];
         VK_CHECK(vkGetSwapchainImagesKHR(dev, swapchain, &sc_count, sc_imgs));
-        printf("  Created VkSwapchainKHR (%ux%u, %u images, PRESENT_MODE_IMMEDIATE)\n",
+        printf("  Created VkSwapchainKHR (%ux%u, %u images)\n",
                ext.width, ext.height, sc_count);
 
         VkImage sw_depth;
@@ -801,10 +816,12 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
 
         VkCommandBuffer sc_cmd;
         VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &sc_cmd));
-        VkSemaphore img_avail, render_done;
+        /* A submit fence does not guarantee the presentation wait has retired. */
+        VkSemaphore img_avail, render_done[8];
         VkSemaphoreCreateInfo sem_ci = { .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO };
         VK_CHECK(vkCreateSemaphore(dev, &sem_ci, NULL, &img_avail));
-        VK_CHECK(vkCreateSemaphore(dev, &sem_ci, NULL, &render_done));
+        for (uint32_t i = 0; i < sc_count; i++)
+            VK_CHECK(vkCreateSemaphore(dev, &sem_ci, NULL, &render_done[i]));
         VkFence frame_fence;
         VK_CHECK(vkCreateFence(dev, &fence_ci, NULL, &frame_fence));
 
@@ -853,14 +870,14 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
                 .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
                 .waitSemaphoreCount = 1, .pWaitSemaphores = &img_avail, .pWaitDstStageMask = &wait_stage,
                 .commandBufferCount = 1, .pCommandBuffers = &sc_cmd,
-                .signalSemaphoreCount = 1, .pSignalSemaphores = &render_done,
+                .signalSemaphoreCount = 1, .pSignalSemaphores = &render_done[idx],
             };
             VK_CHECK(vkResetFences(dev, 1, &frame_fence));
             VK_CHECK(vkQueueSubmit(queue, 1, &fsi, frame_fence));
 
             VkPresentInfoKHR pi = {
                 .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
-                .waitSemaphoreCount = 1, .pWaitSemaphores = &render_done,
+                .waitSemaphoreCount = 1, .pWaitSemaphores = &render_done[idx],
                 .swapchainCount = 1, .pSwapchains = &swapchain, .pImageIndices = &idx,
             };
             VkResult pr = vkQueuePresentKHR(queue, &pi);
@@ -872,12 +889,13 @@ static void run_3d_and_metal_wsi_tests(VkInstance inst, VkPhysicalDevice pdev,
         }
         uint64_t f_end = now_ns();
         double total_s = (double)(f_end - f_start) / 1e9;
-        printf("  Metal WSI PASS=YES | Presented %u live 800x600 3D frames in %.3f s (%.1f FPS, %.2f ms/frame)\n",
+        printf("  Metal WSI submit/present PASS=YES | Submitted %u 800x600 3D frames in %.3f s (%.1f FPS, %.2f ms/frame)\n",
                NUM_FRAMES, total_s, (double)NUM_FRAMES / total_s, (total_s * 1000.0) / (double)NUM_FRAMES);
 
         VK_CHECK(vkDeviceWaitIdle(dev));
         vkDestroyFence(dev, frame_fence, NULL);
-        vkDestroySemaphore(dev, render_done, NULL);
+        for (uint32_t i = 0; i < sc_count; i++)
+            vkDestroySemaphore(dev, render_done[i], NULL);
         vkDestroySemaphore(dev, img_avail, NULL);
         vkFreeCommandBuffers(dev, pool, 1, &sc_cmd);
         for (uint32_t i = 0; i < sc_count; i++) {
@@ -911,6 +929,10 @@ int main(int argc, char **argv) {
     bool run_compute = (strcmp(mode, "--all") == 0 || strcmp(mode, "--compute-only") == 0);
     bool run_3d      = (strcmp(mode, "--all") == 0 || strcmp(mode, "--3d-only") == 0);
     bool run_wsi     = (strcmp(mode, "--all") == 0 || strcmp(mode, "--wsi-only") == 0);
+    if (argc > 4 || (!run_compute && !run_3d && !run_wsi)) {
+        fprintf(stderr, "Usage: %s [shader_dir [png [--all|--compute-only|--3d-only|--wsi-only]]]\n", argv[0]);
+        return 2;
+    }
 
     printf("=========================================================================\n");
     printf(" RTX 5070 Native macOS ARM64 Vulkan 1.4 End-to-End Verification (Mesa NVK)\n");
@@ -923,7 +945,7 @@ int main(int argc, char **argv) {
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "rtx5070-nvk-verify",
-        .apiVersion = VK_API_VERSION_1_3,
+        .apiVersion = VK_API_VERSION_1_4,
     };
     VkInstanceCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
@@ -934,9 +956,7 @@ int main(int argc, char **argv) {
     VkInstance inst;
     VK_CHECK(vkCreateInstance(&ici, NULL, &inst));
 
-    uint32_t pdev_cnt = 1;
-    VkPhysicalDevice pdev = VK_NULL_HANDLE;
-    VK_CHECK(vkEnumeratePhysicalDevices(inst, &pdev_cnt, &pdev));
+    VkPhysicalDevice pdev = rtx_select(inst);
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(pdev, &props);
     printf("Physical Device: %s (Vulkan %u.%u.%u, vendor=0x%04x device=0x%04x)\n",
@@ -952,10 +972,11 @@ int main(int argc, char **argv) {
         printf("  Heap[%u]: %.1f MB (flags=0x%x)\n", i, (double)mp.memoryHeaps[i].size / (1024.0 * 1024.0), mp.memoryHeaps[i].flags);
     }
 
+    uint32_t family = rtx_family(pdev, VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT);
     float qprio = 1.0f;
     VkDeviceQueueCreateInfo qci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &qprio,
+        .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &qprio,
     };
     const char *dev_exts[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
     VkDeviceCreateInfo dci = {
@@ -966,12 +987,12 @@ int main(int argc, char **argv) {
     VkDevice dev;
     VK_CHECK(vkCreateDevice(pdev, &dci, NULL, &dev));
     VkQueue queue;
-    vkGetDeviceQueue(dev, 0, 0, &queue);
+    vkGetDeviceQueue(dev, family, 0, &queue);
 
     VkCommandPoolCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
         .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-        .queueFamilyIndex = 0,
+        .queueFamilyIndex = family,
     };
     VkCommandPool pool;
     VK_CHECK(vkCreateCommandPool(dev, &cpci, NULL, &pool));
@@ -979,7 +1000,7 @@ int main(int argc, char **argv) {
     if (run_compute)
         run_compute_test(dev, queue, pool, &mp, spv_dir);
     if (run_3d || run_wsi)
-        run_3d_and_metal_wsi_tests(inst, pdev, dev, queue, 0, pool, &mp, spv_dir, png_out, run_3d, run_wsi);
+        run_3d_and_metal_wsi_tests(inst, pdev, dev, queue, family, pool, &mp, spv_dir, png_out, run_3d, run_wsi);
 
     vkDestroyCommandPool(dev, pool, NULL);
     vkDestroyDevice(dev, NULL);

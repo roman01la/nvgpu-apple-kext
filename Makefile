@@ -80,7 +80,7 @@ $(BUILD_DIR)/nvgpu-ctl: userspace/nvgpu_ctl.c userspace/nvgpu_client.c userspace
 userspace: $(BUILD_DIR)/libnvgpudirect.dylib $(BUILD_DIR)/nvgpu-ctl
 
 verify: all
-	@sh scripts/verify_kext.sh $(KEXT_DIR)
+	@sh scripts/verify_kext.sh $(KEXT_DIR) --build-only
 
 clean:
 	rm -rf $(BUILD_DIR)

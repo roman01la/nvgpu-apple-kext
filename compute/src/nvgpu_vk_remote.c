@@ -3,7 +3,7 @@
  *
  * Zero-copy multi-process GPU broker client for libnvgpu_compute.dylib.
  * Connects to nvgpu-brokerd over AF_UNIX, maps the shared 1 MB semaphore pool
- * and 16 MB DART-pinned GART slabs via SCM_RIGHTS + mmap(MAP_SHARED), and
+ * and DART-pinned GART slabs via SCM_RIGHTS + mmap(MAP_SHARED), and
  * proxies control-plane RPCs with per-process refcounting.
  */
 
@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,7 +25,7 @@
 #include <unistd.h>
 
 #define REMOTE_MAX_SLABS 128U
-#define REMOTE_MAX_SEMS  65536U
+#define REMOTE_MAX_SEMS  (NVGPU_VK_IRQ_EPOCH_OFFSET / REMOTE_SEM_STRIDE)
 #define REMOTE_SEM_STRIDE 16U
 
 typedef struct RemoteSlabMap {
@@ -42,11 +43,13 @@ struct NVGPUVkRemoteCtx {
 
     /* Zero-copy mmap'd 1 MB 64-bit hardware timeline semaphore pool */
     int               sem_fd;
+    uint16_t         *submit_error;
+    bool              sync_submit;
     uint8_t          *sem_cpu;
     uint64_t          sem_size;
     uint64_t          sem_gpu_va;
 
-    /* Zero-copy mmap'd 16 MB DART-pinned GART slabs (received lazily via SCM_RIGHTS) */
+    /* Zero-copy mmap'd DART-pinned GART slabs (received lazily via SCM_RIGHTS) */
     pthread_mutex_t   slab_lock;
     RemoteSlabMap     slabs[REMOTE_MAX_SLABS];
 
@@ -91,10 +94,11 @@ bool nvgpu_vk_is_remote_ptr(const void *ctx) {
 }
 
 static int connect_broker_sock(void) {
-    if (getenv("NVGPU_NO_BROKER") != NULL) return -1;
+    if (getenv("NVGPU_NO_BROKER") != NULL) return NVGPU_REMOTE_ABSENT;
     const char *path = broker_sock_path();
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (s < 0) return -1;
+    if (s < 0) return -EIO;
+    fcntl(s, F_SETFD, FD_CLOEXEC);
 
     /* Avoid SIGPIPE if broker exits */
     int one = 1;
@@ -103,10 +107,18 @@ static int connect_broker_sock(void) {
     struct sockaddr_un addr;
     memset(&addr, 0, sizeof(addr));
     addr.sun_family = AF_UNIX;
-    snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
-    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+    if (strlcpy(addr.sun_path, path, sizeof(addr.sun_path)) >= sizeof(addr.sun_path)) {
         close(s);
-        return -1;
+        return -ENAMETOOLONG;
+    }
+    if (connect(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int err = errno;
+        close(s);
+        /* Explicit socket paths imply a required broker. Only absence on
+         * the default path is a request for local standalone execution. */
+        const char *configured = getenv("NVGPU_BROKER_SOCK");
+        if ((!configured || !*configured) && err == ENOENT) return NVGPU_REMOTE_ABSENT;
+        return -EIO;
     }
     return s;
 }
@@ -125,53 +137,64 @@ static int remote_rpc(NVGPUVkRemoteCtx *r, uint32_t op,
         .payload_len = req_len,
         .status      = 0,
     };
-    if (broker_send_msg(r->sock, &sh, req, send_fd) != 0) {
-        pthread_mutex_unlock(&r->rpc_lock);
-        return -EIO;
-    }
-
     NVGPUBrokerHdr rh;
     int rfd = -1;
-    if (broker_recv_hdr(r->sock, &rh, &rfd) != 0) {
+    if (broker_send_msg(r->sock, &sh, req, send_fd) ||
+        broker_recv_hdr(r->sock, &rh, &rfd) || rh.op != op ||
+        (rh.payload_len != max_resp_len && (!rh.status || rh.payload_len != 0)) ||
+        (rh.payload_len && (!resp || broker_read_all(r->sock, resp, rh.payload_len)))) {
+        if (rfd >= 0) close(rfd);
+        shutdown(r->sock, SHUT_RDWR);
         pthread_mutex_unlock(&r->rpc_lock);
         return -EIO;
-    }
-    if (rh.payload_len > 0) {
-        if (resp && rh.payload_len <= max_resp_len) {
-            if (broker_read_all(r->sock, resp, rh.payload_len) != 0) {
-                if (rfd >= 0) close(rfd);
-                pthread_mutex_unlock(&r->rpc_lock);
-                return -EIO;
-            }
-        } else {
-            uint8_t sink[256];
-            uint32_t rem = rh.payload_len;
-            while (rem > 0) {
-                uint32_t chunk = rem > sizeof(sink) ? (uint32_t)sizeof(sink) : rem;
-                if (broker_read_all(r->sock, sink, chunk) != 0) {
-                    if (rfd >= 0) close(rfd);
-                    pthread_mutex_unlock(&r->rpc_lock);
-                    return -EIO;
-                }
-                rem -= chunk;
-            }
-        }
     }
     pthread_mutex_unlock(&r->rpc_lock);
 
     if (out_resp_len) *out_resp_len = rh.payload_len;
-    if (out_recv_fd) *out_recv_fd = rfd;
+    if (out_recv_fd && !rh.status) *out_recv_fd = rfd;
     else if (rfd >= 0) close(rfd);
     return rh.status;
 }
 
-static void *remote_map_slab(NVGPUVkRemoteCtx *r, uint32_t slab_id, uint64_t slab_size,
-                             uint64_t slab_off, int recv_fd) {
-    if (slab_id >= REMOTE_MAX_SLABS) {
+/* A channel rejection can leave other queues waiting for missing signals.
+ * Treat the lease as lost. Cleanup RPCs still work until close. */
+static bool submit_failed(const NVGPUVkRemoteCtx *r) {
+    return r->submit_error && __atomic_load_n(r->submit_error, __ATOMIC_ACQUIRE) != 0;
+}
+
+static int remote_hello(NVGPUVkRemoteCtx *r, NVGPUBrokerHelloResp *hr, int *fd) {
+    NVGPUBrokerHelloReq req = {
+        .version = NVGPU_BROKER_PROTO_VER, .required_caps = NVGPU_BROKER_CAPS,
+        .probe_only = fd == NULL,
+    };
+    int rc = remote_rpc(r, NVGPU_BOP_HELLO, &req, sizeof(req), -1,
+                        hr, sizeof(*hr), NULL, fd);
+    if (rc || hr->version != req.version || (hr->caps & req.required_caps) != req.required_caps) {
+        fprintf(stderr, "[vk-broker-client] HELLO v%u failed (%d)\n", req.version, rc);
+        return (rc && rc != NVGPU_REMOTE_ABSENT) ? rc : -EPROTO;
+    }
+    return 0;
+}
+
+static int remote_snapshot(NVGPUBrokerHelloResp *hr) {
+    int sock = connect_broker_sock();
+    if (sock < 0) return sock;
+    NVGPUVkRemoteCtx probe = { .sock = sock, .rpc_lock = PTHREAD_MUTEX_INITIALIZER };
+    int rc = remote_hello(&probe, hr, NULL);
+    close(sock);
+    pthread_mutex_destroy(&probe.rpc_lock);
+    return rc;
+}
+
+/* Hold slab_lock across the RPC and map. Only the first reply for a new
+ * generation carries an FD. Later allocations or imports must not use an
+ * old mapping before the first thread installs its replacement. */
+static void *remote_map_slab_locked(NVGPUVkRemoteCtx *r, uint32_t slab_id, uint64_t slab_size,
+                             uint64_t slab_off, uint64_t size, int recv_fd) {
+    if (slab_id >= REMOTE_MAX_SLABS || slab_off > slab_size || size > slab_size - slab_off) {
         if (recv_fd >= 0) close(recv_fd);
         return NULL;
     }
-    pthread_mutex_lock(&r->slab_lock);
     if (recv_fd >= 0 && r->slabs[slab_id].mapped) {
         /* Broker reclaimed and reallocated this slab slot with a new generation FD */
         munmap(r->slabs[slab_id].cpu, (size_t)r->slabs[slab_id].size);
@@ -183,13 +206,11 @@ static void *remote_map_slab(NVGPUVkRemoteCtx *r, uint32_t slab_id, uint64_t sla
     }
     if (!r->slabs[slab_id].mapped) {
         if (recv_fd < 0) {
-            pthread_mutex_unlock(&r->slab_lock);
             return NULL;
         }
         void *p = mmap(NULL, (size_t)slab_size, PROT_READ | PROT_WRITE, MAP_SHARED, recv_fd, 0);
         if (p == MAP_FAILED) {
             close(recv_fd);
-            pthread_mutex_unlock(&r->slab_lock);
             return NULL;
         }
         r->slabs[slab_id].mapped = true;
@@ -199,9 +220,8 @@ static void *remote_map_slab(NVGPUVkRemoteCtx *r, uint32_t slab_id, uint64_t sla
     } else if (recv_fd >= 0) {
         close(recv_fd);
     }
-    void *ptr = r->slabs[slab_id].cpu + slab_off;
-    pthread_mutex_unlock(&r->slab_lock);
-    return ptr;
+    if (r->slabs[slab_id].size != slab_size) return NULL;
+    return r->slabs[slab_id].cpu + slab_off;
 }
 
 static void remote_destroy_now(NVGPUVkRemoteCtx *r) {
@@ -227,6 +247,13 @@ static void remote_destroy_now(NVGPUVkRemoteCtx *r) {
     free(r);
 }
 
+/* A remote BAR map opens an auxiliary IOKit client. Its death can
+ * reset the shared GPU. Keep that failure domain explicitly opt-in. */
+static bool remote_bar1_enabled(void) {
+    const char *opt = getenv("NVGPU_REMOTE_BAR1");
+    return opt && strcmp(opt, "1") == 0;
+}
+
 int nvgpu_vk_remote_probe(NVGPUVkDeviceInfo *out_info) {
     pthread_mutex_lock(&g_rem_singleton_lock);
     if (g_rem_singleton) {
@@ -236,24 +263,13 @@ int nvgpu_vk_remote_probe(NVGPUVkDeviceInfo *out_info) {
     }
     pthread_mutex_unlock(&g_rem_singleton_lock);
 
-    int s = connect_broker_sock();
-    if (s < 0) return -1;
-
-    NVGPUBrokerHdr sh = { .magic = NVGPU_BROKER_MAGIC, .op = NVGPU_BOP_HELLO, .payload_len = 0, .status = 0 };
-    NVGPUBrokerHdr rh;
     NVGPUBrokerHelloResp hr;
-    int rfd = -1;
-    int ok = -1;
-    if (broker_send_msg(s, &sh, NULL, -1) == 0 &&
-        broker_recv_hdr(s, &rh, &rfd) == 0 &&
-        rh.status == 0 && rh.payload_len == sizeof(hr) &&
-        broker_read_all(s, &hr, sizeof(hr)) == 0) {
-        if (out_info) *out_info = hr.info;
-        ok = 0;
+    int rc = remote_snapshot(&hr);
+    if (!rc && out_info) {
+        *out_info = hr.info;
+        if (!remote_bar1_enabled()) out_info->bar1_size_bytes = 0;
     }
-    if (rfd >= 0) close(rfd);
-    close(s);
-    return ok;
+    return rc;
 }
 
 int nvgpu_vk_remote_open(NVGPUContext **out_ctx) {
@@ -271,7 +287,7 @@ int nvgpu_vk_remote_open(NVGPUContext **out_ctx) {
     int s = connect_broker_sock();
     if (s < 0) {
         pthread_mutex_unlock(&g_rem_singleton_lock);
-        return -1;
+        return s;
     }
 
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)calloc(1, sizeof(*r));
@@ -287,14 +303,17 @@ int nvgpu_vk_remote_open(NVGPUContext **out_ctx) {
     pthread_mutex_init(&r->slab_lock, NULL);
 
     NVGPUBrokerHelloResp hr;
-    uint32_t rlen = 0;
     int sem_fd = -1;
-    if (remote_rpc(r, NVGPU_BOP_HELLO, NULL, 0, -1, &hr, sizeof(hr), &rlen, &sem_fd) != 0 ||
-        rlen != sizeof(hr) || sem_fd < 0) {
+    int hello = remote_hello(r, &hr, &sem_fd);
+    if (hello || sem_fd < 0 || hr.sem_pool_size != 1048576ULL ||
+        hr.info.client_va_size != NVGPU_BROKER_VA_SIZE ||
+        hr.info.client_va_base < NVGPU_BROKER_VA_SIZE ||
+        hr.info.client_va_base % NVGPU_BROKER_VA_SIZE != 0 ||
+        hr.info.client_va_base / NVGPU_BROKER_VA_SIZE > NVGPU_BROKER_VA_SLOTS) {
         if (sem_fd >= 0) close(sem_fd);
         remote_destroy_now(r);
         pthread_mutex_unlock(&g_rem_singleton_lock);
-        return -1;
+        return hello ? hello : -EPROTO;
     }
 
     void *sem_map = mmap(NULL, (size_t)hr.sem_pool_size, PROT_READ | PROT_WRITE, MAP_SHARED, sem_fd, 0);
@@ -305,16 +324,20 @@ int nvgpu_vk_remote_open(NVGPUContext **out_ctx) {
         return -1;
     }
     r->info       = hr.info;
+    if (!remote_bar1_enabled()) r->info.bar1_size_bytes = 0;
     r->sem_fd     = sem_fd;
     r->sem_cpu    = (uint8_t *)sem_map;
     r->sem_size   = hr.sem_pool_size;
     r->sem_gpu_va = hr.sem_pool_gpu_va;
+    uint32_t slot = (uint32_t)(hr.info.client_va_base / NVGPU_BROKER_VA_SIZE) - 1U;
+    r->submit_error = (uint16_t *)(r->sem_cpu + NVGPU_VK_SUBMIT_ERROR_OFFSET(slot));
+    r->sync_submit = getenv("NVGPU_SYNC_SUBMIT") != NULL;
 
     g_rem_singleton = r;
     g_rem_refs      = 1;
     pthread_mutex_unlock(&g_rem_singleton_lock);
 
-    printf("[vk-broker-client] Connected to %s (zero-copy shm sem_pool=%llu KB, pid=%d)\n",
+    fprintf(stderr, "[vk-broker-client] Connected to %s (zero-copy shm sem_pool=%llu KB, pid=%d)\n",
            broker_sock_path(), (unsigned long long)(r->sem_size >> 10), (int)getpid());
     *out_ctx = (NVGPUContext *)r;
     return 0;
@@ -363,32 +386,42 @@ uint64_t nvgpu_vk_remote_get_vram_used(NVGPUContext *ctx) {
 uint64_t nvgpu_vk_remote_get_vram_used_active(void) {
     pthread_mutex_lock(&g_rem_singleton_lock);
     NVGPUVkRemoteCtx *r = g_rem_singleton;
+    if (r) g_rem_refs++;
     pthread_mutex_unlock(&g_rem_singleton_lock);
-    return r ? nvgpu_vk_remote_get_vram_used((NVGPUContext *)r) : 0ULL;
-}
-
-uint64_t nvgpu_vk_remote_get_gart_used_active(void) {
-    pthread_mutex_lock(&g_rem_singleton_lock);
-    NVGPUVkRemoteCtx *r = g_rem_singleton;
-    uint64_t used = UINT64_MAX;
-    if (r && r->sem_cpu && r->sem_size >= NVGPU_VK_GART_BUDGET_OFFSET + sizeof(uint64_t)) {
-        const uint64_t *used_slot = (const uint64_t *)(r->sem_cpu + NVGPU_VK_GART_USED_OFFSET);
-        used = __atomic_load_n(used_slot, __ATOMIC_ACQUIRE);
-    }
-    pthread_mutex_unlock(&g_rem_singleton_lock);
+    if (!r) return 0ULL;
+    uint64_t used = nvgpu_vk_remote_get_vram_used((NVGPUContext *)r);
+    nvgpu_vk_remote_close((NVGPUContext *)r);
     return used;
 }
 
-uint64_t nvgpu_vk_remote_get_gart_budget_active(void) {
+/* A VkPhysicalDevice may query budgets before any VkDevice has been
+ * created. Request a snapshot without acquiring one of the VA leases. */
+static uint64_t remote_gart_value(uint32_t offset, uint64_t fallback) {
     pthread_mutex_lock(&g_rem_singleton_lock);
     NVGPUVkRemoteCtx *r = g_rem_singleton;
-    uint64_t budget = 0ULL;
-    if (r && r->sem_cpu && r->sem_size >= NVGPU_VK_GART_BUDGET_OFFSET + sizeof(uint64_t)) {
-        const uint64_t *budget_slot = (const uint64_t *)(r->sem_cpu + NVGPU_VK_GART_BUDGET_OFFSET);
-        budget = __atomic_load_n(budget_slot, __ATOMIC_ACQUIRE);
+    if (r) {
+        uint64_t value = __atomic_load_n((uint64_t *)(r->sem_cpu + offset), __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&g_rem_singleton_lock);
+        return value;
     }
     pthread_mutex_unlock(&g_rem_singleton_lock);
-    return budget;
+    NVGPUBrokerHelloResp hr;
+    if (remote_snapshot(&hr) != 0) return fallback;
+    if (offset == NVGPU_VK_GART_AVAILABLE_OFFSET) return hr.gart_available;
+    if (offset == NVGPU_VK_GART_USED_OFFSET) return hr.gart_used;
+    return hr.info.gart_budget_bytes;
+}
+
+uint64_t nvgpu_vk_remote_get_gart_used_active(void) {
+    return remote_gart_value(NVGPU_VK_GART_USED_OFFSET, UINT64_MAX);
+}
+
+uint64_t nvgpu_vk_remote_get_gart_available_active(void) {
+    return remote_gart_value(NVGPU_VK_GART_AVAILABLE_OFFSET, UINT64_MAX);
+}
+
+uint64_t nvgpu_vk_remote_get_gart_budget_active(void) {
+    return remote_gart_value(NVGPU_VK_GART_BUDGET_OFFSET, 0ULL);
 }
 
 uint64_t nvgpu_vk_remote_get_gpu_timestamp(NVGPUContext *ctx) {
@@ -443,11 +476,14 @@ int nvgpu_vk_remote_alloc_gart(NVGPUContext *ctx, uint64_t size, uint64_t align,
     NVGPUBrokerAllocReq req = { .size = size, .align = align };
     NVGPUBrokerAllocGartResp resp;
     int rfd = -1;
+    pthread_mutex_lock(&r->slab_lock);
     if (remote_rpc(r, NVGPU_BOP_ALLOC_GART, &req, sizeof(req), -1, &resp, sizeof(resp), NULL, &rfd) != 0) {
+        pthread_mutex_unlock(&r->slab_lock);
         if (rfd >= 0) close(rfd);
         return -1;
     }
-    void *cpu = remote_map_slab(r, resp.slab_id, resp.slab_size, resp.slab_off, rfd);
+    void *cpu = remote_map_slab_locked(r, resp.slab_id, resp.slab_size, resp.slab_off, size, rfd);
+    pthread_mutex_unlock(&r->slab_lock);
     if (!cpu) {
         nvgpu_vk_remote_free_gart(ctx, resp.iova, size);
         return -1;
@@ -539,7 +575,8 @@ uint64_t nvgpu_vk_remote_sem_get(NVGPUContext *ctx, uint32_t sem_id) {
 
 void nvgpu_vk_remote_sem_signal_cpu(NVGPUContext *ctx, uint32_t sem_id, uint64_t value) {
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
-    if (r->sem_cpu && sem_id < REMOTE_MAX_SEMS) {
+    if (!r || sem_id >= REMOTE_MAX_SEMS) return;
+    if (r->sem_cpu) {
         volatile uint64_t *p = (volatile uint64_t *)(r->sem_cpu + (size_t)sem_id * REMOTE_SEM_STRIDE);
         __atomic_store_n((uint64_t *)p, value, __ATOMIC_RELEASE);
     }
@@ -563,7 +600,11 @@ int nvgpu_vk_remote_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
                              const uint64_t *values, uint32_t count,
                              bool wait_any, uint64_t timeout_ns) {
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
-    if (!r || count == 0) return 0;
+    if (!r || submit_failed(r)) return -EIO;
+    if (count == 0) return 0;
+    if (!sem_ids || !values) return -EINVAL;
+    for (uint32_t i = 0; i < count; i++)
+        if (sem_ids[i] >= REMOTE_MAX_SEMS) return -EINVAL;
 
     /* 100% LOCK-FREE wait straight on the zero-copy shared hardware semaphore
      * pool (r->sem_cpu). NEVER acquires r->rpc_lock and NEVER blocks the broker
@@ -577,6 +618,7 @@ int nvgpu_vk_remote_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
     uint64_t spin  = start + 100000ULL; /* 100 us low-latency spin */
     if (spin > dl) spin = dl;
     while (rem_now_ns() < spin) {
+        if (submit_failed(r)) return -EIO;
         if (rem_sems_satisfied(r, sem_ids, values, count, wait_any)) return 0;
 #if defined(__aarch64__)
         __asm__ volatile("yield" ::: "memory");
@@ -594,9 +636,18 @@ int nvgpu_vk_remote_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
     uint32_t sleep_us = 50;
     while (true) {
         uint32_t ep = irq_epoch ? __atomic_load_n(irq_epoch, __ATOMIC_ACQUIRE) : 0U;
+        if (submit_failed(r)) return -EIO;
         if (rem_sems_satisfied(r, sem_ids, values, count, wait_any)) return 0;
         uint64_t now = rem_now_ns();
         if (now >= dl) return ETIMEDOUT;
+        /* Never hang forever on an orphaned shared mapping after broker exit. */
+        if (now - start >= 2000000ULL) {
+            /* Darwin only reports stream hangup with a read or write
+             * event registered. Leave any queued RPC response untouched. */
+            struct pollfd peer = { .fd = r->sock, .events = POLLIN };
+            if (poll(&peer, 1, 0) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL)))
+                return -EIO;
+        }
         uint64_t rem_ns = dl - now;
         if (irq_epoch) {
             uint64_t wait_ns = (rem_ns < 2000000ULL) ? rem_ns : 2000000ULL;
@@ -640,7 +691,8 @@ int nvgpu_vk_remote_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
                     wait_count   * sizeof(NVGPUVkSemOp) +
                     exec_count   * sizeof(NVGPUGpfifoEntry) +
                     signal_count * sizeof(NVGPUVkSemOp);
-    uint8_t stack_buf[4096];
+    if (!r || !chan_id || submit_failed(r) || req_sz > (16U << 20)) return -1;
+    _Alignas(uint64_t) uint8_t stack_buf[4096];
     uint8_t *buf = (req_sz <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(req_sz);
     if (!buf) return -1;
 
@@ -667,11 +719,8 @@ int nvgpu_vk_remote_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
         }
     }
 
-    static int s_sync_submit = -1;
-    if (s_sync_submit < 0) s_sync_submit = (getenv("NVGPU_SYNC_SUBMIT") != NULL) ? 1 : 0;
-
     int st = 0;
-    if (!s_sync_submit) {
+    if (!r->sync_submit) {
         /* Pipelined fire-and-forget submit on strictly-ordered AF_UNIX SOCK_STREAM:
          * eliminates ~40 us per-submit RPC round-trip stall while preserving strict FIFO
          * ordering relative to all subsequent synchronous RPCs (ALLOC/VA_BIND/SYNC). */
@@ -688,7 +737,7 @@ int nvgpu_vk_remote_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
         st = remote_rpc(r, NVGPU_BOP_CHAN_SUBMIT, buf, (uint32_t)req_sz, -1, NULL, 0, NULL, NULL);
     }
     if (buf != stack_buf) free(buf);
-    return (st == 0) ? 0 : -1;
+    return (st == 0 && !submit_failed(r)) ? 0 : -1;
 }
 
 int nvgpu_vk_remote_chan_sync(NVGPUContext *ctx, NVGPUVkChannel *chan, uint32_t timeout_ms) {
@@ -722,18 +771,26 @@ int nvgpu_vk_remote_mem_import_fd(NVGPUContext *ctx, int fd, NVGPUVkImportedMem 
 
     NVGPUBrokerMemImportResp resp;
     int slab_fd = -1;
+    pthread_mutex_lock(&r->slab_lock);
     if (remote_rpc(r, NVGPU_BOP_MEM_IMPORT, NULL, 0, fd, &resp, sizeof(resp), NULL, &slab_fd) != 0) {
+        pthread_mutex_unlock(&r->slab_lock);
         if (slab_fd >= 0) close(slab_fd);
         return -1;
     }
     void *cpu = NULL;
     if (resp.is_gart) {
-        cpu = remote_map_slab(r, resp.slab_id, resp.slab_size, resp.slab_off, slab_fd);
-        if (!cpu) return -1;
+        cpu = remote_map_slab_locked(r, resp.slab_id, resp.slab_size, resp.slab_off,
+                                     resp.size, slab_fd);
     } else if (slab_fd >= 0) {
         close(slab_fd);
     }
 
+    pthread_mutex_unlock(&r->slab_lock);
+    if (resp.is_gart && !cpu) {
+        NVGPUVkImportedMem failed = { .export_id = resp.export_id };
+        nvgpu_vk_remote_mem_release_imported(ctx, &failed);
+        return -1;
+    }
     out_mem->export_id    = resp.export_id;
     out_mem->phys_or_iova = resp.phys_or_iova;
     out_mem->size         = resp.size;
@@ -759,7 +816,7 @@ static bool remote_ensure_bar1_mapped(NVGPUVkRemoteCtx *r) {
     r->bar1_tried = true;
     const char *nb = getenv("NVGPU_NO_BAR1");
     bool bar1_disabled = (nb && nb[0] != '\0' && nb[0] != '0');
-    if (!bar1_disabled && nvgpu_open(&r->bar1_client, 0) == 0) {
+    if (remote_bar1_enabled() && !bar1_disabled && nvgpu_open(&r->bar1_client, 0) == 0) {
         void *ptr = NULL;
         size_t sz = 0;
         if (nvgpu_map_bar(&r->bar1_client, 1, /* write_combine */ true, &ptr, &sz) == 0 &&

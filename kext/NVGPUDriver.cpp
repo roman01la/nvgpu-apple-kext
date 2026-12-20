@@ -100,7 +100,7 @@ IOService *NVGPUDriver::probe(IOService *provider, SInt32 *score) {
 
     uint16_t vendor = pci->configRead16(kIOPCIConfigVendorID);
     uint16_t device = pci->configRead16(kIOPCIConfigDeviceID);
-    if (vendor != 0x10de) {
+    if (vendor != 0x10de || device != 0x2f04) {
         return nullptr;
     }
 

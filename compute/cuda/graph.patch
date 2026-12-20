@@ -1,0 +1,57 @@
+--- graph.c
++++ graph.c
+@@ -48,5 +48,5 @@
+
+ struct CUgraph_st { gnode_t *nodes; size_t n, cap; };
+-struct CUgraphExec_st { gnode_t *nodes; size_t n; unsigned long launched; tinynv_graph_t drv; int drv_refused; };
++struct CUgraphExec_st { gnode_t *nodes; size_t n; unsigned long launched; tinynv_graph_t drv; int drv_refused; size_t prefix; };
+
+ static struct { int active, invalid; tinynv_stream_t nvs; struct CUgraph_st *g; } cap;
+@@ -235,5 +235,5 @@
+   tinynv_stream_t nvs = nvs_of(s);
+   if (e->drv) {
+-    for (size_t i = 0; i < e->n; i++) {
++    for (size_t i = 0; i < e->prefix; i++) {
+       gnode_t *nd = &e->nodes[i];
+       cudaError_t r = nd->kind == 1 ? cudaMemcpyAsync(nd->dst, nd->src, nd->n, (enum cudaMemcpyKind)nd->mkind, s)
+@@ -252,16 +252,27 @@
+   }
+   int recording = 0;
++  // Only the contiguous launch suffix is resident. Keep copies (including
++  // strided copies implemented by a kernel) completely outside recording.
+   if (!e->drv_refused) {
+-    int launches_seen = 0, ordered = 1;
+-    for (size_t i = 0; i < e->n; i++) { if (e->nodes[i].kind == 0) launches_seen = 1; else if (launches_seen) ordered = 0; }
+-    tinynv_status_t st = ordered ? tinynv_graph_begin(nvs) : TINYNV_ERR_UNSUPPORTED;
+-    if (st == TINYNV_OK) recording = 1;
+-    else { e->drv_refused = 1; if (st != TINYNV_ERR_UNSUPPORTED) fprintf(stderr, "[tinycudart] the token will not be kept resident (%s); replaying launch by launch\n", tinynv_last_error()); }
++    e->prefix = 0;
++    while (e->prefix < e->n && e->nodes[e->prefix].kind != 0) e->prefix++;
++    if (e->prefix == e->n) e->drv_refused = 1;
++    for (size_t i = e->prefix; i < e->n; ++i)
++      if (e->nodes[i].kind != 0) e->drv_refused = 1;
+   }
+   for (size_t i = 0; i < e->n; i++) {
+     gnode_t *nd = &e->nodes[i];
+     if (nd->kind == 0) {
++      if (!e->drv_refused && i == e->prefix) {
++        tinynv_status_t st = tinynv_graph_begin(nvs);
++        if (st == TINYNV_ERR_DRIVER) return E(cudaErrorUnknown);
++        if (st == TINYNV_OK) recording = 1;
++        else e->drv_refused = 1;
++      }
+       cudaError_t r = replay_launch(nd, nvs, i);
+-      if (r != cudaSuccess) return r;
++      if (r != cudaSuccess) {
++        if (recording) tinynv_graph_end(nvs, NULL);
++        return r;
++      }
+     } else if (nd->kind == 1) {
+       cudaError_t r = cudaMemcpyAsync(nd->dst, nd->src, nd->n, (enum cudaMemcpyKind)nd->mkind, s);
+@@ -277,4 +288,6 @@
+   if (recording) {
+     tinynv_status_t st = tinynv_graph_end(nvs, &e->drv);
++    // A channel error may occur after submission. Never replay it twice.
++    if (st == TINYNV_ERR_DRIVER) return E(cudaErrorUnknown);
+     if (st != TINYNV_OK || !e->drv) {
+       // the recorded launches did not run: run them now, and never record this one again

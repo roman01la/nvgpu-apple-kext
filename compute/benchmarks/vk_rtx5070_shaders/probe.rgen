@@ -1,0 +1,15 @@
+#version 460
+#extension GL_EXT_ray_tracing : require
+layout(set=0, binding=0) uniform accelerationStructureEXT scene;
+layout(set=0, binding=1, std430) buffer Results { uint pixels[]; };
+layout(location=0) rayPayloadEXT uint value;
+
+void main() {
+    uint i = gl_LaunchIDEXT.x;
+    // Floor spans [-8,8] on both axes. Both rays avoid edges and props.
+    vec3 origin = vec3(i == 0 ? 5.0 : 9.0, 4.0, 2.0);
+    value = 0;
+    traceRayEXT(scene, gl_RayFlagsOpaqueEXT, 255, 0, 0, 0,
+                origin, 0.001, vec3(0,-1,0), 10.0, 0);
+    pixels[i] = value;
+}

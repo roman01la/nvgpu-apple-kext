@@ -42,8 +42,8 @@ flowchart TB
     HW["USB4 / TB4 PCIe Gen4 x4 (e.g. ADT-Link UT4G)<br/>→ RTX 5070 (Blackwell GB205, 12 GB GDDR7)"]
     KEXT --> HW
 
-    NVK_DYLIB -.->|"Zero-copy 16 KB CAMetalLayer WSI<br/>(Mac display)"| DISP["Built-in / macOS Display"]
-    HW -.->|"Optional VK_KHR_display / NV_DISPLAY"| EXT_DISP["External HDMI / DP Monitor"]
+    NVK_DYLIB -.->|"Shared buffer + Metal blit<br/>(Mac display)"| DISP["Built-in / macOS Display"]
+    HW -.->|"Connector probe only"| EXT_DISP["External HDMI / DP Monitor"]
 ```
 
 ---
@@ -80,8 +80,8 @@ flowchart TB
    ```
 
 #### Display Routing
-* **Built-in Mac / macOS displays (default):** Zero-copy 16 KB `CAMetalLayer` WSI presents rendered frames directly in a macOS window — no external monitor needed on the GPU.
-* **Optional external monitor on the GPU:** Connect HDMI or DisplayPort directly to the RTX 5070 to use `VK_KHR_display` / `NV_DISPLAY` (`nvgpu_display.c`).
+* **macOS displays** use shared host memory and a GPU blit to the Metal drawable.
+* **External GPU connectors** support probing only. Direct scanout and VRR are unavailable.
 
 #### Hardware Safety Rules
 * **Never hot-unplug** the USB4 cable while `nvgpu-brokerd` or any DMA transfer is active.
@@ -180,7 +180,9 @@ make -C compute
 ./compute/build/nvgpu-boot
 ./compute/build/nvgpu-compute-test
 ```
-This builds `compute/build/libnvgpu_compute.dylib` and the Universal broker daemon `compute/build/nvgpu-brokerd`.
+Rebuild the library, broker and sibling clients together. Protocol v3 assigns up to 14 disjoint 64 GiB VA windows. Pressure probes do not reserve a window. Device loss requires restarting the broker and affected clients.
+
+See [compute verification](compute/README.md#verification) for driver checks. `make verify` checks build artifacts. Run `sh scripts/verify_kext.sh /Library/Extensions/NVGPUDirect.kext` separately for deployment diagnostics. An ad-hoc build does not establish macOS approval.
 
 #### Step E: Build Universal (`arm64` + `x86_64`) Mesa NVK
 Build both slices so native ARM64 macOS apps and Rosetta 2 `x86_64` Wine games share one Universal `libvulkan_nouveau.dylib`:
@@ -288,10 +290,10 @@ cd "$HOME/egpu/win-stack"
 ./sikarugir-rtx5070 --steam-app <appid>
 
 # Verification tests (DX11, DX12, CUDA, NVAPI)
-./sikarugir-rtx5070 tests/dx11_rtx5070_test.exe
-./sikarugir-rtx5070 tests/dx12_rtx5070_test.exe
+python3 tests/run_dx.py dx11 --launcher sikarugir-rtx5070
+python3 tests/run_dx.py dx12 --launcher sikarugir-rtx5070
 ./sikarugir-rtx5070 tests/cuda_rtx5070_test.exe
-./sikarugir-rtx5070 dxvk-nvapi/x64/nvapi64-tests.exe
+python3 tests/run_dx.py nvapi --launcher sikarugir-rtx5070
 ```
 
 #### Key Environment Variables (`sikarugir-rtx5070`)
@@ -301,7 +303,9 @@ cd "$HOME/egpu/win-stack"
 | `SIKARUGIR_APP` | `$HOME/Applications/Sikarugir/Steam.app` | Path to Sikarugir Steam wrapper |
 | `WINEPREFIX` | `$SIKARUGIR_APP/Contents/SharedSupport/prefix` | Wine prefix directory |
 | `DLL_ROOT` | `./sikarugir-rtx5070-dlls` | Directory holding `x86_64-windows`, `x86_64-unix`, and `i386-windows` overrides |
-| `NVGPU_NO_BAR1` | unset | Set to `1` to disable 256 MB BAR1 WC mapping and fall back to GART |
+| `NVGPU_NO_BAR1` | unset | Disable WC BAR1 with `1`. Explicit BAR1 requests no longer switch to GART on failure. |
+| `NVGPU_REMOTE_BAR1` | unset | Opt in with `1` to the 176 MiB pool. An auxiliary IOKit client crash can reset the shared GPU. |
+| `NVGPU_DUAL_CE` | unset | Set on broker startup to `1` to lend the secondary COPY0 channel when free. Assignment alone cannot prove overlap. |
 | `NVK_EXPERIMENTAL` | `dlss,dlss_backwards_compat` | Comma-separated experimental NVK feature flags |
 | `DXVK_NVAPI_GPU_ARCH` | `GB200` | Architecture reported by DXVK-NVAPI |
 | `DXVK_NVAPI_DRIVER_VERSION` | `57283` | Driver version reported by DXVK-NVAPI |
@@ -314,16 +318,16 @@ cd "$HOME/egpu/win-stack"
 
 #### Safe Shutdown Rule (DART Protection)
 * **Never run `kill -9` on `nvgpu-brokerd`.** Always terminate with `SIGTERM` (e.g., `kill -TERM <pid>` or `Ctrl+C` in `sikarugir-rtx5070`) so GSP-RM halts cleanly and DMA mappings are torn down before exit.
-* Verify a clean halt in the broker log:
+* Verify the suspend acknowledgement and clean exit in the broker log. On GB205, `CPUCTL=0x000002a0` can occur before firmware has processed the suspend request. Rebuild the broker and launcher together.
   ```bash
-  grep "CPUCTL=" /tmp/nvgpu_broker_sikarugir.log
-  # Expected: GSP RISC-V halted cleanly (CPUCTL=0x000002a0)
+  grep -E "CPUCTL=|Exited cleanly" /tmp/nvgpu_broker_sikarugir.log
+  # Expected: GSP RISC-V halted cleanly (CPUCTL=0x00000410 MAILBOX0=0x80000000)
   ```
 
 #### Common Gotchas
 * **Meson fails in `bison` during the `x86_64` Mesa build:** macOS ships an older `/usr/bin/bison`. Put `/opt/homebrew/opt/bison/bin` first in `PATH`, and if `build-macos-x86_64/build.ninja` still references `/usr/bin/bison`, replace it with `/opt/homebrew/opt/bison/bin/bison`.
 * **`bindgen` cannot find `libclang.dylib`:** Export `LIBCLANG_PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib"` and `SDKROOT="$(xcrun --show-sdk-path)"`.
-* **`nvcuda.dll` fails to load or hits the wrong DLL:** Wine builtin (`b`) DLLs (`nvcuda=b`) and their paired `x86_64-unix/nvcuda.so` are loaded from `WINEDLLPATH`. Native (`n`) DLLs (`nvapi,nvapi64,nvofapi64=n`) are loaded from `WINEPATH` (`Z:\...\sikarugir-rtx5070-dlls\x86_64-windows`). `sikarugir-rtx5070` configures both automatically.
+* **Wrong DLL loaded**. The builtin CUDA pair uses `WINEDLLPATH`. A prefix stub may take precedence over `WINEPATH`. Use the staged test runner and check the loaded paths.
 * **DLSS option greyed out or missing:** Proprietary `nvngx.dll`, `_nvngx.dll`, and `nvngx_dlss*.dll` are not distributed here; copy them into `sikarugir-rtx5070-dlls/x86_64-windows/` if you own them.
 
 #### Uninstall & Panic Recovery
@@ -350,7 +354,7 @@ See [SETUP.md](SETUP.md) for restoring SIP and Full Security.
   * **GSP-RM & MMU (`compute/src/nvgpu_gsp.c`, `nvgpu_rm.c`):** FSP Chain-of-Trust boot, GSP-RM RPCs, 57-bit MMU v3 page tables, BAR1 WC aperture, and DART-safe shutdown/FLR guards.
   * **Compute, 3D, Tensor & 4th-Gen RT Cores (`compute/src/nvgpu_compute.c`, `compute/kernels.py`, `compute/rt_bvh.py`):** Blackwell QMD rings, async Copy Engine, TTU ray-tracing BVH traversal, and NAK/SASS optimization helpers.
   * **Hardware Media (`compute/video_codecs.py`):** NVDEC0 (H.264/HEVC/AV1), NVENC0, and NVJPEG engines.
-  * **Direct Display (`compute/src/nvgpu_display.c`):** `NV_DISPLAY` HDMI/DisplayPort connector probing and VRAM scanout.
+  * **Display diagnostics** probe HDMI/DisplayPort. Scanout and VRR return unsupported.
   * **Vulkan KMD Bridge & Multi-Process Broker (`compute/src/nvgpu_vk.c`, `nvgpu_vk_remote.c`, `nvgpu_brokerd.c`):** Backend library (`libnvgpu_compute.dylib`) powering Mesa NVK on macOS, plus a zero-copy `AF_UNIX` + shared-memory GPU broker daemon for concurrent processes.
 * `scripts/` — `verify_kext.sh` (`kmutil` symbol & diagnostics check) and `install_kext.sh`.
 * `SETUP.md` — Detailed Apple Silicon Recovery OS, SIP, AuxKC installation, testing, and rollback instructions.

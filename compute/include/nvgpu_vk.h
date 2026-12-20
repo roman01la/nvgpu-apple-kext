@@ -108,6 +108,8 @@ uint64_t nvgpu_vk_get_vram_used(NVGPUContext *ctx);
 uint64_t nvgpu_vk_get_vram_used_active(void);
 uint64_t nvgpu_vk_get_gart_used_active(void);
 uint64_t nvgpu_vk_get_gart_budget_active(void);
+/* Largest existing range or new slab before reclamation, in bytes. */
+uint64_t nvgpu_vk_get_gart_available_active(void);
 uint32_t nvgpu_vk_get_active_context_refs(void);
 uint64_t nvgpu_vk_get_gpu_timestamp(NVGPUContext *ctx);
 
@@ -157,6 +159,8 @@ int  nvgpu_vk_chan_sync(NVGPUContext *ctx, NVGPUVkChannel *chan, uint32_t timeou
 
 /* Returns true if ctx is connected to nvgpu-brokerd (multi-process sharing mode). */
 bool nvgpu_vk_is_broker_client(NVGPUContext *ctx);
+/* Hardware owner only. Poll on the control thread, never per submit. */
+bool nvgpu_vk_device_lost(NVGPUContext *ctx);
 
 /* Cross-process & in-process external memory FD export/import (VK_KHR_external_memory_fd). */
 typedef struct NVGPUVkImportedMem {

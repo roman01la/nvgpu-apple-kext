@@ -3,7 +3,7 @@ nvgpu_nak.py
 
 Standalone native macOS ARM64 compiler for NVIDIA Blackwell (sm_120) SASS.
 Wraps Mesa's open-source NIR + NAK compiler (compute/compiler/libtinymesa.dylib)
-directly via ctypes, with zero external runtime dependencies.
+directly via ctypes. See TINYMESA.md for native dependencies.
 
 Supports:
   1. NIRKernel: clean Python NIR compute kernel builder (vectorized 128-bit
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import dataclasses
+import hashlib
 import os
 import struct
 import subprocess
@@ -27,6 +28,15 @@ from typing import Optional
 # Locate libtinymesa.dylib next to this file
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _LIB_PATH = os.path.join(_HERE, "libtinymesa.dylib")
+# The ctypes layouts and raw field offsets below depend on this precise build.
+_TINYMESA_SHA256 = "1dd665470e071f40426e26a5e932e9c7b51439defd054fd537eef25d278654c9"
+
+def _verify_tinymesa(data: bytes) -> None:
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != _TINYMESA_SHA256:
+        raise RuntimeError(f"Incompatible libtinymesa.dylib (SHA-256 {actual}, "
+                           f"expected {_TINYMESA_SHA256}). See compute/compiler/TINYMESA.md.")
+
 
 # =============================================================================
 # Exact Mesa 25.2.7 ARM64 C ABI structs (verified against libtinymesa.dylib)
@@ -261,7 +271,13 @@ def _load_mesa() -> ctypes.CDLL:
     global _LIB, _INTR_INFOS
     if _LIB is not None:
         return _LIB
-    lib = ctypes.CDLL(_LIB_PATH)
+    try:
+        with open(_LIB_PATH, "rb") as f:
+            _verify_tinymesa(f.read())
+        lib = ctypes.CDLL(_LIB_PATH)
+    except OSError as exc:
+        raise RuntimeError(f"Cannot load the pinned ARM64 Mesa NAK compiler: {exc}. "
+                           "See compute/compiler/TINYMESA.md for setup.") from exc
     lib.glsl_type_singleton_init_or_ref.restype = None
     lib.glsl_type_singleton_init_or_ref()
 

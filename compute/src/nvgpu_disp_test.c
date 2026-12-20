@@ -73,19 +73,8 @@ int main(int argc, char **argv) {
         printf("\n");
     }
 
-    /* If a physical monitor is connected, test scanout channel allocation */
-    for (uint32_t i = 0; i < info.num_outputs; i++) {
-        if (info.outputs[i].connected) {
-            uint32_t w = info.outputs[i].pref_width ? info.outputs[i].pref_width : 1920;
-            uint32_t h = info.outputs[i].pref_height ? info.outputs[i].pref_height : 1080;
-            printf("[disp-test] Testing Display Core + Window channel allocation for 0x%x (%ux%u)...\n",
-                   info.outputs[i].display_id, w, h);
-            int src = nvgpu_disp_scanout_vram(disp, info.outputs[i].display_id,
-                                              0x20000000ULL, w, h, w * 4);
-            printf("[disp-test] nvgpu_disp_scanout_vram returned %d\n", src);
-            break;
-        }
-    }
+    /* Never submit an invented VRAM address. This is diagnostic discovery only. */
+    printf("[disp-test] Scanout and VRR enable unsupported. No image presented.\n");
 
     nvgpu_disp_destroy(disp);
     nvgpu_ctx_destroy(ctx);

@@ -6,6 +6,7 @@
  */
 
 #include "nvgpu_gsp.h"
+#include "nvgpu_gsp_suspend.h"
 
 #include <errno.h>
 #include <stdio.h>
@@ -744,17 +745,24 @@ static int msgq_send_raw(NVGPUGsp *gsp, uint8_t nvdm_type, const void *payload, 
         memcpy(elem->payload, payload, payload_size);
     }
 
-    /* Wait for free slots in TX ring */
+    /* Never overwrite outstanding commands when the GSP stops consuming. */
+    bool space = false;
     uint64_t deadline = now_ms() + 2000;
     while (now_ms() < deadline) {
         uint32_t rd = bar0_rd32(gsp, REG_NV_PGSP_QUEUE_TAIL(0));
         uint32_t used = gsp->tx_write_ptr - rd;
         if (used <= gsp->tx_msg_count && (gsp->tx_msg_count - used) >= n_elems) {
+            space = true;
             break;
         }
         usleep(100);
     }
 
+    if (!space) {
+        free(staging);
+        fprintf(stderr, "[gsp] TX queue timeout at head=%u\n", gsp->tx_write_ptr);
+        return -1;
+    }
     for (uint32_t i = 0; i < n_elems; i++) {
         uint32_t slot = (gsp->tx_write_ptr + i) % gsp->tx_msg_count;
         memcpy(gsp->tx_entries + (size_t)slot * gsp->tx_msg_size,
@@ -1315,16 +1323,17 @@ void nvgpu_gsp_drain_events(NVGPUGsp *gsp) {
  * for any in-flight upstream TLPs in the USB4 tunnel to drain completely before
  * IODARTMapper unmaps any DART IOVA pages.
  */
-static void pci_quiesce_bus_master(NVGPUClient *client) {
-    if (!client) return;
+static bool pci_quiesce_bus_master(NVGPUClient *client) {
+    if (!client) return false;
     nvgpu_set_bus_control(client, /* mem_en */ true, /* bus_master_en */ false);
     uint32_t pci_cmd = 0xFFFFU;
-    nvgpu_cfg_read(client, 0x04U, 2U, &pci_cmd);
-    if (pci_cmd & 0x0004U) {
-        nvgpu_cfg_write(client, 0x04U, 2U, pci_cmd & ~0x0004U);
-        nvgpu_cfg_read(client, 0x04U, 2U, &pci_cmd);
+    int rc = nvgpu_cfg_read(client, 0x04U, 2U, &pci_cmd);
+    if (!rc && (pci_cmd & 0xffffU) != 0xffffU && (pci_cmd & 4U)) {
+        nvgpu_cfg_write(client, 0x04U, 2U, pci_cmd & ~4U);
+        rc = nvgpu_cfg_read(client, 0x04U, 2U, &pci_cmd);
     }
     usleep(25000);
+    return !rc && !(pci_cmd & 4U);
 }
 
 static void free_all_dma(NVGPUGsp *gsp) {
@@ -1349,6 +1358,10 @@ static void free_all_dma(NVGPUGsp *gsp) {
 }
 
 int nvgpu_gsp_boot(NVGPUGsp *gsp, NVGPUClient *client, const char *fw_dir) {
+    if (!gsp || !client || client->info.vendor_id != 0x10de || client->info.device_id != 0x2f04) {
+        fprintf(stderr, "[gsp] Unsupported device, expected GB205 10de:2f04\n");
+        return -1;
+    }
     memset(gsp, 0, sizeof(*gsp));
     gsp->client = client;
 
@@ -1734,11 +1747,14 @@ fail_files:
         pci_quiesce_bus_master(client);
         nvgpu_reset(client, NVGPU_RESET_FLR);
         usleep(120000);
-        pci_quiesce_bus_master(client);
+        if (!pci_quiesce_bus_master(client)) {
+            /* Let the dirty-close kernel path quiesce before freeing any DMA. */
+            nvgpu_close(client);
+        }
     }
     free(fmc_img); free(fmc_hash); free(fmc_sig); free(fmc_pkey);
     free(boot_img); free(boot_desc_raw); free(gsp_elf); free(ucodes_bin);
-    free_all_dma(gsp);
+    if (client->conn) free_all_dma(gsp);
     return -1;
 }
 
@@ -1748,44 +1764,69 @@ int nvgpu_gsp_shutdown(NVGPUGsp *gsp) {
     if (gsp->booted && gsp->rx_linked) {
         printf("[gsp] Sending GMCAPI_CMD_GSP_SUSPEND...\n");
         uint64_t suspend_flags = 0; /* regular unload */
-        nvgpu_gsp_gmcapi(gsp, GMCAPI_CMD_GSP_SUSPEND,
+        /* All RM users have drained. Service pending messages before
+         * suspend and while waiting so the firmware can finish posting. */
+        nvgpu_gsp_drain_events(gsp);
+        const uint32_t before = bar0_rd32(gsp, REG_NV_PGSP_FALCON_MAILBOX0);
+        int send_rc = nvgpu_gsp_gmcapi(gsp, GMCAPI_CMD_GSP_SUSPEND,
                          &suspend_flags, sizeof(suspend_flags),
                          NULL, 0, NULL, NULL, /* fire-and-forget */ 0);
 
-        uint64_t deadline = now_ms() + 5000;
-        while (now_ms() < deadline) {
-            uint32_t cpuctl = bar0_rd32(gsp, REG_NV_PGSP_RISCV_CPUCTL);
-            if ((cpuctl & RISCV_CPUCTL_STOPPED_BIT) != 0 ||
-                (cpuctl & 0xFFFFFF00U) == 0xBADF4100U) {
-                printf("[gsp] GSP RISC-V halted cleanly (CPUCTL=0x%08x)\n", cpuctl);
+        uint64_t start = now_ms();
+        uint32_t cpuctl = 0, mailbox = before;
+        bool previous = false, saw_idle = false;
+        while (!send_rc && now_ms() - start < 5000) {
+            cpuctl = bar0_rd32(gsp, REG_NV_PGSP_RISCV_CPUCTL);
+            if (cpuctl == UINT32_MAX || (cpuctl & 0xffffff00U) == 0xbadf4100U)
+                break;
+            mailbox = bar0_rd32(gsp, REG_NV_PGSP_FALCON_MAILBOX0);
+            if (cpuctl == 0x2a0U && !saw_idle) {
+                printf("[gsp] Pre-halt sample CPUCTL=0x%08x MAILBOX0=0x%08x\n",
+                       cpuctl, mailbox);
+                saw_idle = true;
+            }
+            if (nvgpu_gsp_suspend_sample(before, cpuctl, mailbox, &previous)) {
+                printf("[gsp] GSP RISC-V halted cleanly (CPUCTL=0x%08x MAILBOX0=0x%08x)\n",
+                       cpuctl, mailbox);
                 halted = true;
                 break;
             }
+            if (mailbox != 0x80000000U &&
+                bar0_rd32(gsp, REG_NV_PGSP_MSGQ_HEAD(0)) != gsp->rx_read_ptr)
+                nvgpu_gsp_drain_events(gsp);
             usleep(2000);
         }
+        if (!halted)
+            fprintf(stderr, "[gsp] Suspend incomplete: send=%d elapsed=%llums CPUCTL=0x%08x "
+                    "MAILBOX0=0x%08x->0x%08x tx=%u rx=%u\n",
+                    send_rc, (unsigned long long)(now_ms() - start), cpuctl,
+                    before, mailbox, gsp->tx_write_ptr, gsp->rx_read_ptr);
     }
 
     /* CRITICAL (Apple Silicon DART safety):
      * Always disable PCIe BusMaster + drain USB4 upstream TLPs BEFORE unmapping
      * ANY DART DMA buffer (prevents PMU/RUSD/FBHUB/FSP/CE/GR from faulting DART). */
-    if (gsp->client) {
-        pci_quiesce_bus_master(gsp->client);
-    }
-
-    if (gsp->booted && (!halted || gsp->force_flr) && gsp->client) {
+    bool quiescent = pci_quiesce_bus_master(gsp->client);
+    bool recovery = gsp->booted && (!halted || gsp->force_flr || !quiescent);
+    if (recovery && gsp->client) {
         fprintf(stderr, "[gsp] %s; issuing FLR + BusMaster quiesce before unmapping DMA...\n",
                 !halted ? "GSP did not halt cleanly" : "Channel fault/timeout detected");
         nvgpu_reset(gsp->client, NVGPU_RESET_FLR);
         usleep(120000);
-        /* NVGPUDriver::resetDevice() re-enables BusMaster; disable it again before DART unmap! */
-        pci_quiesce_bus_master(gsp->client);
+        /* Verify BME again after reset, before DART unmap. */
+        quiescent = pci_quiesce_bus_master(gsp->client);
     }
 
     gsp->booted = false;
     gsp->force_flr = false;
     gsp->rx_linked = false;
+    if (!quiescent) {
+        fprintf(stderr, "[gsp] BME clear unconfirmed, deferring DMA release to kernel dirty close\n");
+        nvgpu_close(gsp->client);
+        return -1;
+    }
     free_all_dma(gsp);
-    return 0;
+    return recovery ? -1 : 0;
 }
 
 void nvgpu_gsp_print_info(const NVGPUGsp *gsp) {

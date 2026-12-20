@@ -41,11 +41,11 @@ int main(int argc, char **argv) {
     nvgpu_gsp_print_info(&gsp);
 
     if (!keep_alive) {
-        nvgpu_gsp_shutdown(&gsp);
+        rc = nvgpu_gsp_shutdown(&gsp);
     } else {
         printf("\n[--keep-alive set: leaving GSP-RM running]\n");
     }
 
     nvgpu_close(&client);
-    return 0;
+    return rc != 0;
 }

@@ -47,10 +47,12 @@ BLAS_ROOT_OFFSET = 0x380
 
 def choose_prim_bits(num_prims: int, max_geom_id: int = 0) -> int:
     """Pick a valid Blackwell tri_ref prim_bits in {12, 16, 20, 24, 28}."""
+    if num_prims < 1 or max_geom_id < 0:
+        raise ValueError("expected a positive count and a non-negative geometry ID")
     for prim_bits in (12, 16, 20, 24, 28):
         if num_prims <= (1 << prim_bits):
             geom_bits = 28 - prim_bits
-            if max_geom_id < (1 << max(geom_bits, 1)):
+            if max_geom_id < (1 << geom_bits):
                 return prim_bits
     raise ValueError(f"Unsupported prim/geom counts: num_prims={num_prims}, max_geom_id={max_geom_id}")
 
@@ -60,10 +62,9 @@ def encode_tri_ref(prim_id: int, geom_id: int = 0, prim_bits: int = 12) -> int:
     if prim_bits not in (12, 16, 20, 24, 28):
         raise ValueError(f"prim_bits must be one of 12, 16, 20, 24, 28 (got {prim_bits})")
     exp = (28 - prim_bits) // 4
-    prim_mask = (1 << prim_bits) - 1
-    geom_bits = 28 - prim_bits
-    geom_mask = (1 << geom_bits) - 1 if geom_bits > 0 else 0
-    return (exp << 29) | ((geom_id & geom_mask) << prim_bits) | (prim_id & prim_mask)
+    if not 0 <= prim_id < (1 << prim_bits) or not 0 <= geom_id < (1 << (28 - prim_bits)):
+        raise ValueError(f"triangle reference out of range: {prim_id=}, {geom_id=}, {prim_bits=}")
+    return (exp << 29) | (int(geom_id) << prim_bits) | int(prim_id)
 
 
 def decode_tri_ref(tri_ref: int) -> tuple[int, int]:
@@ -216,7 +217,10 @@ def build_blackwell_blas(
     if geom_ids is None:
         gids = np.zeros(n_tris, dtype=np.uint32)
     else:
-        gids = np.ascontiguousarray(geom_ids, dtype=np.uint32).reshape(-1)
+        raw = np.asarray(geom_ids)
+        if raw.dtype.kind not in "iu" or np.any(raw < 0) or np.any(raw > 0xffff):
+            raise ValueError("geometry IDs must be non-negative integers fitting in 16 bits")
+        gids = np.ascontiguousarray(raw, dtype=np.uint32).reshape(-1)
         if gids.shape[0] != n_tris:
             raise ValueError(f"geom_ids length {gids.shape[0]} != num_tris {n_tris}")
 

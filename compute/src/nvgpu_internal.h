@@ -12,6 +12,10 @@
 #include "nvgpu_rm.h"
 #include "nvgpu_vk.h"
 
+/* The broker must propagate a reset fallback to the launcher. */
+int nvgpu_ctx_destroy_checked(NVGPUContext *ctx);
+int nvgpu_vk_close_checked(NVGPUContext *ctx);
+
 /* Opaque Vulkan KMD runtime state attached to NVGPUContext */
 typedef struct NVGPUVkState NVGPUVkState;
 
@@ -37,10 +41,13 @@ uint32_t nvgpu_vk_broker_get_gart_slab_gen(NVGPUContext *ctx, uint32_t slab_id);
 int nvgpu_vk_broker_export_mem(NVGPUContext *ctx, uint64_t phys_or_iova, uint64_t size,
                                bool is_gart, uint64_t *out_export_id,
                                uint32_t *out_slab_id, uint64_t *out_slab_off, uint64_t *out_slab_size);
-int nvgpu_vk_broker_import_mem(NVGPUContext *ctx, uint64_t export_id,
+int nvgpu_vk_broker_import_mem(NVGPUContext *ctx, int token_fd, uint64_t export_id,
                                uint64_t *out_phys_or_iova, uint64_t *out_size, bool *out_is_gart,
                                uint32_t *out_slab_id, uint64_t *out_slab_off,
                                uint64_t *out_slab_size, int *out_shm_fd);
+int nvgpu_vk_broker_va_alloc(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                              uint64_t fixed_va, bool sparse, uint64_t *out_va);
+void nvgpu_vk_broker_reap_exports(NVGPUContext *ctx);
 void nvgpu_vk_broker_release_export(NVGPUContext *ctx, uint64_t export_id);
 
 /* Teardown hooks called by nvgpu_ctx_destroy() in strict DART-safe 3-phase order */

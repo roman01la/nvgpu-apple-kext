@@ -191,6 +191,8 @@ def _load_lib() -> ctypes.CDLL:
     lib.nvgpu_ctx_create.restype = ctypes.c_int
     lib.nvgpu_ctx_destroy.argtypes = [ctypes.c_void_p]
     lib.nvgpu_ctx_destroy.restype = None
+    lib.nvgpu_ctx_destroy_checked.argtypes = [ctypes.c_void_p]
+    lib.nvgpu_ctx_destroy_checked.restype = ctypes.c_int
     lib.nvgpu_ctx_get_props.argtypes = [ctypes.c_void_p, ctypes.POINTER(NVGPUDeviceProps)]
     lib.nvgpu_ctx_get_props.restype = ctypes.c_int
     lib.nvgpu_vram_get_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(NVGPUVramStats)]
@@ -446,8 +448,9 @@ class Device:
 
     def close(self):
         if self._ctx:
-            self._lib.nvgpu_ctx_destroy(self._ctx)
-            self._ctx = ctypes.c_void_p(0)
+            ctx, self._ctx = self._ctx, ctypes.c_void_p(0)
+            if self._lib.nvgpu_ctx_destroy_checked(ctx):
+                raise RuntimeError("GPU required recovery during firmware shutdown")
 
     def __enter__(self) -> "Device":
         return self

@@ -8,6 +8,7 @@
 #ifndef NVGPU_VK_REMOTE_H
 #define NVGPU_VK_REMOTE_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,8 +21,9 @@ typedef struct NVGPUVkRemoteCtx NVGPUVkRemoteCtx;
 
 bool nvgpu_vk_is_remote_ptr(const void *ctx);
 
-/* Attempt non-blocking probe/connect to nvgpu-brokerd socket.
- * Returns 0 on success, -1 if no broker is listening. */
+/* Only an absent or explicitly disabled broker permits direct IOKit fallback.
+ * A refused lease, ABI mismatch or broken transport must never start another owner. */
+#define NVGPU_REMOTE_ABSENT (-ENOENT)
 int  nvgpu_vk_remote_probe(NVGPUVkDeviceInfo *out_info);
 int  nvgpu_vk_remote_open(NVGPUContext **out_ctx);
 void nvgpu_vk_remote_close(NVGPUContext *ctx);
@@ -30,6 +32,7 @@ int      nvgpu_vk_remote_get_info(NVGPUContext *ctx, NVGPUVkDeviceInfo *out_info
 uint64_t nvgpu_vk_remote_get_vram_used(NVGPUContext *ctx);
 uint64_t nvgpu_vk_remote_get_vram_used_active(void);
 uint64_t nvgpu_vk_remote_get_gart_used_active(void);
+uint64_t nvgpu_vk_remote_get_gart_available_active(void);
 uint64_t nvgpu_vk_remote_get_gart_budget_active(void);
 uint64_t nvgpu_vk_remote_get_gpu_timestamp(NVGPUContext *ctx);
 uint64_t nvgpu_vk_remote_get_irq_count(NVGPUContext *ctx);

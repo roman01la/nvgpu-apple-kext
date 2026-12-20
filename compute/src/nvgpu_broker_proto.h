@@ -2,11 +2,11 @@
  * nvgpu_broker_proto.h
  *
  * Local Unix-domain socket (AF_UNIX + SCM_RIGHTS) IPC protocol between
- * nvgpu-brokerd (single GSP-RM + DART owner) and any number of concurrent
+ * nvgpu-brokerd (single GSP-RM + DART owner) and concurrent
  * Vulkan client processes on macOS ARM64.
  *
  * Data-plane memory (1 MB 64-bit hardware timeline semaphore pool and all
- * 16 MB DART-pinned GART slabs) is shared ZERO-COPY via POSIX shm FDs passed
+ * DART-pinned GART slabs) is shared ZERO-COPY via POSIX shm FDs passed
  * over SCM_RIGHTS and mmap(MAP_SHARED) directly into each client process.
  */
 
@@ -26,12 +26,23 @@
 
 #define NVGPU_BROKER_DEFAULT_SOCK  "/tmp/nvgpu_rtx5070.sock"
 #define NVGPU_BROKER_MAGIC         0x4E56424BU /* "NVBK" */
-#define NVGPU_BROKER_PROTO_VER     2U
+#define NVGPU_BROKER_PROTO_VER     3U
+#define NVGPU_BROKER_VA_SLOTS      14U
+#define NVGPU_BROKER_VA_SIZE       (64ULL << 30)
+#define NVGPU_BROKER_CAP_GART      (1U << 0)
+#define NVGPU_BROKER_CAP_SUBMIT_ERROR (1U << 1)
+#define NVGPU_BROKER_CAPS (NVGPU_BROKER_CAP_GART | NVGPU_BROKER_CAP_SUBMIT_ERROR)
 #define NVGPU_EXT_MEM_MAGIC        0x4E56454D58543031ULL /* "NVEMXT01" */
 /* Last 64 bytes of the 1 MB shared semaphore pool hold cross-process MSI-X epoch + live GART telemetry */
 #define NVGPU_VK_IRQ_EPOCH_OFFSET    (1048576U - 64U)
 #define NVGPU_VK_GART_USED_OFFSET    (NVGPU_VK_IRQ_EPOCH_OFFSET + 8U)
 #define NVGPU_VK_GART_BUDGET_OFFSET  (NVGPU_VK_IRQ_EPOCH_OFFSET + 16U)
+
+#define NVGPU_VK_GART_AVAILABLE_OFFSET (NVGPU_VK_IRQ_EPOCH_OFFSET + 24U)
+/* Sticky positive errno per active lease. Never recycled until its worker drains. */
+#define NVGPU_VK_SUBMIT_ERROR_OFFSET(i) (NVGPU_VK_IRQ_EPOCH_OFFSET + 32U + 2U * (i))
+_Static_assert(NVGPU_VK_SUBMIT_ERROR_OFFSET(NVGPU_BROKER_VA_SLOTS) <= 1048576U,
+               "shared telemetry must fit the reserved tail");
 
 enum NVGPUBrokerOp {
     NVGPU_BOP_HELLO           = 1,
@@ -75,7 +86,18 @@ typedef struct NVGPUBrokerHdr {
     int32_t  status; /* 0 = OK, else negative errno/error */
 } NVGPUBrokerHdr;
 
+typedef struct NVGPUBrokerHelloReq {
+    uint32_t version;
+    uint32_t required_caps;
+    uint32_t probe_only; /* No VA lease or shared FD required. */
+    uint32_t reserved;
+} NVGPUBrokerHelloReq;
+
 typedef struct NVGPUBrokerHelloResp {
+    uint32_t version;
+    uint32_t caps;
+    uint64_t gart_used;
+    uint64_t gart_available;
     NVGPUVkDeviceInfo info;
     uint64_t          sem_pool_size;
     uint64_t          sem_pool_gpu_va;

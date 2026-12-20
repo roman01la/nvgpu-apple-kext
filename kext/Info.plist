@@ -39,27 +39,6 @@
 			<key>IOUserClientClass</key>
 			<string>NVGPUUserClient</string>
 		</dict>
-		<key>NVGPUDirect_NVIDIA_GenericDisplay</key>
-		<dict>
-			<key>CFBundleIdentifier</key>
-			<string>com.local.driver.NVGPUDirect</string>
-			<key>IOClass</key>
-			<string>NVGPUDriver</string>
-			<key>IOMatchCategory</key>
-			<string>NVGPUDirect</string>
-			<key>IOPCIClassMatch</key>
-			<string>0x03000000&amp;0xff000000</string>
-			<key>IOPCIPrimaryMatch</key>
-			<string>0x000010de&amp;0x0000ffff</string>
-			<key>IOPCITunnelCompatible</key>
-			<true/>
-			<key>IOProbeScore</key>
-			<integer>50000</integer>
-			<key>IOProviderClass</key>
-			<string>IOPCIDevice</string>
-			<key>IOUserClientClass</key>
-			<string>NVGPUUserClient</string>
-		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>
 	<dict>

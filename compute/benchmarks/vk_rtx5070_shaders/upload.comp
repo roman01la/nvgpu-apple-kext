@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+layout(local_size_x = 1) in;
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Output { uint data[]; };
+layout(push_constant) uniform Params { Output outputBuffer; };
+layout(constant_id = 0) const uint index = 0;
+void main() {
+    uint value = 0xa9870000u + index;
+    if ((index & 1023u) == 0u) {
+        // A dynamic index keeps this per-invocation array in scratch.
+        // Each successive batch needs a larger shader-local allocation.
+        uint scratch[64 * (1 + index / 1024)];
+        for (uint i = 0; i < scratch.length(); ++i)
+            scratch[i] = value + i;
+        value = scratch[outputBuffer.data[index] % scratch.length()];
+    }
+    outputBuffer.data[index] = value;
+}

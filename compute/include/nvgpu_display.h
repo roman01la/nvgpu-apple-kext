@@ -8,8 +8,7 @@
  * Supports:
  *   - Probing physical connectors (HDMI / DisplayPort) & hotplug mask
  *   - Reading display EDID & supported display IDs from GSP-RM
- *   - Allocating Display Core (0xC97D/0xCE7D) & Window (0xC97E/0xCE7E) channels
- *   - Direct zero-readback GDDR7 VRAM framebuffer scanout flip
+ *   - Validating EDID data and sending HDR10 metadata to RM
  */
 
 #ifndef NVGPU_DISPLAY_H
@@ -91,12 +90,12 @@ void nvgpu_disp_destroy(NVGPUDisplay *disp);
 /* Re-probe connected physical monitors & EDIDs. */
 int  nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info);
 
-/* Allocate Display Core + Window channel and scan out a GDDR7 VRAM linear/tiled framebuffer. */
+/* Returns -ENOTSUP for connected displays until modeset and flip are implemented. */
 int  nvgpu_disp_scanout_vram(NVGPUDisplay *disp, uint32_t display_id,
                              uint64_t vram_pa, uint32_t width, uint32_t height,
                              uint32_t stride_bytes);
 
-/* Configure VRR / G-Sync / Adaptive-Sync dynamic refresh on a connected display. */
+/* VRR reset only. Enabling returns -ENOTSUP until link negotiation is implemented. */
 int  nvgpu_disp_set_vrr(NVGPUDisplay *disp, const NVGPUDisplayVrrConfig *cfg);
 
 /* Send CTA-861.3 HDR10 Static Metadata InfoFrame + BT.2020 colorimetry packet. */

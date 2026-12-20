@@ -57,6 +57,8 @@ class BitReader:
         self.bitpos = 0
 
     def bits(self, n: int) -> int:
+        if n < 0 or self.bitpos + n > 8 * len(self.data):
+            raise ValueError(f"Truncated bitstream at bit {self.bitpos}, need {n} bits")
         v = 0
         for _ in range(n):
             b = (self.data[self.bitpos >> 3] >> (7 - (self.bitpos & 7))) & 1
@@ -71,6 +73,8 @@ class BitReader:
         lz = 0
         while self.bit() == 0:
             lz += 1
+            if lz > 31:
+                raise ValueError("Exp-Golomb code exceeds 32 bits")
         if lz == 0:
             return 0
         return (1 << lz) - 1 + self.bits(lz)
@@ -110,6 +114,61 @@ def split_annexb_nals(stream: bytes) -> list[bytes]:
 _H264_EOS = bytes([0, 0, 1, 0x0B, 0, 0, 0, 0, 0, 0, 1, 0x0B, 0, 0, 0, 0])
 
 
+# H.264 tables 7-3 and 7-4 in scan order.
+_H264_DEFAULT = (
+    (6,13,13,20,20,20,28,28,28,28,32,32,32,37,37,42),
+    (10,14,14,20,20,20,24,24,24,24,27,27,27,30,30,34),
+    (6,10,10,13,11,13,16,16,16,16,18,18,18,18,18,23,
+     23,23,23,23,23,25,25,25,25,25,25,25,27,27,27,27,
+     27,27,27,27,29,29,29,29,29,29,29,31,31,31,31,31,
+     31,33,33,33,33,33,36,36,36,36,38,38,38,40,40,42),
+    (9,13,13,15,13,15,17,17,17,17,19,19,19,19,19,21,
+     21,21,21,21,21,22,22,22,22,22,22,22,24,24,24,24,
+     24,24,24,24,25,25,25,25,25,25,25,27,27,27,27,27,
+     27,28,28,28,28,28,30,30,30,30,32,32,32,33,33,35),
+)
+
+
+def _scan_to_raster(values, n, zigzag=True):
+    out = bytearray(n * n)
+    coefficients = iter(values)
+    for d in range(2 * n - 1):
+        rows = range(max(0, d - n + 1), min(n, d + 1))
+        for y in (rows if zigzag and d % 2 else reversed(rows)):
+            out[y * n + d - y] = next(coefficients)
+    return bytes(out)
+
+
+def _h264_scaling_lists(br, count, inherited=None):
+    """Apply SPS fallback rule A, or rule B when the PPS inherits an SPS."""
+    lists = []
+    for i in range(count):
+        n = 4 if i < 6 else 8
+        default = _H264_DEFAULT[i // 3 if i < 6 else 2 + i % 2]
+        if not br.bit():
+            if i in (0, 3, 6, 7):
+                matrix = inherited[i] if inherited else _scan_to_raster(default, n)
+            else:
+                matrix = lists[i - (1 if i < 6 else 2)]
+        else:
+            last = scale = 8
+            values = []
+            for j in range(n * n):
+                if scale:
+                    delta = br.se()
+                    if not -128 <= delta <= 127:
+                        raise ValueError("Invalid H.264 delta_scale")
+                    scale = (last + delta) % 256
+                    if not j and not scale:
+                        values = default
+                        break
+                last = scale or last
+                values.append(last)
+            matrix = _scan_to_raster(values, n)
+        lists.append(matrix)
+    return lists
+
+
 def parse_h264_sps(nal: bytes) -> dict:
     br = BitReader(rbsp_from_ebsp(nal[1:]))
     profile_idc = br.bits(8)
@@ -117,15 +176,16 @@ def parse_h264_sps(nal: bytes) -> dict:
     br.bits(8)  # level_idc
     br.ue()     # sps_id
     chroma_format_idc = 1
+    scaling_lists = None
+    depth_y = depth_c = 8
     if profile_idc in (100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134):
         chroma_format_idc = br.ue()
         if chroma_format_idc == 3:
             br.bit()
-        br.ue()  # bit_depth_luma_minus8
-        br.ue()  # bit_depth_chroma_minus8
+        depth_y, depth_c = br.ue() + 8, br.ue() + 8
         br.bit()  # qpprime_y_zero_transform_bypass_flag
         if br.bit():  # seq_scaling_matrix_present_flag
-            raise NotImplementedError("Custom H.264 SPS scaling matrix not supported")
+            scaling_lists = _h264_scaling_lists(br, 12 if chroma_format_idc == 3 else 8)
     log2_max_frame_num_minus4 = br.ue()
     poc_type = br.ue()
     log2_max_poc_lsb_minus4 = 0
@@ -146,7 +206,7 @@ def parse_h264_sps(nal: bytes) -> dict:
         br.bit()
     direct_8x8_inference_flag = br.bit()
     return dict(
-        profile_idc=profile_idc,
+        profile_idc=profile_idc, scaling_lists=scaling_lists, bd_luma=depth_y, bd_chroma=depth_c,
         chroma_format_idc=chroma_format_idc,
         log2_max_frame_num_minus4=log2_max_frame_num_minus4,
         poc_type=poc_type,
@@ -160,13 +220,14 @@ def parse_h264_sps(nal: bytes) -> dict:
     )
 
 
-def parse_h264_pps(nal: bytes) -> dict:
+def parse_h264_pps(nal: bytes, sps: dict | None = None) -> dict:
     br = BitReader(rbsp_from_ebsp(nal[1:]))
     br.ue(); br.ue()  # pps_id, sps_id
     entropy_coding_mode_flag = br.bit()
     pic_order_present_flag = br.bit()
     num_slice_groups_minus1 = br.ue()
-    assert num_slice_groups_minus1 == 0, "FMO slice groups not supported"
+    if num_slice_groups_minus1:
+        raise ValueError("H.264 FMO slice groups are unsupported")
     l0 = br.ue()
     l1 = br.ue()
     weighted_pred_flag = br.bit()
@@ -177,6 +238,22 @@ def parse_h264_pps(nal: bytes) -> dict:
     deblocking_filter_control_present_flag = br.bit()
     constrained_intra_pred_flag = br.bit()
     redundant_pic_cnt_present_flag = br.bit()
+    transform_8x8 = 0
+    second_offset = chroma_qp_index_offset
+    scaling_lists = None
+    # more_rbsp_data(): the last one bit is the RBSP stop bit.
+    raw = int.from_bytes(br.data, "big")
+    stop = len(br.data) * 8 - (raw & -raw).bit_length()
+    if not raw or br.bitpos > stop:
+        raise ValueError("Missing H.264 PPS stop bit")
+    if br.bitpos < stop:
+        transform_8x8 = br.bit()
+        if br.bit():
+            count = 6 + transform_8x8 * (6 if sps and sps["chroma_format_idc"] == 3 else 2)
+            scaling_lists = _h264_scaling_lists(br, count, (sps or {}).get("scaling_lists"))
+        second_offset = br.se()
+        if br.bitpos != stop:
+            raise ValueError("Malformed H.264 PPS extension")
     return dict(
         entropy_coding_mode_flag=entropy_coding_mode_flag,
         pic_order_present_flag=pic_order_present_flag,
@@ -186,11 +263,12 @@ def parse_h264_pps(nal: bytes) -> dict:
         weighted_bipred_idc=weighted_bipred_idc,
         pic_init_qp_minus26=pic_init_qp_minus26,
         chroma_qp_index_offset=chroma_qp_index_offset,
-        second_chroma_qp_index_offset=chroma_qp_index_offset,
+        second_chroma_qp_index_offset=second_offset,
+        scaling_lists=scaling_lists,
         deblocking_filter_control_present_flag=deblocking_filter_control_present_flag,
         constrained_intra_pred_flag=constrained_intra_pred_flag,
         redundant_pic_cnt_present_flag=redundant_pic_cnt_present_flag,
-        transform_8x8_mode_flag=0,
+        transform_8x8_mode_flag=transform_8x8,
     )
 
 
@@ -284,8 +362,8 @@ def build_h264_pic_setup(
         )
         struct.pack_into("<IIii", buf, 192 + i * 16, flags, e["poc"], e["poc"], e["frame_num"])
 
-    buf[448 : 448 + 96] = bytes([0x10]) * 96
-    buf[544 : 544 + 128] = bytes([0x10]) * 128
+    matrices = pps.get("scaling_lists") or sps.get("scaling_lists") or []
+    buf[448:672] = b"".join(matrices[:8]).ljust(224, bytes([16]))
     return bytes(buf)
 
 
@@ -315,13 +393,17 @@ def nvdec_decode_h264_sequence(
         if nt == 7:
             sps = parse_h264_sps(nal)
         elif nt == 8:
-            pps = parse_h264_pps(nal)
+            pps = parse_h264_pps(nal, sps)
         elif nt in (1, 5):
             slice_nals.append(nal)
-    assert sps is not None and pps is not None and slice_nals, "Invalid H.264 stream"
+    if not (sps is not None and pps is not None and slice_nals):
+        raise ValueError("Invalid H.264 stream")
 
     w_mbs, h_mbs = sps["w_mbs"], sps["h_mbs"]
     w, h = w_mbs * 16, h_mbs * 16
+    if (sps["chroma_format_idc"] != 1 or sps["bd_luma"] != 8 or sps["bd_chroma"] != 8
+            or not sps["frame_mbs_only_flag"] or w > 4096 or h > 4096):
+        raise ValueError("H.264 decode requires progressive 8-bit 4:2:0 up to 4096x4096")
     num_slots = max(2, min(16, max_refs + 1))
     mbhist_size = ((w_mbs * 104 + 255) // 256) * 256
     hist_size = ((w_mbs * 0x200 + 0x1100 + 511) // 512) * 512
@@ -378,9 +460,8 @@ def nvdec_decode_h264_sequence(
 
                 gpu_us, _ = dev.nvdec_decode(job)
                 st = d_status.to_numpy(np.uint32, (6,))
-                assert int(st[0]) == w_mbs * h_mbs and int(st[1]) == 0 and int(st[3]) == 0, (
-                    f"H.264 frame {fi} NVDEC status error: {st[:4]}"
-                )
+                if not (int(st[0]) == w_mbs * h_mbs and int(st[1]) == 0 and int(st[3]) == 0):
+                    raise RuntimeError(f"H.264 frame {fi} NVDEC status error: {st[:4]}")
                 # GPU GR0 KBL -> pitch-linear NV12 unswizzle (16Bx1 for luma, 16Bx2 for chroma)
                 k_unswiz_y.launch(
                     ((w * h // 4 + 63) // 64, 1, 1), (64, 1, 1),
@@ -479,6 +560,64 @@ def _parse_hevc_st_rps(br: BitReader, idx: int, num_st_rps: int, st_list: list) 
     return dict(delta_pocs=neg_p + pos_p, used=neg_u + pos_u)
 
 
+def _hevc_scaling_lists(br):
+    """HEVC scaling_list_data(). None denotes the normative default matrix."""
+    tables = {}
+    for size_id in range(4):
+        step = 3 if size_id == 3 else 1
+        for matrix_id in range(0, 6, step):
+            key = (size_id, matrix_id)
+            if not br.bit():
+                delta = br.ue() * step
+                if delta > matrix_id:
+                    raise ValueError("HEVC scaling list predictor precedes first matrix")
+                tables[key] = tables[(size_id, matrix_id - delta)] if delta else None
+                continue
+            dc = br.se() + 8 if size_id > 1 else 8
+            if not 1 <= dc <= 255:
+                raise ValueError("Invalid HEVC scaling list DC")
+            n = 4 if not size_id else 8
+            values = []
+            value = dc
+            for _ in range(n * n):
+                delta = br.se()
+                if not -128 <= delta <= 127:
+                    raise ValueError("Invalid HEVC scaling list delta")
+                value = (value + delta) % 256
+                if not value:
+                    raise ValueError("Zero HEVC scaling coefficient")
+                values.append(value)
+            tables[key] = (dc, _scan_to_raster(values, n, zigzag=False))
+    return tables
+
+
+def _hevc_long_term_refs(br, sps, poc):
+    table = sps["lt_rps"]
+    indexed = br.ue() if table else 0
+    explicit = br.ue()
+    if indexed > len(table) or indexed + explicit > 16:
+        raise ValueError("Invalid HEVC long-term reference count")
+    bits = sps["log2_max_poc_lsb"]
+    refs = []
+    cycle = 0
+    for i in range(indexed + explicit):
+        if i < indexed:
+            idx = br.bits((len(table) - 1).bit_length())
+            if idx >= len(table):
+                raise ValueError("Invalid HEVC long-term SPS index")
+            lsb, used = table[idx]
+        else:
+            lsb, used = br.bits(bits), br.bit()
+        if i == indexed:
+            cycle = 0
+        full = None
+        if br.bit():
+            cycle += br.ue()
+            full = (poc >> bits << bits) + lsb - (cycle << bits)
+        refs.append(dict(lsb=lsb, poc=full, used=used))
+    return refs
+
+
 def parse_hevc_sps(nal: bytes) -> dict:
     br = BitReader(rbsp_from_ebsp(nal[2:]))
     br.bits(4)  # vps_id
@@ -504,8 +643,7 @@ def parse_hevc_sps(nal: bytes) -> dict:
     max_hier_inter = br.ue()
     max_hier_intra = br.ue()
     scaling_list_en = br.bit()
-    if scaling_list_en and br.bit():
-        raise NotImplementedError("Custom HEVC SPS scaling list not supported")
+    scaling_lists = _hevc_scaling_lists(br) if scaling_list_en and br.bit() else None
     amp_en = br.bit()
     sao_en = br.bit()
     pcm_en = br.bit()
@@ -516,9 +654,12 @@ def parse_hevc_sps(nal: bytes) -> dict:
     for i in range(num_st_rps):
         st_rps.append(_parse_hevc_st_rps(br, i, num_st_rps, st_rps))
     lt_rps_present = br.bit()
+    lt_rps = []
     if lt_rps_present:
-        for _ in range(br.ue()):
-            br.bits(log2_max_poc_lsb); br.bit()
+        n = br.ue()
+        if n > 32 or log2_max_poc_lsb > 16:
+            raise ValueError("Invalid HEVC long-term SPS table")
+        lt_rps = [(br.bits(log2_max_poc_lsb), br.bit()) for _ in range(n)]
     temporal_mvp_en = br.bit()
     strong_intra_smooth_en = br.bit()
     return dict(
@@ -528,7 +669,7 @@ def parse_hevc_sps(nal: bytes) -> dict:
         log2_min_tb=log2_min_tb, log2_max_tb=log2_min_tb + log2_diff_tb,
         max_hier_inter=max_hier_inter, max_hier_intra=max_hier_intra,
         scaling_list_en=scaling_list_en, amp_en=amp_en, sao_en=sao_en, pcm_en=pcm_en,
-        st_rps=st_rps, lt_rps_present=lt_rps_present,
+        st_rps=st_rps, lt_rps_present=lt_rps_present, lt_rps=lt_rps, scaling_lists=scaling_lists,
         temporal_mvp_en=temporal_mvp_en, strong_intra_smooth_en=strong_intra_smooth_en,
     )
 
@@ -556,7 +697,8 @@ def parse_hevc_pps(nal: bytes) -> dict:
     transquant_bypass = br.bit()
     tiles_en = br.bit()
     entropy_sync = br.bit()
-    assert not tiles_en, "HEVC multi-tile streams not supported in minimal parser"
+    if tiles_en:
+        raise ValueError("HEVC multi-tile streams are unsupported")
     loop_across_slices = br.bit()
     dbf_ctrl_present = br.bit()
     dbf_override = dbf_disabled = beta_off = tc_off = 0
@@ -566,8 +708,7 @@ def parse_hevc_pps(nal: bytes) -> dict:
         if not dbf_disabled:
             beta_off = br.se() * 2
             tc_off = br.se() * 2
-    if br.bit():
-        raise NotImplementedError("Custom HEVC PPS scaling list not supported")
+    scaling_lists = _hevc_scaling_lists(br) if br.bit() else None
     lists_mod = br.bit()
     log2_par_merge = br.ue() + 2
     sh_ext = br.bit()
@@ -582,7 +723,7 @@ def parse_hevc_pps(nal: bytes) -> dict:
         transquant_bypass=transquant_bypass, tiles_en=tiles_en, entropy_sync=entropy_sync,
         loop_across_slices=loop_across_slices, dbf_ctrl_present=dbf_ctrl_present,
         dbf_override=dbf_override, dbf_disabled=dbf_disabled, beta_off=beta_off, tc_off=tc_off,
-        lists_mod=lists_mod, log2_par_merge=log2_par_merge, sh_ext=sh_ext,
+        lists_mod=lists_mod, log2_par_merge=log2_par_merge, sh_ext=sh_ext, scaling_lists=scaling_lists,
     )
 
 
@@ -591,7 +732,8 @@ def parse_hevc_slice_hdr(nal: bytes, sps: dict, pps: dict) -> dict:
     is_idr = nal_type in (19, 20)
     is_irap = 16 <= nal_type <= 23
     br = BitReader(rbsp_from_ebsp(nal[2:]))
-    assert br.bit() == 1, "Only single-slice frames supported"
+    if br.bit() != 1:
+        raise ValueError("Only single-slice frames supported")
     if is_irap:
         br.bit()
     br.ue()  # pps_id
@@ -605,6 +747,7 @@ def parse_hevc_slice_hdr(nal: bytes, sps: dict, pps: dict) -> dict:
         br.bits(2)
     poc = 0
     rps = None
+    long_term = []
     if not is_idr:
         poc = br.bits(sps["log2_max_poc_lsb"])
         if br.bit() == 0:
@@ -612,12 +755,14 @@ def parse_hevc_slice_hdr(nal: bytes, sps: dict, pps: dict) -> dict:
         else:
             nb = (len(sps["st_rps"]) - 1).bit_length() if len(sps["st_rps"]) > 1 else 0
             ridx = br.bits(nb) if nb > 0 else 0
+            if ridx >= len(sps["st_rps"]):
+                raise ValueError("Invalid HEVC short-term SPS index")
             rps = sps["st_rps"][ridx]
         if sps["lt_rps_present"]:
-            raise NotImplementedError("HEVC long-term RPS not supported")
+            long_term = _hevc_long_term_refs(br, sps, poc)
     return dict(
         nal_type=nal_type, is_idr=int(is_idr), is_irap=int(is_irap),
-        slice_type=slice_type, poc=poc, rps=rps,
+        slice_type=slice_type, poc=poc, rps=rps, long_term=long_term,
         sw_hdr_skip_length=br.bitpos - skip_start,
     )
 
@@ -702,7 +847,23 @@ def build_hevc_pic_setup(
                     if spoc == target_poc and slot != curr_idx:
                         ref_indices.append(slot)
                         break
-    struct.pack_into("<BBH", buf, 112, len(ref_indices), 0, 0)
+                else:
+                    raise ValueError(f"Missing HEVC short-term POC {target_poc}")
+    long_mask = 0
+    for ref in sh.get("long_term", []):
+        if not ref["used"]:
+            continue
+        mask = (1 << sps["log2_max_poc_lsb"]) - 1
+        candidates = [i for i, poc in dpb_pocs.items() if i != curr_idx and
+                      (poc == ref["poc"] if ref["poc"] is not None else poc & mask == ref["lsb"])]
+        if len(candidates) != 1:
+            raise ValueError("Missing or ambiguous HEVC long-term reference")
+        idx = candidates[0]
+        long_mask |= 1 << (15 - idx)
+        ref_indices.append(idx)
+    if len(ref_indices) > 15:
+        raise ValueError("Too many HEVC references")
+    struct.pack_into("<BBH", buf, 112, len(ref_indices), 0, long_mask)
     if ref_indices:
         for i in range(16):
             buf[116 + i] = ref_indices[i % len(ref_indices)]
@@ -733,9 +894,15 @@ def nvdec_decode_hevc_sequence(
             pps = parse_hevc_pps(nal)
         elif nt <= 21:
             slice_nals.append(nal)
-    assert sps is not None and pps is not None and slice_nals, "Invalid HEVC stream"
+    if not sps or not pps or not slice_nals:
+        raise ValueError("Invalid HEVC stream")
+    if sps["scaling_list_en"] or pps["scaling_lists"]:
+        raise ValueError("HEVC scaling matrices parsed but NVDEC upload layout is unverified")
 
     w, h = sps["w"], sps["h"]
+    if (sps["chroma_format_idc"] != 1 or sps["bd_luma"] != 8 or sps["bd_chroma"] != 8
+            or not (0 < w <= 8192 and 0 < h <= 8192) or w % 2 or h % 2):
+        raise ValueError("HEVC decode requires even 8-bit 4:2:0 up to 8192x8192")
     num_slots = max(2, min(16, max_refs + 1))
     aw, ah = (w + 63) & ~63, (h + 63) & ~63
     blocks_x = aw // 64
@@ -807,7 +974,8 @@ def nvdec_decode_hevc_sequence(
 
                 gpu_us, _ = dev.nvdec_decode(job)
                 st = d_status.to_numpy(np.uint32, (14,))
-                assert int(st[3]) == 0 and int(st[13]) == 0, f"HEVC frame {fi} NVDEC status error: err={st[3]:#x} sh={st[13]:#x}"
+                if not (int(st[3]) == 0 and int(st[13]) == 0):
+                    raise RuntimeError(f"HEVC frame {fi} NVDEC status error: err={st[3]:#x} sh={st[13]:#x}")
 
                 k_unswiz_16bx2.launch(
                     ((w * h // 4 + 63) // 64, 1, 1), (64, 1, 1),
@@ -842,7 +1010,8 @@ def nvdec_decode_hevc_sequence(
 
 def parse_baseline_jpeg(jpeg: bytes) -> dict:
     """Parse baseline sequential SOF0 JPEG headers (DQT, DHT, DRI, SOS) and extract scan bytes."""
-    assert jpeg[:2] == b"\xFF\xD8", "Not a JPEG stream"
+    if not (jpeg[:2] == b"\xFF\xD8"):
+        raise ValueError("Not a JPEG stream")
     i, n = 2, len(jpeg)
     qtables: dict[int, list[int]] = {}
     dht_dc: dict[int, tuple[list[int], list[int]]] = {}
@@ -866,7 +1035,8 @@ def parse_baseline_jpeg(jpeg: bytes) -> dict:
             p = 0
             while p < len(seg):
                 pq_tq = seg[p]; p += 1
-                assert (pq_tq >> 4) == 0, "Only 8-bit quantization tables supported"
+                if not ((pq_tq >> 4) == 0):
+                    raise ValueError("Only 8-bit quantization tables supported")
                 qtables[pq_tq & 0xF] = list(seg[p : p + 64]); p += 64
         elif marker == 0xC0:  # SOF0
             prec = seg[0]
@@ -898,7 +1068,8 @@ def parse_baseline_jpeg(jpeg: bytes) -> dict:
             ]
             scan_offset = i
             break
-    assert sof is not None and sos_comps is not None and scan_offset is not None, "Incomplete JPEG headers"
+    if not (sof is not None and sos_comps is not None and scan_offset is not None):
+        raise ValueError("Incomplete JPEG headers")
     scan_end = len(jpeg) - 2 if jpeg[-2:] == b"\xFF\xD9" else len(jpeg)
     return dict(
         sof=sof, qtables=qtables, dht_dc=dht_dc, dht_ac=dht_ac,
@@ -910,9 +1081,8 @@ def build_nvjpg_pic_param(jinfo: dict, luma_stride: int, chroma_stride: int) -> 
     """Pack `nvjpg_drv_pic_param_s` (2880 bytes, pitch-linear NV12 YUV420) for Blackwell NVJPEG0 (0xCFD1)."""
     sof = jinfo["sof"]
     w, h = sof["w"], sof["h"]
-    assert len(sof["comps"]) == 3 and sof["comps"][0]["h"] == 2 and sof["comps"][0]["v"] == 2, (
-        "Only 4:2:0 baseline YUV JPEG supported"
-    )
+    if not (len(sof["comps"]) == 3 and sof["comps"][0]["h"] == 2 and sof["comps"][0]["v"] == 2):
+        raise ValueError("Only 4:2:0 baseline YUV JPEG supported")
     mcu_w, mcu_h = (w + 15) // 16, (h + 15) // 16
     w8, h8 = (w + 7) // 8, (h + 7) // 8
     buf = bytearray(32 + 32 + 2816)
@@ -996,7 +1166,8 @@ def nvjpg_decode_jpeg(dev: Device, jpeg_bytes: bytes) -> DecodedFrameResult:
         )
         gpu_us = dev.nvjpg_execute(job, timeout_ms=2000)
         st = d_st.to_numpy(np.uint32, (6,))
-        assert int(st[4]) == 0, f"NVJPEG0 decode error: err={st[4]:#x}, bytes={st[0]}"
+        if not (int(st[4]) == 0):
+            raise RuntimeError(f"NVJPEG0 decode error: err={st[4]:#x}, bytes={st[0]}")
         y_full = d_y.to_numpy(np.uint8, ((h + 15) & ~15, luma_stride))
         uv_full = d_uv.to_numpy(np.uint8, (((h // 2) + 7) & ~7, chroma_stride))
         return DecodedFrameResult(
@@ -1399,7 +1570,8 @@ def nvjpg_encode_jpeg_hw(
         )
         gpu_us = dev.nvjpg_execute(job, timeout_ms=2000)
         st = d_st.to_numpy(np.uint32, (6,))
-        assert int(st[4]) == 0, f"NVJPEG0 encode error: err={st[4]:#x}, size={st[0]}"
+        if not (int(st[4]) == 0):
+            raise RuntimeError(f"NVJPEG0 encode error: err={st[4]:#x}, size={st[0]}")
         scan_len = int(st[0])
         scan_bytes = d_bs.to_numpy(np.uint8, (scan_len,)).tobytes()
         hdr = build_jpeg_file_headers(w, h, q_luma, q_chroma, dri=restart_interval)
@@ -1575,12 +1747,14 @@ def nvjpg_encode_jpeg(
       - `mode="nvjpg_hw"`: hardware `NVJPEG0` `app_id=2` (`NV_NVJPG_SUPPORT_ENC` silicon).
     """
     if mode == "nvjpg_hw":
-        assert dev is not None, "Device required for mode='nvjpg_hw'"
+        if dev is None:
+            raise ValueError("Device required for mode='nvjpg_hw'")
         return nvjpg_encode_jpeg_hw(dev, y_plane, u_plane, v_plane, quality=quality, restart_interval=restart_interval)
 
     h, w = y_plane.shape
     ch, cw = u_plane.shape
-    assert ch == h // 2 and cw == w // 2, f"Expected 4:2:0 chroma ({h//2}x{w//2}), got {u_plane.shape}"
+    if not (ch == h // 2 and cw == w // 2):
+        raise ValueError(f"Expected 4:2:0 chroma ({h//2}x{w//2}), got {u_plane.shape}")
     mcu_w, mcu_h = (w + 15) // 16, (h + 15) // 16
     y_bx, y_by = mcu_w * 2, mcu_h * 2
     q_luma, q_chroma = build_jpeg_quant_tables(quality)
@@ -1591,7 +1765,8 @@ def nvjpg_encode_jpeg(
         q_u_zz = _cpu_fdct_quant_zz(u_plane, q_chroma, mcu_w, mcu_h)
         q_v_zz = _cpu_fdct_quant_zz(v_plane, q_chroma, mcu_w, mcu_h)
     elif mode == "gpu":
-        assert dev is not None, "Device required for mode='gpu'"
+        if dev is None:
+            raise ValueError("Device required for mode='gpu'")
         own_k = k_fdct is None
         if own_k:
             k_fdct = dev.load_kernel(build_jpeg_fdct_quant_kernel())
@@ -1694,7 +1869,7 @@ class AV1BitReader(BitReader):
             val |= (b & 0x7F) << (i * 7)
             if not (b & 0x80):
                 return val, i + 1
-        return val, 8
+        raise ValueError("Unterminated AV1 LEB128 size")
 
     def uvlc(self) -> int:
         lz = 0
@@ -1707,7 +1882,8 @@ class AV1BitReader(BitReader):
         return self.bits(lz) + (1 << lz) - 1
 
     def ns(self, n: int) -> int:
-        assert n > 0
+        if n <= 0:
+            raise ValueError("Invalid media parser state")
         if n == 1:
             return 0
         w = n.bit_length()
@@ -1759,20 +1935,25 @@ class AV1BitReader(BitReader):
 
 def parse_ivf(data: bytes) -> dict:
     """Parse an IVF container (DKIF) into header metadata and list of (pts, frame_bytes)."""
-    assert len(data) >= 32 and data[:4] == b"DKIF", "Not an IVF container"
+    if not (len(data) >= 32 and data[:4] == b"DKIF"):
+        raise ValueError("Not an IVF container")
     ver, hdr_sz = struct.unpack_from("<HH", data, 4)
     fourcc = data[8:12].decode("ascii", errors="replace")
     width, height, rate, scale, num_frames = struct.unpack_from("<HHIII", data, 12)
+    if ver != 0 or not 32 <= hdr_sz <= len(data):
+        raise ValueError("Invalid IVF version or header length")
     pos = hdr_sz
     frames: list[tuple[int, bytes]] = []
     n = len(data)
     while pos + 12 <= n:
         fsize, pts = struct.unpack_from("<IQ", data, pos)
         pos += 12
-        if pos + fsize > n:
-            break
+        if not fsize or pos + fsize > n:
+            raise ValueError("Empty or truncated IVF frame")
         frames.append((pts, data[pos : pos + fsize]))
         pos += fsize
+    if pos != n:
+        raise ValueError("Truncated IVF frame header")
     return dict(
         version=ver, fourcc=fourcc, width=width, height=height,
         rate=rate, scale=scale, num_frames=num_frames, frames=frames,
@@ -1782,11 +1963,13 @@ def parse_ivf(data: bytes) -> dict:
 def _read_leb128_bytes(data: bytes, offset: int) -> tuple[int, int]:
     val = 0
     for i in range(8):
+        if offset + i >= len(data):
+            raise ValueError("Truncated AV1 LEB128 size")
         b = data[offset + i]
         val |= (b & 0x7F) << (i * 7)
         if not (b & 0x80):
             return val, i + 1
-    return val, 8
+    raise ValueError("Unterminated AV1 LEB128 size")
 
 
 def split_av1_obus(data: bytes) -> list[dict]:
@@ -1798,12 +1981,15 @@ def split_av1_obus(data: bytes) -> list[dict]:
         raw_off = pos
         hdr = data[pos]
         pos += 1
-        assert (hdr >> 7) == 0, f"AV1 OBU forbidden_bit set at {raw_off}"
+        if hdr & 0x80:
+            raise ValueError(f"AV1 OBU forbidden_bit set at {raw_off}")
         obu_type = (hdr >> 3) & 0xF
         ext_flag = (hdr >> 2) & 1
         has_size = (hdr >> 1) & 1
         temporal_id = spatial_id = 0
         if ext_flag:
+            if pos == n:
+                raise ValueError("Truncated AV1 OBU extension")
             ext = data[pos]
             pos += 1
             temporal_id = (ext >> 5) & 7
@@ -1813,6 +1999,8 @@ def split_av1_obus(data: bytes) -> list[dict]:
             pos += sz_len
         else:
             payload_sz = n - pos
+        if payload_sz > n - pos:
+            raise ValueError("Truncated AV1 OBU payload")
         payload_off = pos
         payload = data[pos : pos + payload_sz]
         pos += payload_sz
@@ -2021,6 +2209,54 @@ def _av1_get_relative_dist(a: int, b: int, order_hint_bits: int) -> int:
     m = 1 << (order_hint_bits - 1)
     diff = (diff & (m - 1)) - (diff & m)
     return diff
+
+
+def _av1_film_grain(br, seq, frame_type, ref_slots):
+    """Read AV1 film_grain_params after apply_grain, including inherited state."""
+    seed = br.bits(16)
+    if frame_type == _AV1_INTER_FRAME and not br.bit():
+        idx = br.bits(3)
+        src = ref_slots[idx]
+        if not src or not src.get("film_grain"):
+            raise ValueError("Missing AV1 film grain reference")
+        return dict(src["film_grain"], grain_seed=seed)
+
+    def points(limit):
+        count = br.bits(4)
+        if count > limit:
+            raise ValueError("Too many AV1 grain scaling points")
+        result = [(br.bits(8), br.bits(8)) for _ in range(count)]
+        if any(a[0] >= b[0] for a, b in zip(result, result[1:])):
+            raise ValueError("Non-increasing AV1 grain scaling points")
+        return result
+
+    y = points(14)
+    chroma_from_luma = 0 if seq["mono_chrome"] else br.bit()
+    cb, cr = [], []
+    subsampled = seq["subsampling_x"] and seq["subsampling_y"]
+    if not (seq["mono_chrome"] or chroma_from_luma or (subsampled and not y)):
+        cb, cr = points(10), points(10)
+        if subsampled and bool(cb) != bool(cr):
+            raise ValueError("Inconsistent AV1 chroma grain points")
+    shift, lag = 8 + br.bits(2), br.bits(2)
+    num_y = 2 * lag * (lag + 1)
+    grain = dict(grain_seed=seed, y_points=y, cb_points=cb, cr_points=cr,
+                 chroma_scaling_from_luma=chroma_from_luma, scaling_shift=shift,
+                 ar_coeff_lag=lag)
+    for name, values in (("y", y), ("cb", cb), ("cr", cr)):
+        if values or (name != "y" and chroma_from_luma):
+            count = num_y + int(name != "y" and bool(y))
+            grain["ar_coeffs_" + name] = [br.bits(8) - 128 for _ in range(count)]
+    grain["ar_coeff_shift"] = 6 + br.bits(2)
+    grain["grain_scale_shift"] = br.bits(2)
+    for name, values in (("cb", cb), ("cr", cr)):
+        if values:
+            grain[name + "_mult"] = br.bits(8)
+            grain[name + "_luma_mult"] = br.bits(8)
+            grain[name + "_offset"] = br.bits(9)
+    grain["overlap_flag"] = br.bit()
+    grain["clip_to_restricted_range"] = br.bit()
+    return grain
 
 
 def parse_av1_frame_hdr(
@@ -2418,7 +2654,10 @@ def parse_av1_frame_hdr(
                 if fwd_idx < 0 or _av1_get_relative_dist(rh, fwd_hint, oh_bits) > 0:
                     sec_fwd_idx, sec_fwd_hint = fwd_idx, fwd_hint
                     fwd_idx, fwd_hint = i, rh
-                elif sec_fwd_idx < 0 or _av1_get_relative_dist(rh, sec_fwd_hint, oh_bits) > 0:
+                elif (_av1_get_relative_dist(rh, fwd_hint, oh_bits) < 0 and
+                      (sec_fwd_idx < 0 or _av1_get_relative_dist(rh, sec_fwd_hint, oh_bits) > 0)):
+                    # A second forward picture must be strictly older. Multiple
+                    # names commonly point at the same slot after a key frame.
                     sec_fwd_idx, sec_fwd_hint = i, rh
             elif _av1_get_relative_dist(rh, order_hint, oh_bits) > 0:
                 if bwd_idx < 0 or _av1_get_relative_dist(rh, bwd_hint, oh_bits) < 0:
@@ -2482,12 +2721,11 @@ def parse_av1_frame_hdr(
                 gm_params[i][0] = _read_gm_param(gt, i, 0)
                 gm_params[i][1] = _read_gm_param(gt, i, 1)
 
-    # film_grain_params() (§5.9.30) — parse/skip apply_grain if present
-    apply_grain = 0
+    film_grain = None
     if seq["film_grain_params_present"] and (show_frame or showable_frame):
         apply_grain = br.bit()
         if apply_grain:
-            raise NotImplementedError("AV1 film grain synthesis parameters not yet parsed")
+            film_grain = _av1_film_grain(br, seq, frame_type, ref_slots)
 
     return dict(
         show_existing_frame=0,
@@ -2565,7 +2803,7 @@ def parse_av1_frame_hdr(
         allow_warped_motion=allow_warped_motion,
         reduced_tx_set=reduced_tx_set,
         gm_type=gm_type,
-        gm_params=gm_params,
+        gm_params=gm_params, film_grain=film_grain,
     )
 
 
@@ -2588,6 +2826,8 @@ def parse_av1_tile_group(
     br.byte_align()
     pos = br.byte_pos()
     n = len(tg_data)
+    if not 0 <= tg_start <= tg_end < num_tiles <= 256:
+        raise ValueError("Invalid AV1 tile group range")
     spans: list[tuple[int, int]] = []
     ts_bytes = fh["tile_size_bytes"]
     for tile_num in range(tg_start, tg_end + 1):
@@ -2595,8 +2835,12 @@ def parse_av1_tile_group(
         if is_last:
             tile_sz = n - pos
         else:
+            if not 1 <= ts_bytes <= 4 or pos + ts_bytes > n:
+                raise ValueError("Truncated AV1 tile length")
             tile_sz = int.from_bytes(tg_data[pos : pos + ts_bytes], "little") + 1
             pos += ts_bytes
+        if tile_sz <= 0 or tile_sz > n - pos:
+            raise ValueError("Empty or truncated AV1 tile")
         spans.append((base_stream_offset + pos, base_stream_offset + pos + tile_sz))
         pos += tile_sz
     return spans
@@ -2688,7 +2932,7 @@ def build_av1_pic_setup(
         | ((fh["delta_lf_res"] & 3) << 22)
         | ((fh["delta_lf_multi"] & 1) << 24)
         | ((fh["coded_lossless"] & 1) << 26)
-        | (1 << 27)  # tile_enabled = 1
+        | (int(fh["tile_cols"] * fh["tile_rows"] > 1) << 27)  # tile_enabled
         | ((fh["use_superres"] & 1) << 30)
     )
     # off=96: tile_cols | tile_rows | context_update_tile_id
@@ -2809,15 +3053,33 @@ def build_av1_tile_buffers(fh: dict, tile_spans: list[tuple[int, int]]) -> tuple
     """Pack `AV1TileInfo[256]` (1024 B) and `AV1TileStreamInfo[256]` (4096 B) per `nvdec_drv.h`."""
     tile_info = bytearray(256 * 4)
     tile_stream = bytearray(256 * 16)
-    idx = 0
-    for r_sb in fh["tile_row_heights_sb"]:
-        for c_sb in fh["tile_col_widths_sb"]:
-            if idx < 256:
-                struct.pack_into("<BBBB", tile_info, idx * 4, c_sb & 0xFF, 0, r_sb & 0xFF, 0)
-            idx += 1
-    for ti, (ts, te) in enumerate(tile_spans[:256]):
-        struct.pack_into("<II", tile_stream, ti * 16, ts, te)
+    rows, cols = fh["tile_row_heights_sb"], fh["tile_col_widths_sb"]
+    count = len(rows) * len(cols)
+    if not 1 <= count <= 256 or len(tile_spans) != count:
+        raise ValueError(f"AV1 tile grid has {count} cells and {len(tile_spans)} payloads")
+    if any(not 1 <= dim <= 255 for dim in (*rows, *cols)):
+        raise ValueError("AV1 tile dimensions cannot be represented in NVDEC tile info")
+    end = 0
+    for i, (ts, te) in enumerate(tile_spans):
+        if not end <= ts < te <= 0xffffffff:
+            raise ValueError(f"Invalid AV1 tile {i} span [{ts}, {te})")
+        end = te
+        struct.pack_into("<BBBB", tile_info, i * 4, cols[i % len(cols)], 0, rows[i // len(cols)], 0)
+        struct.pack_into("<II", tile_stream, i * 16, ts, te)
     return bytes(tile_info), bytes(tile_stream)
+
+
+def _av1_picture_payload(unit, spans):
+    """Limit NVDEC input to one picture, with tile offsets relative to that input.
+
+    IVF temporal units can contain several OBUs, including two different
+    pictures. Keep original inter-tile gaps but exclude adjacent pictures,
+    temporal delimiters, sequence headers and the uncompressed frame header.
+    """
+    if not spans or not 0 <= spans[0][0] < spans[-1][1] <= len(unit):
+        raise ValueError("AV1 tile payload outside temporal unit")
+    first, end = spans[0][0], spans[-1][1]
+    return unit[first:end], [(start - first, stop - first) for start, stop in spans]
 
 
 def build_av1_global_motion_buf(fh: dict) -> bytes:
@@ -2834,7 +3096,7 @@ def nvdec_decode_av1_sequence(
     stream_bytes: bytes,
     k_unswiz_16bx2,
 ) -> list[DecodedFrameResult]:
-    """Decode a multi-frame AV1 Main 8-bit IVF or raw OBU sequence on 6th-Gen NVDEC0 (`0xCFB0`, `app_id=0xA`)."""
+    """Decode a multi-frame AV1 Main 8-bit IVF or raw OBU sequence on 6th-Gen NVDEC0 (`0xCFB0`, `app_id=0x12`, codec type 0xA)."""
     if stream_bytes[:4] == b"DKIF":
         ivf = parse_ivf(stream_bytes)
         frame_units = [payload for _, payload in ivf["frames"]]
@@ -2852,10 +3114,14 @@ def nvdec_decode_av1_sequence(
                 break
         if seq is not None:
             break
-    assert seq is not None, "AV1 stream missing OBU_SEQUENCE_HEADER"
-    assert seq["bit_depth"] == 8 and seq["chroma_format"] == 1, "Only AV1 Main 8-bit 4:2:0 supported"
+    if seq is None:
+        raise ValueError("AV1 stream missing OBU_SEQUENCE_HEADER")
+    if not (seq["bit_depth"] == 8 and seq["chroma_format"] == 1):
+        raise ValueError("Only AV1 Main 8-bit 4:2:0 supported")
 
     max_w, max_h = seq["max_frame_width"], seq["max_frame_height"]
+    if max_w > 8192 or max_h > 8192:
+        raise ValueError("AV1 decode exceeds 8192x8192")
     blocks_x = (max_w + 63) // 64
     surf_y_sz = max(4096, blocks_x * ((max_h + 31) // 32) * 2048)
     surf_c_sz = max(4096, blocks_x * ((max_h // 2 + 31) // 32) * 2048)
@@ -2873,8 +3139,10 @@ def nvdec_decode_av1_sequence(
 
     dpb_y = [dev.alloc(surf_y_sz) for _ in range(16)]
     dpb_c = [dev.alloc(surf_c_sz) for _ in range(16)]
+    # Never alias initial CDF state to a recycled slot also receiving updates.
+    initial_prob = dev.from_numpy(np.zeros(prob_sz, dtype=np.uint8))
     prob_bufs = [dev.from_numpy(np.zeros(prob_sz, dtype=np.uint8)) for _ in range(16)]
-    seg_bufs = [dev.from_numpy(np.zeros(seg_sz, dtype=np.uint8)) for _ in range(2)]
+    seg_bufs = [dev.from_numpy(np.zeros(seg_sz, dtype=np.uint8)) for _ in range(17)]
     mv_bufs = [dev.from_numpy(np.zeros(mv_sz, dtype=np.uint8)) for _ in range(4)]
     d_intra = dev.from_numpy(np.zeros(intra_top_sz, dtype=np.uint8))
     d_flt = dev.from_numpy(np.zeros(flt_layout["total_bytes"], dtype=np.uint8))
@@ -2886,8 +3154,6 @@ def nvdec_decode_av1_sequence(
     d_lin_uv = dev.alloc(max_w * (max_h // 2))
 
     results: list[DecodedFrameResult] = []
-    seg_toggle = 0
-    prev_seg_avail = 0
     frame_idx = 0
 
     def _pick_free_dpb_slot() -> int:
@@ -2915,7 +3181,7 @@ def nvdec_decode_av1_sequence(
         ))
 
     def _submit_av1_frame(unit: bytes, cur_fh: dict, tile_spans: list[tuple[int, int]]) -> None:
-        nonlocal seg_toggle, prev_seg_avail, frame_idx
+        nonlocal frame_idx
         if cur_fh.get("show_existing_frame", 0):
             rs = ref_slots[cur_fh["frame_to_show_map_idx"]]
             if rs is not None:
@@ -2925,12 +3191,26 @@ def nvdec_decode_av1_sequence(
                 )
             return
 
+        if (not 0 < cur_fh["width"] <= max_w or not 0 < cur_fh["height"] <= max_h
+                or cur_fh["width"] % 2 or cur_fh["height"] % 2
+                or seq["bit_depth"] != 8 or seq["chroma_format"] != 1):
+            raise ValueError("AV1 picture incompatible with allocated 8-bit 4:2:0 surfaces")
+        if cur_fh["allow_intrabc"]:
+            raise ValueError("NVDEC AV1 intra-block copy (intrabc=1) is unsupported")
+        if cur_fh.get("film_grain"):
+            raise ValueError("AV1 grain parsed but NVDEC grain synthesis is unverified")
         dpb_idx = _pick_free_dpb_slot()
-        bs_padded = unit + bytes(256)
+        payload, relative_spans = _av1_picture_payload(unit, tile_spans)
+        bs_padded = payload + bytes(256)
+        prim = cur_fh["primary_ref_frame"]
+        primary = ref_slots[cur_fh["ref_frame_idx"][prim]] if prim < 7 else None
+        if prim < 7 and primary is None:
+            raise ValueError("Missing AV1 primary reference")
         pic_bytes = build_av1_pic_setup(
-            seq, cur_fh, len(unit), dpb_idx, ref_slots, flt_layout, prev_seg_available=prev_seg_avail,
+            seq, cur_fh, len(payload), dpb_idx, ref_slots, flt_layout,
+            prev_seg_available=int(bool(primary and primary["segment_enabled"])),
         )
-        tile_info_b, tile_stream_b = build_av1_tile_buffers(cur_fh, tile_spans)
+        tile_info_b, tile_stream_b = build_av1_tile_buffers(cur_fh, relative_spans)
         gm_b = build_av1_global_motion_buf(cur_fh)
 
         d_pic = dev.from_numpy(np.frombuffer(pic_bytes, dtype=np.uint8))
@@ -2939,14 +3219,10 @@ def nvdec_decode_av1_sequence(
         d_tstream = dev.from_numpy(np.frombuffer(tile_stream_b, dtype=np.uint8))
         d_gm = dev.from_numpy(np.frombuffer(gm_b, dtype=np.uint8))
         try:
-            prim = cur_fh["primary_ref_frame"]
-            if prim < 7 and ref_slots[cur_fh["ref_frame_idx"][prim]] is not None:
-                prob_r = prob_bufs[ref_slots[cur_fh["ref_frame_idx"][prim]]["dpb_idx"]]
-            else:
-                prob_r = prob_bufs[dpb_idx]
+            prob_r = prob_bufs[primary["dpb_idx"]] if primary else initial_prob
             prob_w = prob_bufs[dpb_idx]
-            seg_r = seg_bufs[seg_toggle ^ 1]
-            seg_w = seg_bufs[seg_toggle]
+            seg_r = seg_bufs[primary["dpb_idx"]] if primary else seg_bufs[-1]
+            seg_w = seg_bufs[dpb_idx]
             mv_w = mv_bufs[frame_idx & 3]
 
             job = NVGPUNvdecJob(
@@ -2990,20 +3266,24 @@ def nvdec_decode_av1_sequence(
 
             gpu_us, _ = dev.nvdec_decode(job)
             st = d_status.to_numpy(np.uint32, (14,))
-            assert int(st[3]) == 0 and int(st[13]) == 0, (
-                f"AV1 frame {frame_idx} NVDEC status error: err={st[3]:#x} sh={st[13]:#x}"
-            )
+            if st[1] or st[3] or st[13]:
+                raise RuntimeError(
+                    f"AV1 frame {frame_idx} NVDEC status error: err={st[3]:#x} sh={st[13]:#x} "
+                    f"blocks={st[0]}/{st[1]} cycles={st[2]} pos={st[11]:#x}/{st[12]:#x} "
+                    f"grid={cur_fh['tile_cols']}x{cur_fh['tile_rows']} spans={relative_spans} "
+                    f"intrabc={cur_fh['allow_intrabc']} q={cur_fh['base_q_idx']} "
+                    f"setup[76:104]={pic_bytes[76:104].hex()}"
+                )
 
             meta = dict(
                 width=cur_fh["width"], height=cur_fh["height"],
                 order_hint=cur_fh["order_hint"], dpb_idx=dpb_idx,
+                segment_enabled=cur_fh["segment_enabled"],
             )
             rff = cur_fh["refresh_frame_flags"]
             for rs_i in range(8):
                 if (rff >> rs_i) & 1:
                     ref_slots[rs_i] = meta
-            seg_toggle ^= 1
-            prev_seg_avail = 1
             frame_idx += 1
 
             if cur_fh["show_frame"]:
@@ -3037,7 +3317,8 @@ def nvdec_decode_av1_sequence(
                     else:
                         pending_fh = fh
                 elif ot == _AV1_OBU_TILE_GROUP:
-                    assert pending_fh is not None
+                    if pending_fh is None:
+                        raise ValueError("Invalid media parser state")
                     pending_spans.extend(parse_av1_tile_group(obu["payload"], obu["payload_offset"], pending_fh))
                 elif ot == _AV1_OBU_FRAME:
                     if pending_fh is not None:
@@ -3059,7 +3340,7 @@ def nvdec_decode_av1_sequence(
     finally:
         for b in (
             dpb_y + dpb_c + prob_bufs + seg_bufs + mv_bufs
-            + [d_intra, d_flt, d_fgs, d_scratch, d_substream, d_status, d_lin_y, d_lin_uv]
+            + [initial_prob, d_intra, d_flt, d_fgs, d_scratch, d_substream, d_status, d_lin_y, d_lin_uv]
         ):
             b.free()
     return results
@@ -3103,7 +3384,8 @@ class BitWriter:
             self.bit((val >> i) & 1)
 
     def ue(self, val: int) -> None:
-        assert val >= 0
+        if val < 0:
+            raise ValueError("Invalid media parser state")
         code_num = val + 1
         nb = code_num.bit_length()
         for _ in range(nb - 1):
@@ -3123,7 +3405,8 @@ class BitWriter:
             self.bit(0)
 
     def to_bytes(self) -> bytes:
-        assert self._nbits == 0, f"BitWriter has {self._nbits} unflushed bits"
+        if self._nbits:
+            raise ValueError(f"BitWriter has {self._nbits} unflushed bits")
         return bytes(self._buf)
 
 
@@ -3812,18 +4095,55 @@ def build_nvenc_av1_pic_setup(
     return bytes(buf)
 
 
-def _check_nvenc_status(codec: str, frame_idx: int, st: np.ndarray) -> tuple[int, int]:
+def _validate_nvenc_frames(frames):
+    if not frames or len(frames[0]) != 3 or frames[0][0].ndim != 2:
+        raise ValueError("Expected at least one planar YUV420 frame")
+    h, w = frames[0][0].shape
+    if not (0 < w <= 8192 and 0 < h <= 8192) or w % 2 or h % 2:
+        raise ValueError("NVENC requires even dimensions up to 8192x8192")
+    chroma = (h // 2, w // 2)
+    for i, frame in enumerate(frames):
+        if (len(frame) != 3 or any(p.dtype != np.uint8 for p in frame)
+                or tuple(p.shape for p in frame) != ((h, w), chroma, chroma)):
+            raise ValueError(f"Invalid 8-bit YUV420 layout at frame {i}")
+    return h, w
+
+
+class NvencEngineError(RuntimeError):
+    """Submission or firmware failure. Do not reuse this encoder channel."""
+
+
+def _submit_nvenc(dev, job, setup_size):
+    # SET_IN_DRV_PIC_SETUP takes bits 8..39. Reject truncation before submit.
+    va = job.pic_setup_va
+    if not va or va & 255 or va + setup_size > 1 << 40:
+        raise ValueError(f"Invalid NVENC picture setup address {va:#x} size={setup_size}")
+    try:
+        return dev.nvenc_encode(job, timeout_ms=5000)
+    except Exception as exc:
+        raise NvencEngineError(f"{exc}, setup={va:#x} size={setup_size}") from exc
+
+
+def _check_nvenc_status(codec: str, frame_idx: int, st: np.ndarray, capacity: int, setup_va=0, setup_size=0) -> tuple[int, int]:
     """Decode `nvenc_*_pic_stat_s` header words: return `(total_bytes, cycles)` or raise on error."""
+    if st.ndim != 1 or st.size < 7:
+        raise ValueError("Truncated NVENC status")
     err_word = int(st[1])
     err_status = err_word & 0x3
     ucode_err = (err_word >> 2) & 0x3FFFFFFF
-    assert err_status == 0 and ucode_err == 0, (
-        f"NVENC0 {codec} frame {frame_idx} error: error_status={err_status}, ucode_err={ucode_err:#x} "
-        f"(note: 0x30000004 = BAD_MAGIC)"
-    )
-    total_bits = int(st[2])
-    cycles = int(st[6])
-    return (total_bits + 7) // 8, cycles
+    if err_status or ucode_err:
+        # Common error codes in nvenc_drv.h. Keep raw codes for other firmware revisions.
+        reason = {1: "E_GPTMR_TIMEOUT", 2: "E_MAGIC_NUMBER_MISMATCH",
+                  3: "E_PICSETUP_OFFSET", 4: "E_ENC_STATUS_OUTPUT_OFFSET",
+                  5: "E_OUTPUT_BITSTREAM_OFFSET"}.get(ucode_err, "unknown")
+        raise NvencEngineError(
+            f"NVENC0 {codec} frame {frame_idx} error: status={err_status}, "
+            f"ucode={ucode_err:#x} ({reason}) setup={setup_va:#x} size={setup_size}"
+        )
+    total = (int(st[2]) + 7) // 8
+    if not 0 < total <= capacity:
+        raise ValueError(f"NVENC0 {codec} frame {frame_idx}: {total} bytes for {capacity}-byte output")
+    return total, int(st[6])
 
 
 def nvenc_encode_h264_sequence(
@@ -3834,8 +4154,7 @@ def nvenc_encode_h264_sequence(
     magic: int = 0xCFB70006,
 ) -> EncodedSequenceResult:
     """Encode a sequence of 4:2:0 YUV frames to Annex-B H.264 on 9th-Gen NVENC0 (`0xCFB7`, `app_id=1`)."""
-    assert frames_yuv, "Empty frame list"
-    h, w = frames_yuv[0][0].shape
+    h, w = _validate_nvenc_frames(frames_yuv)
     stride = (w + 63) & ~63
     h_pad = (h + 15) & ~15
     ch_pad = ((h // 2) + 15) & ~15
@@ -3901,9 +4220,9 @@ def nvenc_encode_h264_sequence(
                     job.extra_val[ei] = va
                     job.extra_is_raw[ei] = is_raw
 
-                gpu_us = dev.nvenc_encode(job, timeout_ms=5000)
+                gpu_us = _submit_nvenc(dev, job, len(pic_b))
                 st = d_st.to_numpy(np.uint32, (32,))
-                nbytes, cycles = _check_nvenc_status("H.264", fi, st)
+                nbytes, cycles = _check_nvenc_status("H.264", fi, st, bs_cap, job.pic_setup_va, len(pic_b))
                 nal_data = d_bs.to_numpy(np.uint8, (nbytes,)).tobytes()
                 stream += nal_data
                 results.append(EncodedFrameResult(
@@ -3927,8 +4246,7 @@ def nvenc_encode_hevc_sequence(
     magic: int = 0xCFB70006,
 ) -> EncodedSequenceResult:
     """Encode a sequence of 4:2:0 YUV frames to Annex-B HEVC (H.265) on 9th-Gen NVENC0 (`0xCFB7`, `app_id=3`)."""
-    assert frames_yuv, "Empty frame list"
-    h, w = frames_yuv[0][0].shape
+    h, w = _validate_nvenc_frames(frames_yuv)
     stride = (w + 63) & ~63
     h_pad = (h + 15) & ~15
     ch_pad = ((h // 2) + 15) & ~15
@@ -3990,9 +4308,9 @@ def nvenc_encode_hevc_sequence(
                     job.extra_val[ei] = va
                     job.extra_is_raw[ei] = is_raw
 
-                gpu_us = dev.nvenc_encode(job, timeout_ms=5000)
+                gpu_us = _submit_nvenc(dev, job, len(pic_b))
                 st = d_st.to_numpy(np.uint32, (32,))
-                nbytes, cycles = _check_nvenc_status("HEVC", fi, st)
+                nbytes, cycles = _check_nvenc_status("HEVC", fi, st, bs_cap, job.pic_setup_va, len(pic_b))
                 nal_data = d_bs.to_numpy(np.uint8, (nbytes,)).tobytes()
                 stream += nal_data
                 results.append(EncodedFrameResult(
@@ -4017,8 +4335,7 @@ def nvenc_encode_av1_sequence(
     magic: int = 0xCFB70006,
 ) -> EncodedSequenceResult:
     """Encode a sequence of 4:2:0 YUV frames to AV1 IVF (`AV01`) on 9th-Gen NVENC0 (`0xCFB7`, `app_id=7`)."""
-    assert frames_yuv, "Empty frame list"
-    h, w = frames_yuv[0][0].shape
+    h, w = _validate_nvenc_frames(frames_yuv)
     stride = (w + 63) & ~63
     h_pad = (h + 15) & ~15
     ch_pad = ((h // 2) + 15) & ~15
@@ -4096,9 +4413,9 @@ def nvenc_encode_av1_sequence(
                     job.extra_val[ei] = val
                     job.extra_is_raw[ei] = is_raw
 
-                gpu_us = dev.nvenc_encode(job, timeout_ms=5000)
+                gpu_us = _submit_nvenc(dev, job, len(pic_b))
                 st = d_st.to_numpy(np.uint32, (32,))
-                nbytes, cycles = _check_nvenc_status("AV1", fi, st)
+                nbytes, cycles = _check_nvenc_status("AV1", fi, st, bs_cap, job.pic_setup_va, len(pic_b))
                 tile_bytes = d_bs.to_numpy(np.uint8, (nbytes,)).tobytes()
                 # Read HW-selected start QP, loop filter level, and CDEF damping from nvenc_av1_pic_stat_s
                 w4 = int(st[4])
