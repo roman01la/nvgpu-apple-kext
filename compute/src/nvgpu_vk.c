@@ -561,6 +561,23 @@ static int gart_find_full_free_entry_locked(const NVGPUVkState *st, uint64_t iov
     return -1;
 }
 
+/* Publish exact live GART usage + DART budget into the zero-copy shared 1 MB
+ * semaphore pool tail so all broker clients see real remaining DART headroom
+ * in VK_EXT_memory_budget with zero IPC overhead. Caller holds st->gart_lock. */
+static void vk_publish_gart_stats_locked(const NVGPUVkState *st) {
+    if (!st || !st->sem_pool_cpu) return;
+    uint64_t free_bytes = 0ULL;
+    for (uint32_t f = 0; f < st->gart_free_count; f++) {
+        free_bytes += st->gart_free[f].size;
+    }
+    uint64_t used_bytes = (st->gart_allocated_bytes > free_bytes)
+                        ? (st->gart_allocated_bytes - free_bytes) : 0ULL;
+    uint64_t *used_slot   = (uint64_t *)(st->sem_pool_cpu + NVGPU_VK_GART_USED_OFFSET);
+    uint64_t *budget_slot = (uint64_t *)(st->sem_pool_cpu + NVGPU_VK_GART_BUDGET_OFFSET);
+    __atomic_store_n(used_slot, used_bytes, __ATOMIC_RELEASE);
+    __atomic_store_n(budget_slot, NVGPU_VK_GART_BUDGET_BYTES, __ATOMIC_RELEASE);
+}
+
 /* 100% DART-SAFE idle GART slab reclamation:
  * Only unpins slabs (idx >= 1) that are 100% free AND unexported, AFTER syncing
  * all active GPU channels and invalidating the MMU TLB so ZERO GPU DMA or TLB
@@ -626,6 +643,7 @@ static uint64_t gart_reclaim_idle_slabs_locked(NVGPUVkState *st, uint64_t need_b
                 (unsigned long long)(NVGPU_VK_GART_BUDGET_BYTES >> 20),
                 next_gen);
     }
+    if (reclaimed > 0ULL) vk_publish_gart_stats_locked(st);
     return reclaimed;
 }
 
@@ -684,6 +702,7 @@ static int gart_add_slab_locked(NVGPUVkState *st, uint64_t min_bytes) {
             (unsigned long long)(NVGPU_VK_GART_BUDGET_BYTES >> 20),
             s->dma.info.num_segments, s->gen);
     gart_freelist_insert(st, s->iova, s->size);
+    vk_publish_gart_stats_locked(st);
     return 0;
 }
 
@@ -733,6 +752,7 @@ static NVGPUVkState *vk_ensure_state(NVGPUContext *ctx) {
     if (gart_add_slab_locked(st, NVGPU_VK_GART_SLAB_DEFAULT_BYTES) != 0) {
         fprintf(stderr, "[vk] warning: initial 16 MB GART slab alloc failed\n");
     }
+    vk_publish_gart_stats_locked(st);
 
     *slot = st;
 
@@ -1028,6 +1048,29 @@ uint64_t nvgpu_vk_get_vram_used_active(void) {
     return ctx ? nvgpu_vk_get_vram_used(ctx) : 0ULL;
 }
 
+uint64_t nvgpu_vk_get_gart_used_active(void) {
+    uint64_t rv = nvgpu_vk_remote_get_gart_used_active();
+    if (rv != UINT64_MAX) return rv;
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    NVGPUContext *ctx = g_vk_singleton_ctx;
+    uint64_t used = 0ULL;
+    if (ctx) {
+        NVGPUVkState *st = *nvgpu_ctx_vk_state_slot(ctx);
+        if (st && st->sem_pool_cpu) {
+            const uint64_t *used_slot = (const uint64_t *)(st->sem_pool_cpu + NVGPU_VK_GART_USED_OFFSET);
+            used = __atomic_load_n(used_slot, __ATOMIC_ACQUIRE);
+        }
+    }
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+    return used;
+}
+
+uint64_t nvgpu_vk_get_gart_budget_active(void) {
+    uint64_t rv = nvgpu_vk_remote_get_gart_budget_active();
+    if (rv > 0ULL) return rv;
+    return NVGPU_VK_GART_BUDGET_BYTES;
+}
+
 uint32_t nvgpu_vk_get_active_context_refs(void) {
     pthread_mutex_lock(&g_vk_singleton_lock);
     uint32_t refs = g_vk_singleton_refs;
@@ -1111,6 +1154,7 @@ int nvgpu_vk_alloc_gart(NVGPUContext *ctx, uint64_t size, uint64_t align,
         gart_freelist_insert(st, iova, sz);
         ok = false;
     }
+    if (ok) vk_publish_gart_stats_locked(st);
     pthread_mutex_unlock(&st->gart_lock);
 
     if (!ok || !cpu) return -1;
@@ -1127,6 +1171,7 @@ void nvgpu_vk_free_gart(NVGPUContext *ctx, uint64_t iova, uint64_t size) {
     uint64_t sz = vk_align_up(size, NVGPU_VK_GART_MIN_ALIGN_BYTES);
     pthread_mutex_lock(&st->gart_lock);
     gart_freelist_insert(st, iova, sz);
+    vk_publish_gart_stats_locked(st);
     pthread_mutex_unlock(&st->gart_lock);
 }
 

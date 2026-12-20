@@ -106,6 +106,8 @@ void nvgpu_vk_close(NVGPUContext *ctx);
 int      nvgpu_vk_get_info(NVGPUContext *ctx, NVGPUVkDeviceInfo *out_info);
 uint64_t nvgpu_vk_get_vram_used(NVGPUContext *ctx);
 uint64_t nvgpu_vk_get_vram_used_active(void);
+uint64_t nvgpu_vk_get_gart_used_active(void);
+uint64_t nvgpu_vk_get_gart_budget_active(void);
 uint32_t nvgpu_vk_get_active_context_refs(void);
 uint64_t nvgpu_vk_get_gpu_timestamp(NVGPUContext *ctx);
 

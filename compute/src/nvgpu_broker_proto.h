@@ -28,8 +28,10 @@
 #define NVGPU_BROKER_MAGIC         0x4E56424BU /* "NVBK" */
 #define NVGPU_BROKER_PROTO_VER     2U
 #define NVGPU_EXT_MEM_MAGIC        0x4E56454D58543031ULL /* "NVEMXT01" */
-/* Last 64 bytes of the 1 MB shared semaphore pool hold the cross-process MSI-X futex epoch */
-#define NVGPU_VK_IRQ_EPOCH_OFFSET  (1048576U - 64U)
+/* Last 64 bytes of the 1 MB shared semaphore pool hold cross-process MSI-X epoch + live GART telemetry */
+#define NVGPU_VK_IRQ_EPOCH_OFFSET    (1048576U - 64U)
+#define NVGPU_VK_GART_USED_OFFSET    (NVGPU_VK_IRQ_EPOCH_OFFSET + 8U)
+#define NVGPU_VK_GART_BUDGET_OFFSET  (NVGPU_VK_IRQ_EPOCH_OFFSET + 16U)
 
 enum NVGPUBrokerOp {
     NVGPU_BOP_HELLO           = 1,

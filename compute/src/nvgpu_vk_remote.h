@@ -29,6 +29,8 @@ void nvgpu_vk_remote_close(NVGPUContext *ctx);
 int      nvgpu_vk_remote_get_info(NVGPUContext *ctx, NVGPUVkDeviceInfo *out_info);
 uint64_t nvgpu_vk_remote_get_vram_used(NVGPUContext *ctx);
 uint64_t nvgpu_vk_remote_get_vram_used_active(void);
+uint64_t nvgpu_vk_remote_get_gart_used_active(void);
+uint64_t nvgpu_vk_remote_get_gart_budget_active(void);
 uint64_t nvgpu_vk_remote_get_gpu_timestamp(NVGPUContext *ctx);
 uint64_t nvgpu_vk_remote_get_irq_count(NVGPUContext *ctx);
 

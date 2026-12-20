@@ -367,6 +367,30 @@ uint64_t nvgpu_vk_remote_get_vram_used_active(void) {
     return r ? nvgpu_vk_remote_get_vram_used((NVGPUContext *)r) : 0ULL;
 }
 
+uint64_t nvgpu_vk_remote_get_gart_used_active(void) {
+    pthread_mutex_lock(&g_rem_singleton_lock);
+    NVGPUVkRemoteCtx *r = g_rem_singleton;
+    uint64_t used = UINT64_MAX;
+    if (r && r->sem_cpu && r->sem_size >= NVGPU_VK_GART_BUDGET_OFFSET + sizeof(uint64_t)) {
+        const uint64_t *used_slot = (const uint64_t *)(r->sem_cpu + NVGPU_VK_GART_USED_OFFSET);
+        used = __atomic_load_n(used_slot, __ATOMIC_ACQUIRE);
+    }
+    pthread_mutex_unlock(&g_rem_singleton_lock);
+    return used;
+}
+
+uint64_t nvgpu_vk_remote_get_gart_budget_active(void) {
+    pthread_mutex_lock(&g_rem_singleton_lock);
+    NVGPUVkRemoteCtx *r = g_rem_singleton;
+    uint64_t budget = 0ULL;
+    if (r && r->sem_cpu && r->sem_size >= NVGPU_VK_GART_BUDGET_OFFSET + sizeof(uint64_t)) {
+        const uint64_t *budget_slot = (const uint64_t *)(r->sem_cpu + NVGPU_VK_GART_BUDGET_OFFSET);
+        budget = __atomic_load_n(budget_slot, __ATOMIC_ACQUIRE);
+    }
+    pthread_mutex_unlock(&g_rem_singleton_lock);
+    return budget;
+}
+
 uint64_t nvgpu_vk_remote_get_gpu_timestamp(NVGPUContext *ctx) {
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
     uint64_t now = rem_now_ns();
