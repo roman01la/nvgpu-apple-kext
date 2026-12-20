@@ -93,7 +93,7 @@ IOReturn NVGPUUserClient::clientClose(void) {
         }
         bool died = (__atomic_load_n(&fClientDied, __ATOMIC_ACQUIRE) != 0);
         if (fDriver) {
-            fDriver->clientDidClose(this, hasActiveDMA || died);
+            fDriver->clientDidClose(this, hasActiveDMA, died);
         }
     }
 
@@ -106,7 +106,7 @@ IOReturn NVGPUUserClient::clientClose(void) {
 }
 
 IOReturn NVGPUUserClient::clientDied(void) {
-    IOLog("%s: client process died — quiescing GPU DMA before unmapping DART\n", kUCLogPrefix);
+    IOLog("%s: client process died (activeDMA=%u)\n", kUCLogPrefix, fActiveDMACount);
     __atomic_store_n(&fClientDied, 1, __ATOMIC_RELEASE);
     return clientClose();
 }
@@ -124,7 +124,7 @@ void NVGPUUserClient::stop(IOService *provider) {
         }
         bool died = (__atomic_load_n(&fClientDied, __ATOMIC_ACQUIRE) != 0);
         if (fDriver) {
-            fDriver->clientDidClose(this, hasActiveDMA || died);
+            fDriver->clientDidClose(this, hasActiveDMA, died);
         }
     }
     releaseAllDMABuffers();

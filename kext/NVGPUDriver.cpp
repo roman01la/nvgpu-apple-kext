@@ -959,7 +959,7 @@ void NVGPUDriver::clientDidOpen(NVGPUUserClient *client) {
     IOLockUnlock(fClientLock);
 }
 
-void NVGPUDriver::clientDidClose(NVGPUUserClient *client, bool dirtyClose) {
+void NVGPUDriver::clientDidClose(NVGPUUserClient *client, bool hasActiveDMA, bool clientDied) {
     (void)client;
     uint32_t remaining = 0;
     if (fClientLock) {
@@ -971,9 +971,10 @@ void NVGPUDriver::clientDidClose(NVGPUUserClient *client, bool dirtyClose) {
         IOLockUnlock(fClientLock);
     }
 
-    if (dirtyClose) {
+    if (hasActiveDMA || (clientDied && remaining == 0)) {
         /*
-         * Client crashed (SIGKILL/fault) or closed while DMA buffers were still mapped!
+         * Closing/dying client still owns live DART DMA buffers, OR the last
+         * active client died abnormally (leaving the GPU unowned).
          * Halt all GPU DMA & issue FLR BEFORE NVGPUUserClient::releaseAllDMABuffers()
          * unmaps DART PTEs so AppleT8110DART can never panic.
          */
@@ -981,6 +982,12 @@ void NVGPUDriver::clientDidClose(NVGPUUserClient *client, bool dirtyClose) {
     } else if (remaining == 0) {
         /* Last client closed cleanly: disable Bus Master & IRQs while idle */
         quiesceDevice(/* forceReset */ false);
+    } else if (clientDied) {
+        /* Auxiliary DMA-less client (e.g. remote BAR1 mapper) died while the primary
+         * broker client is still active (remaining > 0). No DART PTEs are affected, so
+         * preserve the live GPU session without resetting the device. */
+        IOLog("%s: auxiliary DMA-less client died (remaining=%u) — preserving active GPU session\n",
+              kLogPrefix, remaining);
     }
 }
 

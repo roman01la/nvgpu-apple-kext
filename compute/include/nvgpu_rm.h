@@ -196,6 +196,10 @@ typedef struct NVGPURm {
     /* Hardware ZCULL geometry queried via NV2080_CTRL_CMD_GR_GET_ZCULL_INFO */
     bool           has_zcull_info;
     NVGPUZcullInfo zcull_info;
+
+    /* Opt-in diagnostics: cumulative 2 MB vs 4 KB MMU v3 mappings */
+    uint64_t       mmu_2m_count;
+    uint64_t       mmu_4k_count;
 } NVGPURm;
 
 /* =========================================================================
@@ -256,6 +260,7 @@ int nvgpu_mmu_get_pdes(NVGPURm *rm, uint64_t gpu_va, uint64_t out_pa[4]);
 
 /* Invalidate GPU MMU TLBs for h_vaspace */
 int nvgpu_mmu_invalidate_tlb(NVGPURm *rm);
+void nvgpu_mmu_get_page_stats(NVGPURm *rm, uint64_t *pages_2m, uint64_t *pages_4k);
 
 /* Zero GDDR7 VRAM physical range via BAR0 PRAMIN */
 void nvgpu_vram_zero(NVGPURm *rm, uint64_t vram_pa, uint64_t size);

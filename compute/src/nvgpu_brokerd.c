@@ -14,7 +14,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <poll.h>
 #include <sys/file.h>
 #include <signal.h>
@@ -124,6 +128,22 @@ typedef struct ClientState {
 
     uint64_t       *ext_imports;
     uint32_t        ext_cnt, ext_cap;
+
+    pthread_mutex_t chan_mtx;
+    bool            chan_mtx_init;
+
+    /* Optional lock-free shared-memory submit ring (NVGPU_BOP_SUBMIT_RING_SETUP) */
+    int             ring_fd;
+    uint8_t        *ring_cpu;
+    size_t          ring_size;
+    pthread_t       submit_thread;
+    bool            submit_thread_started;
+    bool            ring_stop;
+    pthread_mutex_t drain_mtx;
+    pthread_cond_t  drain_cond;
+    bool            drain_sync_init;
+    uint32_t        ring_completed_pos;
+    uint32_t        drain_waiters;
 } ClientState;
 
 static void track_range_add(TrackedRange **arr, uint32_t *cnt, uint32_t *cap, uint64_t addr, uint64_t size) {
@@ -245,7 +265,288 @@ static int send_reply(int sock, uint32_t op, int32_t status,
     return broker_send_msg(sock, &rh, payload, pass_fd);
 }
 
+static uint16_t *submit_status(int slot);
+
+static void client_drain_submit_ring(ClientState *cs) {
+    if (!cs->submit_thread_started || !cs->ring_cpu) return;
+    NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)cs->ring_cpu;
+    uint32_t target = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+    if ((int32_t)(__atomic_load_n(&cs->ring_completed_pos, __ATOMIC_ACQUIRE) - target) >= 0)
+        return;
+
+    pthread_mutex_lock(&cs->drain_mtx);
+    __atomic_add_fetch(&cs->drain_waiters, 1U, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&hdr->consumer_sleeping, __ATOMIC_ACQUIRE)) {
+        os_sync_wake_by_address_any(&hdr->write_pos, sizeof(uint32_t),
+                                    OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    }
+    while ((int32_t)(__atomic_load_n(&cs->ring_completed_pos, __ATOMIC_ACQUIRE) - target) < 0 &&
+           !__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        ts.tv_nsec += 5000000L;
+        if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait(&cs->drain_cond, &cs->drain_mtx, &ts);
+    }
+    __atomic_sub_fetch(&cs->drain_waiters, 1U, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&cs->drain_mtx);
+}
+
+static void client_stop_submit_ring(ClientState *cs) {
+    if (cs->submit_thread_started) {
+        NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)cs->ring_cpu;
+        __atomic_store_n(&cs->ring_stop, true, __ATOMIC_SEQ_CST);
+        if (hdr) {
+            __atomic_store_n(&hdr->consumer_closed, 1U, __ATOMIC_SEQ_CST);
+            os_sync_wake_by_address_all(&hdr->write_pos, sizeof(uint32_t),
+                                        OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+            os_sync_wake_by_address_all(&hdr->read_pos, sizeof(uint32_t),
+                                        OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+        }
+        pthread_join(cs->submit_thread, NULL);
+        cs->submit_thread_started = false;
+    }
+    if (cs->drain_sync_init) {
+        pthread_cond_destroy(&cs->drain_cond);
+        pthread_mutex_destroy(&cs->drain_mtx);
+        cs->drain_sync_init = false;
+    }
+    if (cs->ring_cpu && cs->ring_size) {
+        munmap(cs->ring_cpu, cs->ring_size);
+        cs->ring_cpu = NULL;
+        cs->ring_size = 0;
+    }
+    if (cs->ring_fd >= 0) {
+        close(cs->ring_fd);
+        cs->ring_fd = -1;
+    }
+}
+
+static void *submit_ring_thread_main(void *arg) {
+    ClientState *cs = (ClientState *)arg;
+    NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)cs->ring_cpu;
+    uint8_t *ring_data = cs->ring_cpu + NVGPU_SUBMIT_RING_HDR_BYTES;
+    const uint32_t data_size = hdr->data_size;
+    const uint32_t mask = data_size - 1U;
+
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+
+    size_t scratch_cap = 4096U;
+    uint8_t *scratch = (uint8_t *)malloc(scratch_cap);
+    uint32_t rp = 0;
+
+    while (!__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
+        uint32_t wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+        if (rp == wp) {
+            /* Short 80 us spin window so back-to-back frame submits incur
+             * zero wakeup syscalls on both producer and consumer. */
+            uint64_t spin_until = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 80000ULL;
+            while (rp == wp && !__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
+                if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= spin_until)
+                    break;
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                __asm__ volatile("pause" ::: "memory");
+#endif
+                wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+            }
+            if (rp == wp) {
+                /* Dekker handshake with producer's SEQ_CST write_pos store */
+                __atomic_store_n(&hdr->consumer_sleeping, 1U, __ATOMIC_SEQ_CST);
+                wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+                if (rp == wp && !__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
+                    os_sync_wait_on_address_with_timeout(
+                        &hdr->write_pos, wp, sizeof(uint32_t),
+                        OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                        OS_CLOCK_MACH_ABSOLUTE_TIME, 2000000ULL);
+                }
+                __atomic_store_n(&hdr->consumer_sleeping, 0U, __ATOMIC_RELEASE);
+                continue;
+            }
+        }
+
+        while (rp != wp && !__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
+            uint32_t avail = wp - rp;
+            if (avail > data_size || avail < sizeof(NVGPUSubmitRingRec)) {
+                __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
+                __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
+                rp = wp;
+                break;
+            }
+
+            uint32_t off = rp & mask;
+            uint32_t tail_room = data_size - off;
+            if (tail_room < sizeof(NVGPUSubmitRingRec)) {
+                __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
+                __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
+                rp = wp;
+                break;
+            }
+
+            NVGPUSubmitRingRec rec;
+            memcpy(&rec, ring_data + off, sizeof(rec));
+            if (rec.rec_bytes < sizeof(NVGPUSubmitRingRec) ||
+                (rec.rec_bytes & 7U) != 0U ||
+                rec.rec_bytes > tail_room ||
+                rec.rec_bytes > avail) {
+                __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
+                __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
+                rp = wp;
+                break;
+            }
+
+            if (rec.chan_id != 0U && __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE) == 0U) {
+                uint64_t wait_b = (uint64_t)rec.wait_count * sizeof(NVGPUVkSemOp);
+                uint64_t exec_b = (uint64_t)rec.exec_count * sizeof(NVGPUGpfifoEntry);
+                uint64_t sig_b  = (uint64_t)rec.signal_count * sizeof(NVGPUVkSemOp);
+                uint64_t pay_b  = wait_b + exec_b + sig_b;
+                if (rec.wait_count > 65536U || rec.exec_count > 65536U || rec.signal_count > 65536U ||
+                    sizeof(NVGPUSubmitRingRec) + pay_b > rec.rec_bytes) {
+                    __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
+                    __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
+                } else {
+                    if (pay_b > scratch_cap) {
+                        uint8_t *ns = (uint8_t *)realloc(scratch, (size_t)pay_b);
+                        if (ns) { scratch = ns; scratch_cap = (size_t)pay_b; }
+                    }
+                    if (pay_b > 0 && (!scratch || pay_b > scratch_cap)) {
+                        __atomic_store_n(&cs->submit_errno, ENOMEM, __ATOMIC_RELEASE);
+                        __atomic_store_n(submit_status(cs->va_slot), ENOMEM, __ATOMIC_RELEASE);
+                    } else {
+                        if (pay_b > 0)
+                            memcpy(scratch, ring_data + off + sizeof(NVGPUSubmitRingRec), (size_t)pay_b);
+                        const uint8_t *p = scratch;
+                        const NVGPUVkSemOp *waits = rec.wait_count ? (const NVGPUVkSemOp *)p : NULL;
+                        p += wait_b;
+                        const NVGPUGpfifoEntry *execs = rec.exec_count ? (const NVGPUGpfifoEntry *)p : NULL;
+                        p += exec_b;
+                        const NVGPUVkSemOp *signals = rec.signal_count ? (const NVGPUVkSemOp *)p : NULL;
+
+                        pthread_mutex_lock(&cs->chan_mtx);
+                        NVGPUVkChannel *ch = client_find_chan(cs, rec.chan_id);
+                        int rc = (!ch || nvgpu_vk_chan_submit(g_ctx, ch, waits, rec.wait_count,
+                                                              execs, rec.exec_count,
+                                                              signals, rec.signal_count)) ? -1 : 0;
+                        pthread_mutex_unlock(&cs->chan_mtx);
+                        if (rc != 0) {
+                            uint16_t err = ch ? EIO : EINVAL;
+                            __atomic_store_n(&cs->submit_errno, err, __ATOMIC_RELEASE);
+                            __atomic_store_n(submit_status(cs->va_slot), err, __ATOMIC_RELEASE);
+                            fprintf(stderr, "[broker] Client #%u channel %u ring submit failed (%u), lease lost\n",
+                                    cs->client_id, rec.chan_id, err);
+                        } else {
+                            __atomic_fetch_add(&hdr->total_submits, 1ULL, __ATOMIC_RELAXED);
+                        }
+                    }
+                }
+            }
+
+            rp += rec.rec_bytes;
+            __atomic_store_n(&hdr->read_pos, rp, __ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&hdr->producer_waiting, __ATOMIC_ACQUIRE)) {
+                os_sync_wake_by_address_any(&hdr->read_pos, sizeof(uint32_t),
+                                            OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+            }
+            wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+        }
+
+        __atomic_store_n(&cs->ring_completed_pos, rp, __ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&cs->drain_waiters, __ATOMIC_ACQUIRE) > 0U) {
+            pthread_mutex_lock(&cs->drain_mtx);
+            pthread_cond_broadcast(&cs->drain_cond);
+            pthread_mutex_unlock(&cs->drain_mtx);
+        }
+    }
+
+    __atomic_store_n(&hdr->consumer_closed, 1U, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&cs->ring_completed_pos, rp, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&cs->drain_waiters, __ATOMIC_ACQUIRE) > 0U) {
+        pthread_mutex_lock(&cs->drain_mtx);
+        pthread_cond_broadcast(&cs->drain_cond);
+        pthread_mutex_unlock(&cs->drain_mtx);
+    }
+    free(scratch);
+    return NULL;
+}
+
+static int client_setup_submit_ring(ClientState *cs) {
+    if (cs->ring_cpu != NULL) {
+        NVGPUBrokerSubmitRingResp resp = {
+            .total_size = (uint32_t)cs->ring_size,
+            .hdr_size   = NVGPU_SUBMIT_RING_HDR_BYTES,
+            .data_size  = NVGPU_SUBMIT_RING_DATA_SIZE,
+        };
+        return send_reply(cs->sock, NVGPU_BOP_SUBMIT_RING_SETUP, 0, &resp, sizeof(resp), cs->ring_fd);
+    }
+
+    char tmpl[] = "/tmp/nvgpu-sring-XXXXXX";
+    int fd = mkstemp(tmpl);
+    if (fd < 0)
+        return send_reply(cs->sock, NVGPU_BOP_SUBMIT_RING_SETUP, -errno, NULL, 0, -1);
+    unlink(tmpl);
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+
+    if (ftruncate(fd, (off_t)NVGPU_SUBMIT_RING_TOTAL_SIZE) != 0) {
+        int err = errno;
+        close(fd);
+        return send_reply(cs->sock, NVGPU_BOP_SUBMIT_RING_SETUP, -err, NULL, 0, -1);
+    }
+
+    void *map = mmap(NULL, NVGPU_SUBMIT_RING_TOTAL_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (map == MAP_FAILED) {
+        int err = errno;
+        close(fd);
+        return send_reply(cs->sock, NVGPU_BOP_SUBMIT_RING_SETUP, -err, NULL, 0, -1);
+    }
+
+    memset(map, 0, NVGPU_SUBMIT_RING_HDR_BYTES);
+    NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)map;
+    hdr->magic     = NVGPU_SUBMIT_RING_MAGIC;
+    hdr->data_size = NVGPU_SUBMIT_RING_DATA_SIZE;
+
+    if (pthread_mutex_init(&cs->drain_mtx, NULL) != 0) {
+        munmap(map, NVGPU_SUBMIT_RING_TOTAL_SIZE);
+        close(fd);
+        return send_reply(cs->sock, NVGPU_BOP_SUBMIT_RING_SETUP, -ENOMEM, NULL, 0, -1);
+    }
+    if (pthread_cond_init(&cs->drain_cond, NULL) != 0) {
+        pthread_mutex_destroy(&cs->drain_mtx);
+        munmap(map, NVGPU_SUBMIT_RING_TOTAL_SIZE);
+        close(fd);
+        return send_reply(cs->sock, NVGPU_BOP_SUBMIT_RING_SETUP, -ENOMEM, NULL, 0, -1);
+    }
+
+    cs->ring_fd            = fd;
+    cs->ring_cpu           = (uint8_t *)map;
+    cs->ring_size          = NVGPU_SUBMIT_RING_TOTAL_SIZE;
+    cs->ring_stop          = false;
+    cs->ring_completed_pos = 0;
+    cs->drain_waiters      = 0;
+    cs->drain_sync_init    = true;
+
+    if (pthread_create(&cs->submit_thread, NULL, submit_ring_thread_main, cs) != 0) {
+        client_stop_submit_ring(cs);
+        return send_reply(cs->sock, NVGPU_BOP_SUBMIT_RING_SETUP, -EAGAIN, NULL, 0, -1);
+    }
+    cs->submit_thread_started = true;
+
+    NVGPUBrokerSubmitRingResp resp = {
+        .total_size = NVGPU_SUBMIT_RING_TOTAL_SIZE,
+        .hdr_size   = NVGPU_SUBMIT_RING_HDR_BYTES,
+        .data_size  = NVGPU_SUBMIT_RING_DATA_SIZE,
+    };
+    return send_reply(cs->sock, NVGPU_BOP_SUBMIT_RING_SETUP, 0, &resp, sizeof(resp), cs->ring_fd);
+}
+
 static void client_cleanup(ClientState *cs) {
+    client_stop_submit_ring(cs);
+    if (cs->chan_mtx_init) {
+        pthread_mutex_destroy(&cs->chan_mtx);
+        cs->chan_mtx_init = false;
+    }
     if (cs->chan_cnt || cs->vram_cnt || cs->gart_cnt || cs->va_cnt || cs->sem_cnt || cs->ext_cnt) {
         fprintf(stderr, "[broker] Client #%u disconnected with live resources "
                         "(chans=%u vram=%u gart=%u va=%u sems=%u ext=%u) — cleaning up safely...\n",
@@ -356,7 +657,8 @@ static bool valid_payload(const NVGPUBrokerHdr *hdr, const uint8_t *data) {
     case NVGPU_BOP_TLB_INV:
     case NVGPU_BOP_MEM_IMPORT:
     case NVGPU_BOP_PING:
-    case NVGPU_BOP_DISP_PROBE: return !len;
+    case NVGPU_BOP_DISP_PROBE:
+    case NVGPU_BOP_SUBMIT_RING_SETUP: return !len;
     case NVGPU_BOP_ALLOC_VRAM:
     case NVGPU_BOP_ALLOC_GART:
     case NVGPU_BOP_VA_ALLOC:
@@ -394,6 +696,9 @@ static bool valid_payload(const NVGPUBrokerHdr *hdr, const uint8_t *data) {
 static void *client_thread_main(void *arg) {
     ClientState *cs = (ClientState *)arg;
     cs->next_chan_id = 1;
+    cs->ring_fd = -1;
+    if (pthread_mutex_init(&cs->chan_mtx, NULL) == 0)
+        cs->chan_mtx_init = true;
 
     uint8_t *payload = NULL;
     size_t   payload_cap = 0;
@@ -428,9 +733,24 @@ static void *client_thread_main(void *arg) {
             break;
         }
 
+        /* Preserve strict FIFO ordering between lock-free shm submit ring and
+         * subsequent control-plane RPCs (SYNC, DESTROY, FREE, UNBIND, PING, etc.). */
+        if (cs->submit_thread_started &&
+            hdr.op != NVGPU_BOP_HELLO &&
+            hdr.op != NVGPU_BOP_SUBMIT_RING_SETUP &&
+            hdr.op != NVGPU_BOP_GET_VRAM_USED &&
+            hdr.op != NVGPU_BOP_GET_TIMESTAMP &&
+            hdr.op != NVGPU_BOP_GET_IRQ_COUNT) {
+            client_drain_submit_ring(cs);
+        }
+
         switch (hdr.op) {
             case NVGPU_BOP_PING:
                 send_reply(cs->sock, hdr.op, 0, NULL, 0, -1);
+                break;
+
+            case NVGPU_BOP_SUBMIT_RING_SETUP:
+                client_setup_submit_ring(cs);
                 break;
 
             case NVGPU_BOP_HELLO:
@@ -555,8 +875,9 @@ static void *client_thread_main(void *arg) {
                     send_reply(cs->sock, hdr.op, -EINVAL, NULL, 0, -1);
                     break;
                 }
-                int rc = nvgpu_vk_va_bind(g_ctx, req->gpu_va, req->phys_or_iova, req->size,
-                                          req->is_gart != 0, req->pte_kind, req->invalidate_tlb != 0);
+                int rc = nvgpu_vk_va_bind_ex(g_ctx, req->gpu_va, req->phys_or_iova, req->size,
+                                             req->is_gart != 0, req->gart_cached != 0,
+                                             req->pte_kind, req->invalidate_tlb != 0);
                 if (rc == 0) va_update(cs, req->gpu_va, req->size, true);
                 send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -EIO, NULL, 0, -1);
                 break;
@@ -608,17 +929,22 @@ static void *client_thread_main(void *arg) {
                 uint32_t mask = *(uint32_t *)payload;
                 NVGPUVkChannel *ch = NULL;
                 if (nvgpu_vk_chan_create(g_ctx, mask, &ch) == 0 && ch) {
+                    pthread_mutex_lock(&cs->chan_mtx);
                     uint32_t cid = cs->next_chan_id++;
                     if (cs->chan_cnt >= cs->chan_cap) {
                         uint32_t nc = cs->chan_cap ? cs->chan_cap * 2U : 16U;
                         TrackedChan *na = (TrackedChan *)realloc(cs->chans, (size_t)nc * sizeof(*na));
                         if (na) { cs->chans = na; cs->chan_cap = nc; }
                     }
+                    bool added = false;
                     if (cs->chan_cnt < cs->chan_cap) {
                         if (g_profile.submits)
                             nvgpu_vk_profile_attach(ch, &g_profile, cs->client_id, cid);
                         cs->chans[cs->chan_cnt++] = (TrackedChan){ cid, ch };
-                    } else {
+                        added = true;
+                    }
+                    pthread_mutex_unlock(&cs->chan_mtx);
+                    if (!added) {
                         nvgpu_vk_chan_destroy(g_ctx, ch);
                         send_reply(cs->sock, hdr.op, -ENOMEM, NULL, 0, -1);
                         break;
@@ -631,13 +957,18 @@ static void *client_thread_main(void *arg) {
             }
             case NVGPU_BOP_CHAN_DESTROY: {
                 uint32_t cid = *(uint32_t *)payload;
+                NVGPUVkChannel *ch_to_destroy = NULL;
+                pthread_mutex_lock(&cs->chan_mtx);
                 for (uint32_t i = 0; i < cs->chan_cnt; i++) {
                     if (cs->chans[i].id == cid) {
-                        nvgpu_vk_chan_destroy(g_ctx, cs->chans[i].ptr);
+                        ch_to_destroy = cs->chans[i].ptr;
                         cs->chans[i] = cs->chans[--cs->chan_cnt];
                         break;
                     }
                 }
+                pthread_mutex_unlock(&cs->chan_mtx);
+                if (ch_to_destroy)
+                    nvgpu_vk_chan_destroy(g_ctx, ch_to_destroy);
                 send_reply(cs->sock, hdr.op, 0, NULL, 0, -1);
                 break;
             }
@@ -645,9 +976,9 @@ static void *client_thread_main(void *arg) {
             case NVGPU_BOP_CHAN_SUBMIT_ASYNC: {
                 bool send_ack = (hdr.op == NVGPU_BOP_CHAN_SUBMIT);
                 NVGPUBrokerChanSubmitReq *req = (NVGPUBrokerChanSubmitReq *)payload;
-                NVGPUVkChannel *ch = client_find_chan(cs, req->chan_id);
-                if (cs->submit_errno) {
-                    if (send_ack) send_reply(cs->sock, hdr.op, -cs->submit_errno, NULL, 0, -1);
+                uint16_t cur_err = __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE);
+                if (cur_err) {
+                    if (send_ack) send_reply(cs->sock, hdr.op, -(int32_t)cur_err, NULL, 0, -1);
                     break;
                 }
                 const uint8_t *p = payload + sizeof(*req);
@@ -656,14 +987,19 @@ static void *client_thread_main(void *arg) {
                 const NVGPUGpfifoEntry *execs = req->exec_count ? (const NVGPUGpfifoEntry *)p : NULL;
                 p += req->exec_count * sizeof(NVGPUGpfifoEntry);
                 const NVGPUVkSemOp *signals = req->signal_count ? (const NVGPUVkSemOp *)p : NULL;
-                if (!ch || nvgpu_vk_chan_submit(g_ctx, ch, waits, req->wait_count,
-                                                 execs, req->exec_count, signals, req->signal_count)) {
-                    cs->submit_errno = ch ? EIO : EINVAL;
-                    __atomic_store_n(submit_status(cs->va_slot), cs->submit_errno, __ATOMIC_RELEASE);
+                pthread_mutex_lock(&cs->chan_mtx);
+                NVGPUVkChannel *ch = client_find_chan(cs, req->chan_id);
+                int rc = (!ch || nvgpu_vk_chan_submit(g_ctx, ch, waits, req->wait_count,
+                                                      execs, req->exec_count, signals, req->signal_count)) ? -1 : 0;
+                pthread_mutex_unlock(&cs->chan_mtx);
+                if (rc != 0) {
+                    uint16_t err = ch ? EIO : EINVAL;
+                    __atomic_store_n(&cs->submit_errno, err, __ATOMIC_RELEASE);
+                    __atomic_store_n(submit_status(cs->va_slot), err, __ATOMIC_RELEASE);
                     fprintf(stderr, "[broker] Client #%u channel %u submit failed (%u), lease lost\n",
-                            cs->client_id, req->chan_id, cs->submit_errno);
+                            cs->client_id, req->chan_id, err);
                 }
-                if (send_ack) send_reply(cs->sock, hdr.op, -cs->submit_errno, NULL, 0, -1);
+                if (send_ack) send_reply(cs->sock, hdr.op, -(int32_t)__atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE), NULL, 0, -1);
                 break;
             }
             case NVGPU_BOP_BAR1_ALLOC: {
@@ -745,9 +1081,12 @@ static void *client_thread_main(void *arg) {
             }
             case NVGPU_BOP_CHAN_SYNC: {
                 NVGPUBrokerChanSyncReq *req = (NVGPUBrokerChanSyncReq *)payload;
+                pthread_mutex_lock(&cs->chan_mtx);
                 NVGPUVkChannel *ch = client_find_chan(cs, req->chan_id);
+                pthread_mutex_unlock(&cs->chan_mtx);
                 uint32_t timeout = req->timeout_ms > 10000U ? 10000U : req->timeout_ms;
-                int rc = cs->submit_errno ? -cs->submit_errno : !ch ? -EINVAL : 0;
+                uint16_t cur_err = __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE);
+                int rc = cur_err ? -(int)cur_err : !ch ? -EINVAL : 0;
                 if (!rc && nvgpu_vk_chan_sync(g_ctx, ch, timeout) != 0) {
                     fprintf(stderr, "[broker] Client #%u channel %u sync failed (timeout %u ms)\n",
                             cs->client_id, req->chan_id, timeout);
@@ -846,7 +1185,9 @@ static void *client_thread_main(void *arg) {
 static int serve_clients(void) {
     uint32_t next_client_id = 1;
     int result = 0;
-    uint64_t next_check = 0, next_sample = 0;
+    uint64_t next_check = 0, next_sample = 0, next_diag = 0;
+    const char *diag_env = getenv("NVGPU_DIAG_METRO");
+    const bool diag_enabled = (diag_env && diag_env[0] == '1');
     while (!g_stop) {
         /* Keep the health check on a deadline so neither heavy connection
          * traffic nor an idle listener can starve or hammer PCI config reads. */
@@ -860,6 +1201,13 @@ static int serve_clients(void) {
             next_check = now + 250000000ULL;
         }
         uint64_t deadline = next_check;
+        if (diag_enabled) {
+            if (now >= next_diag && !g_stop) {
+                nvgpu_vk_diag_log_line(g_ctx);
+                next_diag = now + 1000000000ULL;
+            }
+            if (next_diag < deadline) deadline = next_diag;
+        }
         if (g_profile_file) {
             if (now >= next_sample && !g_stop) {
                 profile_sample(g_ctx);

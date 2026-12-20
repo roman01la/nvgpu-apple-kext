@@ -129,6 +129,9 @@ int  nvgpu_vk_va_alloc(NVGPUContext *ctx, uint64_t size, uint64_t align,
 void nvgpu_vk_va_free(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size);
 int  nvgpu_vk_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
                       uint64_t size, bool is_gart, uint8_t pte_kind, bool invalidate_tlb);
+int  nvgpu_vk_va_bind_ex(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                         uint64_t size, bool is_gart, bool gart_cached,
+                         uint8_t pte_kind, bool invalidate_tlb);
 int  nvgpu_vk_va_unbind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size,
                         bool sparse, bool invalidate_tlb);
 int  nvgpu_vk_tlb_invalidate(NVGPUContext *ctx);
@@ -177,11 +180,12 @@ int  nvgpu_vk_mem_import_fd(NVGPUContext *ctx, int fd, NVGPUVkImportedMem *out_m
 void nvgpu_vk_mem_release_imported(NVGPUContext *ctx, const NVGPUVkImportedMem *mem);
 
 /* 256 MB Write-Combining BAR1 direct VRAM mapping (DEVICE_LOCAL | HOST_VISIBLE). */
-int  nvgpu_vk_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
-                         uint64_t *out_vram_pa, void **out_cpu_ptr);
-int  nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
-                            uint64_t *out_vram_pa, uint64_t *out_bar1_off, void **out_cpu_ptr);
-void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size);
+int      nvgpu_vk_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                             uint64_t *out_vram_pa, void **out_cpu_ptr);
+int      nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                                uint64_t *out_vram_pa, uint64_t *out_bar1_off, void **out_cpu_ptr);
+void     nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size);
+uint64_t nvgpu_vk_get_bar1_used_active(void);
 
 /* Direct CPU-to-VRAM / VRAM-to-CPU fallback helpers (via PRAMIN) for BAR1-less VRAM map if needed */
 void nvgpu_vk_vram_write_pramin(NVGPUContext *ctx, uint64_t vram_pa, const void *src, uint64_t size);

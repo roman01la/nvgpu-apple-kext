@@ -29,13 +29,15 @@
 #define NVGPU_BROKER_PROTO_VER     3U
 #define NVGPU_BROKER_VA_SLOTS      14U
 #define NVGPU_BROKER_VA_SIZE       (64ULL << 30)
-#define NVGPU_BROKER_CAP_GART      (1U << 0)
+#define NVGPU_BROKER_CAP_GART        (1U << 0)
 #define NVGPU_BROKER_CAP_SUBMIT_ERROR (1U << 1)
-#define NVGPU_BROKER_CAPS (NVGPU_BROKER_CAP_GART | NVGPU_BROKER_CAP_SUBMIT_ERROR)
+#define NVGPU_BROKER_CAP_SUBMIT_RING (1U << 2)
+#define NVGPU_BROKER_CAPS (NVGPU_BROKER_CAP_GART | NVGPU_BROKER_CAP_SUBMIT_ERROR | NVGPU_BROKER_CAP_SUBMIT_RING)
 #define NVGPU_EXT_MEM_MAGIC        0x4E56454D58543031ULL /* "NVEMXT01" */
-/* Last 64 bytes of the 1 MB shared semaphore pool hold cross-process MSI-X epoch + live GART telemetry */
-#define NVGPU_VK_IRQ_EPOCH_OFFSET    (1048576U - 64U)
-#define NVGPU_VK_GART_USED_OFFSET    (NVGPU_VK_IRQ_EPOCH_OFFSET + 8U)
+/* Last 64 bytes of the 1 MB shared semaphore pool hold cross-process MSI-X epoch + live BAR1/GART telemetry */
+#define NVGPU_VK_IRQ_EPOCH_OFFSET      (1048576U - 64U)
+#define NVGPU_VK_BAR1_USED_64K_OFFSET  (NVGPU_VK_IRQ_EPOCH_OFFSET + 4U)
+#define NVGPU_VK_GART_USED_OFFSET      (NVGPU_VK_IRQ_EPOCH_OFFSET + 8U)
 #define NVGPU_VK_GART_BUDGET_OFFSET  (NVGPU_VK_IRQ_EPOCH_OFFSET + 16U)
 
 #define NVGPU_VK_GART_AVAILABLE_OFFSET (NVGPU_VK_IRQ_EPOCH_OFFSET + 24U)
@@ -77,6 +79,7 @@ enum NVGPUBrokerOp {
     NVGPU_BOP_DISP_SCANOUT     = 30,
     NVGPU_BOP_DISP_SET_VRR     = 31,
     NVGPU_BOP_DISP_SET_HDR_METADATA = 32,
+    NVGPU_BOP_SUBMIT_RING_SETUP = 33,
 };
 
 typedef struct NVGPUBrokerHdr {
@@ -169,7 +172,8 @@ typedef struct NVGPUBrokerVaBindReq {
     uint8_t  is_gart;
     uint8_t  pte_kind;
     uint8_t  invalidate_tlb;
-    uint8_t  pad[5];
+    uint8_t  gart_cached;
+    uint8_t  pad[4];
 } NVGPUBrokerVaBindReq;
 
 typedef struct NVGPUBrokerSemAllocResp {
@@ -197,6 +201,49 @@ typedef struct NVGPUBrokerChanSyncReq {
     uint32_t chan_id;
     uint32_t timeout_ms;
 } NVGPUBrokerChanSyncReq;
+
+/* Lock-free per-client shared-memory submit ring (eliminates per-submit AF_UNIX
+ * socket syscalls and r->rpc_lock contention on hot vkQueueSubmit paths). */
+#define NVGPU_SUBMIT_RING_MAGIC      0x4E565352U /* "NVSR" */
+#define NVGPU_SUBMIT_RING_HDR_BYTES  16384U      /* 1 Apple Silicon 16 KB page */
+#define NVGPU_SUBMIT_RING_DATA_SIZE  (256U * 1024U)
+#define NVGPU_SUBMIT_RING_TOTAL_SIZE (NVGPU_SUBMIT_RING_HDR_BYTES + NVGPU_SUBMIT_RING_DATA_SIZE)
+
+typedef struct NVGPUSubmitRingHdr {
+    /* Cache line 0 (0..63): Producer-written */
+    uint32_t magic;
+    uint32_t data_size;
+    uint32_t write_pos;
+    uint32_t producer_waiting;
+    uint8_t  _pad0[48];
+
+    /* Cache line 1 (64..127): Consumer-written */
+    uint32_t read_pos;
+    uint32_t consumer_sleeping;
+    uint32_t consumer_closed;
+    uint32_t _pad1;
+    uint64_t total_submits;
+    uint64_t wake_syscalls;
+    uint8_t  _pad2[32];
+} NVGPUSubmitRingHdr;
+_Static_assert(sizeof(NVGPUSubmitRingHdr) == 128U, "submit ring header must be 2 cache lines");
+
+typedef struct NVGPUSubmitRingRec {
+    uint32_t rec_bytes;    /* Total 8-byte aligned bytes in ring (including header) */
+    uint32_t chan_id;      /* 0 = wrap-to-zero skip pad, >0 = channel submit */
+    uint32_t wait_count;
+    uint32_t exec_count;
+    uint32_t signal_count;
+    uint32_t pad;
+} NVGPUSubmitRingRec;
+_Static_assert(sizeof(NVGPUSubmitRingRec) == 24U, "submit ring record header must be 8-byte aligned");
+
+typedef struct NVGPUBrokerSubmitRingResp {
+    uint32_t total_size;
+    uint32_t hdr_size;
+    uint32_t data_size;
+    uint32_t pad;
+} NVGPUBrokerSubmitRingResp;
 
 /* Token written into a tiny unlinked shm FD for cross-process VK_KHR_external_memory_fd */
 typedef struct NVGPUExtMemToken {

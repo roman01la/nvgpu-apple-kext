@@ -49,6 +49,7 @@ int nvgpu_vk_broker_va_alloc(NVGPUContext *ctx, uint64_t size, uint64_t align,
                               uint64_t fixed_va, bool sparse, uint64_t *out_va);
 void nvgpu_vk_broker_reap_exports(NVGPUContext *ctx);
 void nvgpu_vk_broker_release_export(NVGPUContext *ctx, uint64_t export_id);
+void nvgpu_vk_diag_log_line(NVGPUContext *ctx);
 
 /* Teardown hooks called by nvgpu_ctx_destroy() in strict DART-safe 3-phase order */
 void nvgpu_vk_teardown_phase1_rm(NVGPUContext *ctx, bool channels_clean);

@@ -59,7 +59,7 @@ public:
     IOReturn quiesceDevice(bool forceReset);
 
     void clientDidOpen(NVGPUUserClient *client);
-    void clientDidClose(NVGPUUserClient *client, bool dirtyClose);
+    void clientDidClose(NVGPUUserClient *client, bool hasActiveDMA, bool clientDied);
 
     void registerNotificationClient(NVGPUUserClient *client);
     void unregisterNotificationClient(NVGPUUserClient *client);

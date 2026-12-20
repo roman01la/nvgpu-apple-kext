@@ -118,8 +118,13 @@ typedef struct ExportedMemEntry {
     uint32_t refcount;
 } ExportedMemEntry;
 
+#define NVGPU_VK_BAR1_SUBBLOCK_BYTES (64ULL * 1024ULL) /* 32 x 64 KB blocks per 2 MB BAR1 slot */
+
 typedef struct Bar1Slot {
     bool     in_use;
+    bool     is_subpool;
+    uint32_t sub_bitmap;       /* bit b = 1 => 64 KB block b is allocated */
+    uint8_t  sub_blocks[32];   /* starting block b => contiguous 64 KB block count */
     uint64_t vram_pa;
     uint64_t size;
     uint32_t num_slots;
@@ -198,7 +203,36 @@ struct NVGPUVkState {
 
     /* Direct NV_DISPLAY (VK_KHR_display) engine handle */
     NVGPUDisplay    *disp;
+
+    /* Opt-in diagnostic counters (NVGPU_DIAG_METRO=1) & selective GART L2 caching */
+    _Atomic bool     has_cached_gart;
+    _Atomic uint64_t gart_bind_cached;
+    _Atomic uint64_t gart_bind_coh;
+    _Atomic uint64_t bar1_alloc_ok;
+    _Atomic uint64_t bar1_alloc_fail;
+    _Atomic uint32_t bar1_cur_slots;
+    _Atomic uint32_t bar1_peak_slots;
+    _Atomic uint64_t gart_alloc_cnt;
+    _Atomic uint64_t gart_alloc_bytes;
+    _Atomic uint64_t vram_alloc_cnt;
+    _Atomic uint64_t vram_alloc_bytes;
 };
+
+/* NVGPU_GART_CACHED:
+ *   0 = force ALL GART uncached (PCF=0x19) kill-switch
+ *   1 = selective caching (default when unset): honor per-binding gart_cached
+ *   2 = debug force-all cached (PCF=0x18) */
+static inline int vk_gart_cached_mode(void) {
+    static int s_mode = -1;
+    if (s_mode < 0) {
+        const char *v = getenv("NVGPU_GART_CACHED");
+        if (!v || v[0] == '\0' || v[0] == '1') s_mode = 1;
+        else if (v[0] == '0') s_mode = 0;
+        else if (v[0] == '2') s_mode = 2;
+        else s_mode = 1;
+    }
+    return s_mode;
+}
 
 /* =========================================================================
  * Helpers
@@ -1227,6 +1261,10 @@ int nvgpu_vk_alloc_vram(NVGPUContext *ctx, uint64_t size, uint64_t align, uint64
     pthread_mutex_lock(&st->rm_lock);
     int rc = nvgpu_vram_alloc_phys(nvgpu_ctx_get_rm(ctx), size, align, out_phys);
     pthread_mutex_unlock(&st->rm_lock);
+    if (rc == 0) {
+        atomic_fetch_add_explicit(&st->vram_alloc_cnt, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&st->vram_alloc_bytes, size, memory_order_relaxed);
+    }
     return rc;
 }
 
@@ -1273,6 +1311,8 @@ int nvgpu_vk_alloc_gart(NVGPUContext *ctx, uint64_t size, uint64_t align,
     pthread_mutex_unlock(&st->gart_lock);
 
     if (!ok || !cpu) return -1;
+    atomic_fetch_add_explicit(&st->gart_alloc_cnt, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&st->gart_alloc_bytes, sz, memory_order_relaxed);
     /* Note: Fresh slabs are zeroed once on creation; skip redundant memset on reused staging ranges. */
     *out_iova = iova;
     if (out_cpu_ptr) *out_cpu_ptr = cpu;
@@ -1377,10 +1417,12 @@ void nvgpu_vk_va_free(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size) {
     pthread_mutex_unlock(&st->rm_lock);
 }
 
-int nvgpu_vk_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
-                     uint64_t size, bool is_gart, uint8_t pte_kind, bool invalidate_tlb) {
+int nvgpu_vk_va_bind_ex(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                        uint64_t size, bool is_gart, bool gart_cached,
+                        uint8_t pte_kind, bool invalidate_tlb) {
     if (nvgpu_vk_is_remote_ptr(ctx)) {
-        return nvgpu_vk_remote_va_bind(ctx, gpu_va, phys_or_iova, size, is_gart, pte_kind, invalidate_tlb);
+        return nvgpu_vk_remote_va_bind_ex(ctx, gpu_va, phys_or_iova, size,
+                                          is_gart, gart_cached, pte_kind, invalidate_tlb);
     }
     NVGPUVkState *st = vk_ensure_state(ctx);
     if (!st || size == 0) return -1;
@@ -1395,13 +1437,19 @@ int nvgpu_vk_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
         const NVGPUDMABuffer *dma = found ? &st->slabs[slab_idx].dma : NULL;
         pthread_mutex_unlock(&st->gart_lock);
 
+        const int mode = vk_gart_cached_mode();
+        const bool use_cached = (mode == 2) || (mode == 1 && gart_cached);
+        const uint32_t gart_ap = use_cached
+                                 ? NVGPU_MMU_APERTURE_SYSMEM_CACHED
+                                 : NVGPU_MMU_APERTURE_SYSMEM_COH;
+        if (use_cached) {
+            atomic_store_explicit(&st->has_cached_gart, true, memory_order_release);
+            atomic_fetch_add_explicit(&st->gart_bind_cached, 1, memory_order_relaxed);
+        } else {
+            atomic_fetch_add_explicit(&st->gart_bind_coh, 1, memory_order_relaxed);
+        }
+
         pthread_mutex_lock(&st->rm_lock);
-        /* CPU writes to mapped Vulkan memory are coherent on this backend.
-         * PBDMA can prefetch a recycled command stream before an in-stream
-         * invalidate executes. Use the same uncached system aperture as the
-         * FIFO and timelines, including for every scatter/gather segment.
-         */
-        const uint32_t gart_ap = NVGPU_MMU_APERTURE_SYSMEM_COH;
         int rc = (found && dma)
                  ? vk_map_dma_to_mmu(rm, gpu_va, dma, slab_off, size, gart_ap, pte_kind, invalidate_tlb)
                  : nvgpu_mmu_map_ex(rm, gpu_va, phys_or_iova, size, gart_ap, pte_kind, invalidate_tlb);
@@ -1413,6 +1461,12 @@ int nvgpu_vk_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
     int rc = nvgpu_mmu_map_ex(rm, gpu_va, phys_or_iova, size, NVGPU_MMU_APERTURE_VIDMEM, pte_kind, invalidate_tlb);
     pthread_mutex_unlock(&st->rm_lock);
     return rc;
+}
+
+int nvgpu_vk_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                     uint64_t size, bool is_gart, uint8_t pte_kind, bool invalidate_tlb) {
+    return nvgpu_vk_va_bind_ex(ctx, gpu_va, phys_or_iova, size,
+                               is_gart, false, pte_kind, invalidate_tlb);
 }
 
 int nvgpu_vk_va_unbind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size,
@@ -1885,10 +1939,32 @@ int nvgpu_vk_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
         }
     }
 
-    /* 2. GART is uncached. Do not race other channels with global L2
-     * maintenance on every submission. Keep WFI on completion releases. */
+    /* 2. When any GART mapping is L2-cached (PCF=0x18), invalidate clean GPU L2
+     * sysmem lines (0x0E) before exec so CPU writes are visible, and flush dirty
+     * L2 lines (WFI + 0x10) on ALL signaling channels (including GR0 and chan_sync)
+     * so GPU writes are visible in host RAM before semaphore release. */
+    const bool need_l2_coh = atomic_load_explicit(&st->has_cached_gart, memory_order_acquire);
+    if (rc == 0 && need_l2_coh && exec_count > 0 && execs) {
+        uint32_t inv_pb[5] = {
+            vk_pb_hdr_incr(0, 0x0028U /* NVC86F_MEM_OP_A */, 4),
+            0U, 0U, 0U,
+            (0x0EU << 27) /* OPERATION_L2_SYSMEM_INVALIDATE (clean lines only) */
+        };
+        rc = nvgpu_channel_push_words(rm, hwch, inv_pb, 5, false);
+    }
     if (rc == 0 && exec_count > 0 && execs)
         rc = nvgpu_channel_push_gpfifo(rm, hwch, execs, exec_count, false);
+
+    if (rc == 0 && need_l2_coh && signal_count > 0) {
+        uint32_t fl_pb[7] = {
+            vk_pb_hdr_incr(0, 0x0078U /* NVC86F_WFI */, 1),
+            0U,
+            vk_pb_hdr_incr(0, 0x0028U /* NVC86F_MEM_OP_A */, 4),
+            0U, 0U, 0U,
+            (0x10U << 27) /* OPERATION_L2_FLUSH_DIRTY */
+        };
+        rc = nvgpu_channel_push_words(rm, hwch, fl_pb, 7, false);
+    }
 
     if (!rc && timing) rc = profile_marker(rm, chan, true);
 
@@ -2403,6 +2479,21 @@ static bool bar1_init_locked(NVGPUVkState *st) {
     return st->bar1_ready;
 }
 
+static void bar1_publish_used_locked(NVGPUVkState *st) {
+    if (!st || !st->sem_pool_cpu) return;
+    uint32_t blocks64k = 0;
+    for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
+        if (!st->bar1_slots[i].in_use) continue;
+        if (st->bar1_slots[i].is_subpool) {
+            blocks64k += (uint32_t)__builtin_popcount(st->bar1_slots[i].sub_bitmap);
+        } else if (st->bar1_slots[i].num_slots > 0) {
+            blocks64k += st->bar1_slots[i].num_slots * 32U;
+        }
+    }
+    uint32_t *slot = (uint32_t *)(st->sem_pool_cpu + NVGPU_VK_BAR1_USED_64K_OFFSET);
+    __atomic_store_n(slot, blocks64k, __ATOMIC_RELEASE);
+}
+
 int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
                            uint64_t *out_vram_pa, uint64_t *out_bar1_off, void **out_cpu_ptr) {
     if (!ctx || nvgpu_vk_is_remote_ptr(ctx) || !out_vram_pa || size == 0) return -1;
@@ -2411,12 +2502,106 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
     if (!st) return -1;
 
     const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
-    uint32_t nslots = (uint32_t)((size + page2m - 1ULL) / page2m);
-    if (nslots == 0 || nslots > NVGPU_VK_BAR1_SLOTS) return -1;
+    const uint64_t blk64k = NVGPU_VK_BAR1_SUBBLOCK_BYTES;
 
     pthread_mutex_lock(&st->bar1_lock);
     if (!bar1_init_locked(st)) {
         pthread_mutex_unlock(&st->bar1_lock);
+        atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
+        return -1;
+    }
+
+    /* Fast sub-2 MB BAR1 slab sub-allocator (64 KB blocks, 32 blocks per 2 MB slot):
+     * Packs up to 2,816 small D3D12_HEAP_TYPE_UPLOAD / dynamic buffers inside 176 MB BAR1
+     * without burning a full 2 MB slot or flushing HubMMU TLB on every small allocation. */
+    if (size < page2m && align <= (1ULL << 20)) {
+        uint32_t nblk = (uint32_t)((size + blk64k - 1ULL) / blk64k);
+        if (nblk == 0U) nblk = 1U;
+        if (nblk < 32U) {
+            uint32_t align_blk = 1U;
+            if (align > blk64k) {
+                uint64_t ab = (align + blk64k - 1ULL) / blk64k;
+                while (align_blk < ab && align_blk < 16U) align_blk <<= 1;
+            }
+            /* 1. Try existing subpool slots first (zero PRAMIN/TLB/RM overhead!) */
+            for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
+                Bar1Slot *sl = &st->bar1_slots[i];
+                if (!sl->in_use || !sl->is_subpool) continue;
+                for (uint32_t b = 0; b + nblk <= 32U; b += align_blk) {
+                    uint32_t mask = ((1U << nblk) - 1U) << b;
+                    if ((sl->sub_bitmap & mask) == 0U) {
+                        sl->sub_bitmap |= mask;
+                        sl->sub_blocks[b] = (uint8_t)nblk;
+                        uint64_t off_in_slot = (uint64_t)b * blk64k;
+                        uint64_t bar1_off = (uint64_t)(NVGPU_VK_BAR1_BASE_SLOT + i) * page2m + off_in_slot;
+                        *out_vram_pa = sl->vram_pa + off_in_slot;
+                        if (out_bar1_off) *out_bar1_off = bar1_off;
+                        if (out_cpu_ptr)  *out_cpu_ptr  = (void *)(st->bar1_cpu + bar1_off);
+                        bar1_publish_used_locked(st);
+                        atomic_fetch_add_explicit(&st->bar1_alloc_ok, 1, memory_order_relaxed);
+                        pthread_mutex_unlock(&st->bar1_lock);
+                        return 0;
+                    }
+                }
+            }
+            /* 2. Carve a new 2 MB BAR1 slot as a subpool */
+            int slot_idx = -1;
+            for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
+                if (!st->bar1_slots[i].in_use) { slot_idx = (int)i; break; }
+            }
+            if (slot_idx < 0) {
+                pthread_mutex_unlock(&st->bar1_lock);
+                atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
+                return -1;
+            }
+            uint64_t vram_pa = 0;
+            NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+            NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
+            pthread_mutex_lock(&st->rm_lock);
+            int rc = nvgpu_vram_alloc_phys(rm, page2m, page2m, &vram_pa);
+            pthread_mutex_unlock(&st->rm_lock);
+            if (rc != 0) {
+                pthread_mutex_unlock(&st->bar1_lock);
+                atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
+                return -1;
+            }
+            uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + (uint32_t)slot_idx;
+            uint64_t dpde[2] = {
+                1ULL | (0x10ULL << 3) | (vram_pa & 0x000FFFFFFFFFF000ULL),
+                0ULL
+            };
+            nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, dpde, 16);
+            vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+            usleep(20);
+
+            Bar1Slot *sl = &st->bar1_slots[slot_idx];
+            memset(sl, 0, sizeof(*sl));
+            sl->in_use        = true;
+            sl->is_subpool    = true;
+            sl->sub_bitmap    = (1U << nblk) - 1U;
+            sl->sub_blocks[0] = (uint8_t)nblk;
+            sl->vram_pa       = vram_pa;
+            sl->size          = page2m;
+            sl->num_slots     = 1U;
+
+            uint64_t bar1_off = (uint64_t)hw_slot * page2m;
+            *out_vram_pa = vram_pa;
+            if (out_bar1_off) *out_bar1_off = bar1_off;
+            if (out_cpu_ptr)  *out_cpu_ptr  = (void *)(st->bar1_cpu + bar1_off);
+            uint32_t cur = atomic_fetch_add_explicit(&st->bar1_cur_slots, 1U, memory_order_relaxed) + 1U;
+            uint32_t peak = atomic_load_explicit(&st->bar1_peak_slots, memory_order_relaxed);
+            while (cur > peak && !atomic_compare_exchange_weak(&st->bar1_peak_slots, &peak, cur)) {}
+            bar1_publish_used_locked(st);
+            atomic_fetch_add_explicit(&st->bar1_alloc_ok, 1, memory_order_relaxed);
+            pthread_mutex_unlock(&st->bar1_lock);
+            return 0;
+        }
+    }
+
+    uint32_t nslots = (uint32_t)((size + page2m - 1ULL) / page2m);
+    if (nslots == 0 || nslots > NVGPU_VK_BAR1_SLOTS) {
+        pthread_mutex_unlock(&st->bar1_lock);
+        atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
         return -1;
     }
 
@@ -2430,6 +2615,7 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
     }
     if (start < 0) {
         pthread_mutex_unlock(&st->bar1_lock);
+        atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
         return -1;
     }
 
@@ -2444,6 +2630,7 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
     pthread_mutex_unlock(&st->rm_lock);
     if (rc != 0) {
         pthread_mutex_unlock(&st->bar1_lock);
+        atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
         return -1;
     }
 
@@ -2454,12 +2641,11 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
             0ULL
         };
         nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, dpde, 16);
-        st->bar1_slots[(uint32_t)start + k] = (Bar1Slot){
-            .in_use    = true,
-            .vram_pa   = (k == 0) ? vram_pa : 0ULL,
-            .size      = (k == 0) ? vram_sz : 0ULL,
-            .num_slots = (k == 0) ? nslots : 0U,
-        };
+        memset(&st->bar1_slots[(uint32_t)start + k], 0, sizeof(st->bar1_slots[0]));
+        st->bar1_slots[(uint32_t)start + k].in_use    = true;
+        st->bar1_slots[(uint32_t)start + k].vram_pa   = (k == 0) ? vram_pa : 0ULL;
+        st->bar1_slots[(uint32_t)start + k].size      = (k == 0) ? vram_sz : 0ULL;
+        st->bar1_slots[(uint32_t)start + k].num_slots = (k == 0) ? nslots : 0U;
     }
     vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
     usleep(20);
@@ -2468,6 +2654,11 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
     *out_vram_pa = vram_pa;
     if (out_bar1_off) *out_bar1_off = bar1_off;
     if (out_cpu_ptr)  *out_cpu_ptr  = (void *)(st->bar1_cpu + bar1_off);
+    uint32_t cur = atomic_fetch_add_explicit(&st->bar1_cur_slots, nslots, memory_order_relaxed) + nslots;
+    uint32_t peak = atomic_load_explicit(&st->bar1_peak_slots, memory_order_relaxed);
+    while (cur > peak && !atomic_compare_exchange_weak(&st->bar1_peak_slots, &peak, cur)) {}
+    bar1_publish_used_locked(st);
+    atomic_fetch_add_explicit(&st->bar1_alloc_ok, 1, memory_order_relaxed);
     pthread_mutex_unlock(&st->bar1_lock);
     return 0;
 }
@@ -2487,16 +2678,48 @@ void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
         nvgpu_vk_remote_free_bar1(ctx, vram_pa, size);
         return;
     }
-    (void)size;
     NVGPUVkState *st = vk_ensure_state(ctx);
     if (!st || !st->bar1_ready) return;
 
     if (defer_export_free(st, vram_pa, size, false, true)) return;
+    const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
+    const uint64_t blk64k = NVGPU_VK_BAR1_SUBBLOCK_BYTES;
+
     pthread_mutex_lock(&st->bar1_lock);
     for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
-        if (st->bar1_slots[i].in_use && st->bar1_slots[i].vram_pa == vram_pa && st->bar1_slots[i].num_slots > 0) {
-            uint32_t nslots = st->bar1_slots[i].num_slots;
-            uint64_t vram_sz = st->bar1_slots[i].size;
+        Bar1Slot *sl = &st->bar1_slots[i];
+        if (!sl->in_use || sl->num_slots == 0) continue;
+
+        if (sl->is_subpool && vram_pa >= sl->vram_pa && vram_pa < sl->vram_pa + page2m) {
+            uint64_t off = vram_pa - sl->vram_pa;
+            if ((off % blk64k) == 0ULL) {
+                uint32_t b = (uint32_t)(off / blk64k);
+                uint32_t nblk = sl->sub_blocks[b];
+                if (nblk > 0U && b + nblk <= 32U) {
+                    uint32_t mask = (nblk == 32U) ? 0xFFFFFFFFU : (((1U << nblk) - 1U) << b);
+                    sl->sub_bitmap &= ~mask;
+                    sl->sub_blocks[b] = 0;
+                    if (sl->sub_bitmap == 0U) {
+                        uint64_t base_pa = sl->vram_pa;
+                        uint64_t zero_dpde[2] = { 0ULL, 0ULL };
+                        uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + i;
+                        nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, zero_dpde, 16);
+                        memset(sl, 0, sizeof(*sl));
+                        vk_bar0_wr32(nvgpu_ctx_get_gsp(ctx), 0xB830B0U, 0x80000043U);
+                        atomic_fetch_sub_explicit(&st->bar1_cur_slots, 1U, memory_order_relaxed);
+                        pthread_mutex_lock(&st->rm_lock);
+                        nvgpu_vram_free_phys(nvgpu_ctx_get_rm(ctx), base_pa, page2m);
+                        pthread_mutex_unlock(&st->rm_lock);
+                    }
+                    bar1_publish_used_locked(st);
+                }
+            }
+            break;
+        }
+
+        if (!sl->is_subpool && sl->vram_pa == vram_pa) {
+            uint32_t nslots = sl->num_slots;
+            uint64_t vram_sz = sl->size;
             uint64_t zero_dpde[2] = { 0ULL, 0ULL };
             for (uint32_t k = 0; k < nslots; k++) {
                 uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + i + k;
@@ -2504,6 +2727,8 @@ void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
                 memset(&st->bar1_slots[i + k], 0, sizeof(st->bar1_slots[i + k]));
             }
             vk_bar0_wr32(nvgpu_ctx_get_gsp(ctx), 0xB830B0U, 0x80000043U);
+            atomic_fetch_sub_explicit(&st->bar1_cur_slots, nslots, memory_order_relaxed);
+            bar1_publish_used_locked(st);
             pthread_mutex_lock(&st->rm_lock);
             nvgpu_vram_free_phys(nvgpu_ctx_get_rm(ctx), vram_pa, vram_sz);
             pthread_mutex_unlock(&st->rm_lock);
@@ -2511,6 +2736,23 @@ void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
         }
     }
     pthread_mutex_unlock(&st->bar1_lock);
+}
+
+uint64_t nvgpu_vk_get_bar1_used_active(void) {
+    uint64_t rv = nvgpu_vk_remote_get_bar1_used_active();
+    if (rv != UINT64_MAX) return rv;
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    NVGPUContext *ctx = g_vk_singleton_ctx;
+    uint64_t used = 0ULL;
+    if (ctx) {
+        NVGPUVkState *st = *nvgpu_ctx_vk_state_slot(ctx);
+        if (st && st->sem_pool_cpu) {
+            const uint32_t *slot = (const uint32_t *)(st->sem_pool_cpu + NVGPU_VK_BAR1_USED_64K_OFFSET);
+            used = (uint64_t)__atomic_load_n(slot, __ATOMIC_ACQUIRE) << 16;
+        }
+    }
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+    return used;
 }
 
 /* =========================================================================
@@ -2630,4 +2872,71 @@ int nvgpu_vk_disp_set_hdr10_metadata(NVGPUContext *ctx, const NVGPUDisplayHdr10M
     int rc = nvgpu_disp_set_hdr10_metadata(st->disp, meta);
     pthread_mutex_unlock(&st->rm_lock);
     return rc;
+}
+
+void nvgpu_vk_diag_log_line(NVGPUContext *ctx) {
+    if (!ctx || nvgpu_vk_is_remote_ptr(ctx)) return;
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return;
+
+    struct {
+        uint32_t pexCounterMask;
+        uint32_t pexCounters[7];
+    } pex;
+    memset(&pex, 0, sizeof(pex));
+    pex.pexCounterMask = 0x3U; /* TX_BYTES | RX_BYTES */
+    uint32_t rm_st = 0;
+    uint64_t p2m = 0, p4k = 0;
+    NVGPUVramStats vs = {0};
+
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    pthread_mutex_lock(&st->rm_lock);
+    int prc = nvgpu_rm_ctrl(rm, rm->h_subdevice, 0x20801819U /* GET_PEX_UTIL_COUNTERS */,
+                            &pex, sizeof(pex), &rm_st);
+    nvgpu_mmu_get_page_stats(rm, &p2m, &p4k);
+    (void)nvgpu_vram_get_stats(ctx, &vs);
+    pthread_mutex_unlock(&st->rm_lock);
+
+    static bool s_have_prev = false;
+    static uint32_t s_prev_tx = 0, s_prev_rx = 0;
+    static uint64_t s_prev_ns = 0;
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint32_t dtx = (s_have_prev && prc == 0) ? (pex.pexCounters[0] - s_prev_tx) : 0U;
+    uint32_t drx = (s_have_prev && prc == 0) ? (pex.pexCounters[1] - s_prev_rx) : 0U;
+    double dt_s = (s_have_prev && now_ns > s_prev_ns) ? ((double)(now_ns - s_prev_ns) / 1e9) : 0.0;
+    if (prc == 0) { s_prev_tx = pex.pexCounters[0]; s_prev_rx = pex.pexCounters[1]; s_prev_ns = now_ns; s_have_prev = true; }
+
+    ProfileSample ps;
+    memset(&ps, 0, sizeof(ps));
+    nvgpu_ctx_profile_sample(ctx, &ps);
+
+    uint64_t gart_used = st->sem_pool_cpu
+        ? __atomic_load_n((uint64_t *)(st->sem_pool_cpu + NVGPU_VK_GART_USED_OFFSET), __ATOMIC_ACQUIRE)
+        : 0ULL;
+    const int gmode = vk_gart_cached_mode();
+    fprintf(stderr,
+            "[diag] mode=%s dt=%.2f gpc_mhz=%.1f mclk_mhz=%.1f gpu%%=%d fb%%=%d "
+            "pex_rc=%d(0x%x) pex_dtx=%u pex_drx=%u "
+            "vram_used_mb=%.1f gart_used_mb=%.1f gart_allocs=%llu(%.1fMB) gart_binds=cached:%llu/coh:%llu vram_allocs=%llu(%.1fMB) "
+            "bar1_slots=%u/peak=%u/ok=%llu/fail=%llu mmu_2m=%llu mmu_4k=%llu\n",
+            gmode == 0 ? "COH" : (gmode == 2 ? "ALL" : "SEL"), dt_s,
+            ps.graphics_khz > 0 ? ps.graphics_khz / 1000.0 : -1.0,
+            ps.memory_khz > 0 ? ps.memory_khz / 1000.0 : -1.0,
+            ps.gpu_pct, ps.fb_pct,
+            prc, rm_st, dtx, drx,
+            vs.used_bytes / (1024.0 * 1024.0),
+            gart_used / (1024.0 * 1024.0),
+            (unsigned long long)atomic_load(&st->gart_alloc_cnt),
+            atomic_load(&st->gart_alloc_bytes) / (1024.0 * 1024.0),
+            (unsigned long long)atomic_load(&st->gart_bind_cached),
+            (unsigned long long)atomic_load(&st->gart_bind_coh),
+            (unsigned long long)atomic_load(&st->vram_alloc_cnt),
+            atomic_load(&st->vram_alloc_bytes) / (1024.0 * 1024.0),
+            atomic_load(&st->bar1_cur_slots),
+            atomic_load(&st->bar1_peak_slots),
+            (unsigned long long)atomic_load(&st->bar1_alloc_ok),
+            (unsigned long long)atomic_load(&st->bar1_alloc_fail),
+            (unsigned long long)p2m,
+            (unsigned long long)p4k);
+    fflush(stderr);
 }

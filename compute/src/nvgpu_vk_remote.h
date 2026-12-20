@@ -34,6 +34,7 @@ uint64_t nvgpu_vk_remote_get_vram_used_active(void);
 uint64_t nvgpu_vk_remote_get_gart_used_active(void);
 uint64_t nvgpu_vk_remote_get_gart_available_active(void);
 uint64_t nvgpu_vk_remote_get_gart_budget_active(void);
+uint64_t nvgpu_vk_remote_get_bar1_used_active(void);
 uint64_t nvgpu_vk_remote_get_gpu_timestamp(NVGPUContext *ctx);
 uint64_t nvgpu_vk_remote_get_irq_count(NVGPUContext *ctx);
 
@@ -48,6 +49,9 @@ int  nvgpu_vk_remote_va_alloc(NVGPUContext *ctx, uint64_t size, uint64_t align,
 void nvgpu_vk_remote_va_free(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size);
 int  nvgpu_vk_remote_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
                              uint64_t size, bool is_gart, uint8_t pte_kind, bool invalidate_tlb);
+int  nvgpu_vk_remote_va_bind_ex(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                                uint64_t size, bool is_gart, bool gart_cached,
+                                uint8_t pte_kind, bool invalidate_tlb);
 int  nvgpu_vk_remote_va_unbind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size,
                                bool sparse, bool invalidate_tlb);
 int  nvgpu_vk_remote_tlb_invalidate(NVGPUContext *ctx);

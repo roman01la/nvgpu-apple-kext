@@ -29,10 +29,19 @@ static int fake_channel(NVGPUContext *ctx, uint32_t mask, NVGPUVkChannel **ch) {
     *ch = (NVGPUVkChannel *)(uintptr_t)1;
     return 0;
 }
+static _Atomic bool allow_submit;
+static _Atomic uint32_t ok_submit_count;
+static _Atomic uint64_t ok_submit_last_exec_addr;
 static int fail_submit(NVGPUContext *ctx, NVGPUVkChannel *ch,
                        const NVGPUVkSemOp *waits, uint32_t nw,
                        const NVGPUGpfifoEntry *execs, uint32_t ne,
                        const NVGPUVkSemOp *signals, uint32_t ns) {
+    if (allow_submit) {
+        if (ne > 0 && execs)
+            ok_submit_last_exec_addr = execs[ne - 1].addr;
+        ++ok_submit_count;
+        return 0;
+    }
     return -1;
 }
 
@@ -64,6 +73,7 @@ static void start_peer(Peer *p, unsigned id) {
     cs->client_id = id;
     cs->va_slot = -1;
     p->client.sock = s[0];
+    p->client.ring_fd = -1;
     assert(pthread_mutex_init(&p->client.rpc_lock, NULL) == 0);
     assert(active_client_register(cs->sock));
     assert(pthread_create(&p->thread, NULL, client_thread_main, cs) == 0);
@@ -72,6 +82,12 @@ static void start_peer(Peer *p, unsigned id) {
 static void stop_peer(Peer *p) {
     close(p->client.sock);
     assert(pthread_join(p->thread, NULL) == 0);
+    if (p->client.ring_cpu)
+        assert(munmap(p->client.ring_cpu, p->client.ring_size) == 0);
+    if (p->client.ring_fd >= 0)
+        close(p->client.ring_fd);
+    if (p->client.submit_ring_lock_init)
+        assert(pthread_mutex_destroy(&p->client.submit_ring_lock) == 0);
     if (p->client.sem_cpu)
         assert(munmap(p->client.sem_cpu, p->client.sem_size) == 0);
     assert(pthread_mutex_destroy(&p->client.rpc_lock) == 0);
@@ -196,6 +212,47 @@ static void check_slab_mapping(void) {
     pthread_mutex_destroy(&r.slab_lock);
 }
 
+static void check_submit_ring(void) {
+    Peer p = {0};
+    start_peer(&p, 200);
+    lease(&p, 0);
+    NVGPUContext *ctx = (NVGPUContext *)&p.client;
+    assert(remote_setup_submit_ring(&p.client) == 0);
+    assert(p.client.ring_cpu != NULL);
+
+    NVGPUVkChannel *ch = NULL;
+    assert(nvgpu_vk_remote_chan_create(ctx, 1, &ch) == 0 && ch);
+
+    /* Burst 4000 submits (~480 KB > 256 KB ring) to exercise wrap-around + skip pad + FIFO drain */
+    allow_submit = true;
+    ok_submit_count = 0;
+    ok_submit_last_exec_addr = 0;
+    for (uint32_t i = 0; i < 4000; i++) {
+        NVGPUVkSemOp w = { .sem_id = 1, .value = i };
+        NVGPUGpfifoEntry e[2] = {
+            { .addr = 0x100000ULL + (uint64_t)i * 64ULL, .size_bytes = 64, .no_prefetch = false },
+            { .addr = 0x200000ULL + (uint64_t)i * 64ULL, .size_bytes = 64, .no_prefetch = true },
+        };
+        NVGPUVkSemOp s = { .sem_id = 2, .value = i + 1 };
+        assert(nvgpu_vk_remote_chan_submit(ctx, ch, &w, 1, e, 2, &s, 1) == 0);
+    }
+    /* PING acts as strict FIFO drain barrier behind all 4000 ring submits */
+    assert(ping(&p.client) == 0);
+    assert(ok_submit_count == 4000);
+    assert(ok_submit_last_exec_addr == 0x200000ULL + 3999ULL * 64ULL);
+    NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)p.client.ring_cpu;
+    assert(__atomic_load_n(&hdr->total_submits, __ATOMIC_ACQUIRE) == 4000ULL);
+
+    /* Now force submit failure through the ring and verify sticky error propagation */
+    allow_submit = false;
+    assert(nvgpu_vk_remote_chan_submit(ctx, ch, NULL, 0, NULL, 0, NULL, 0) == 0);
+    assert(ping(&p.client) == 0);
+    assert(*p.client.submit_error == EIO);
+    assert(nvgpu_vk_remote_chan_submit(ctx, ch, NULL, 0, NULL, 0, NULL, 0) == -1);
+    nvgpu_vk_remote_chan_destroy(ctx, ch);
+    stop_peer(&p);
+}
+
 static void check_submission(Peer *p, bool sync) {
     NVGPUContext *ctx = (NVGPUContext *)&p->client;
     NVGPUVkChannel *ch = NULL;
@@ -292,6 +349,7 @@ int main(void) {
     check_exports();
     check_protocol();
     check_slab_mapping();
+    check_submit_ring();
 
     Peer peers[NVGPU_BROKER_VA_SLOTS + 1] = {0};
     for (unsigned i = 0; i < NVGPU_BROKER_VA_SLOTS; i++) {

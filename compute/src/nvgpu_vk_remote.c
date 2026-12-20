@@ -71,6 +71,13 @@ struct NVGPUVkRemoteCtx {
     size_t            bar1_size;
     uint32_t          bar1_active_allocs;
     uint64_t          bar1_flush_off;
+
+    /* Lock-free shared-memory submit ring (zero AF_UNIX syscalls on hot vkQueueSubmit) */
+    pthread_mutex_t   submit_ring_lock;
+    bool              submit_ring_lock_init;
+    int               ring_fd;
+    uint8_t          *ring_cpu;
+    size_t            ring_size;
 };
 
 static pthread_mutex_t   g_rem_singleton_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -239,6 +246,9 @@ static void remote_destroy_now(NVGPUVkRemoteCtx *r) {
         r->bar1_mapped = false;
         r->bar1_cpu = NULL;
     }
+    if (r->ring_cpu && r->ring_size) munmap(r->ring_cpu, r->ring_size);
+    if (r->ring_fd >= 0) close(r->ring_fd);
+    if (r->submit_ring_lock_init) pthread_mutex_destroy(&r->submit_ring_lock);
     if (r->sem_cpu && r->sem_size) munmap(r->sem_cpu, (size_t)r->sem_size);
     if (r->sem_fd >= 0) close(r->sem_fd);
     if (r->sock >= 0) close(r->sock);
@@ -247,11 +257,56 @@ static void remote_destroy_now(NVGPUVkRemoteCtx *r) {
     free(r);
 }
 
-/* A remote BAR map opens an auxiliary IOKit client. Its death can
- * reset the shared GPU. Keep that failure domain explicitly opt-in. */
+static bool remote_submit_ring_enabled(void) {
+    const char *env = getenv("NVGPU_NO_SUBMIT_RING");
+    return !(env && env[0] != '\0' && env[0] != '0');
+}
+
+static int remote_setup_submit_ring(NVGPUVkRemoteCtx *r) {
+    if (!r || r->ring_cpu) return 0;
+    if (!r->submit_ring_lock_init) {
+        if (pthread_mutex_init(&r->submit_ring_lock, NULL) != 0)
+            return -ENOMEM;
+        r->submit_ring_lock_init = true;
+    }
+    NVGPUBrokerSubmitRingResp resp;
+    memset(&resp, 0, sizeof(resp));
+    int rfd = -1;
+    int rc = remote_rpc(r, NVGPU_BOP_SUBMIT_RING_SETUP, NULL, 0, -1,
+                        &resp, sizeof(resp), NULL, &rfd);
+    if (rc != 0 || rfd < 0 ||
+        resp.total_size != NVGPU_SUBMIT_RING_TOTAL_SIZE ||
+        resp.hdr_size != NVGPU_SUBMIT_RING_HDR_BYTES ||
+        resp.data_size != NVGPU_SUBMIT_RING_DATA_SIZE) {
+        if (rfd >= 0) close(rfd);
+        return rc ? rc : -EPROTO;
+    }
+    void *map = mmap(NULL, resp.total_size, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0);
+    if (map == MAP_FAILED) {
+        close(rfd);
+        return -errno;
+    }
+    NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)map;
+    if (hdr->magic != NVGPU_SUBMIT_RING_MAGIC || hdr->data_size != NVGPU_SUBMIT_RING_DATA_SIZE) {
+        munmap(map, resp.total_size);
+        close(rfd);
+        return -EPROTO;
+    }
+    r->ring_fd   = rfd;
+    r->ring_cpu  = (uint8_t *)map;
+    r->ring_size = resp.total_size;
+    return 0;
+}
+
+/* Remote WC BAR1 mapping (DEVICE_LOCAL | HOST_VISIBLE) is enabled by default so
+ * DX12/DX11 upload buffers (D3D12_HEAP_TYPE_UPLOAD / D3D11_USAGE_DYNAMIC) stay in
+ * GDDR7 VRAM instead of crossing USB4 GART. Set NVGPU_REMOTE_BAR1=0 or NVGPU_NO_BAR1=1
+ * to disable. */
 static bool remote_bar1_enabled(void) {
+    const char *nb = getenv("NVGPU_NO_BAR1");
+    if (nb && nb[0] != '\0' && nb[0] != '0') return false;
     const char *opt = getenv("NVGPU_REMOTE_BAR1");
-    return opt && strcmp(opt, "1") == 0;
+    return !(opt && opt[0] == '0' && opt[1] == '\0');
 }
 
 int nvgpu_vk_remote_probe(NVGPUVkDeviceInfo *out_info) {
@@ -296,11 +351,14 @@ int nvgpu_vk_remote_open(NVGPUContext **out_ctx) {
         pthread_mutex_unlock(&g_rem_singleton_lock);
         return -1;
     }
-    r->magic  = NVGPU_VK_REMOTE_MAGIC;
-    r->sock   = s;
-    r->sem_fd = -1;
+    r->magic   = NVGPU_VK_REMOTE_MAGIC;
+    r->sock    = s;
+    r->sem_fd  = -1;
+    r->ring_fd = -1;
     pthread_mutex_init(&r->rpc_lock, NULL);
     pthread_mutex_init(&r->slab_lock, NULL);
+    if (pthread_mutex_init(&r->submit_ring_lock, NULL) == 0)
+        r->submit_ring_lock_init = true;
 
     NVGPUBrokerHelloResp hr;
     int sem_fd = -1;
@@ -333,12 +391,17 @@ int nvgpu_vk_remote_open(NVGPUContext **out_ctx) {
     r->submit_error = (uint16_t *)(r->sem_cpu + NVGPU_VK_SUBMIT_ERROR_OFFSET(slot));
     r->sync_submit = getenv("NVGPU_SYNC_SUBMIT") != NULL;
 
+    if (!r->sync_submit && (hr.caps & NVGPU_BROKER_CAP_SUBMIT_RING) && remote_submit_ring_enabled()) {
+        (void)remote_setup_submit_ring(r);
+    }
+
     g_rem_singleton = r;
     g_rem_refs      = 1;
     pthread_mutex_unlock(&g_rem_singleton_lock);
 
-    fprintf(stderr, "[vk-broker-client] Connected to %s (zero-copy shm sem_pool=%llu KB, pid=%d)\n",
-           broker_sock_path(), (unsigned long long)(r->sem_size >> 10), (int)getpid());
+    fprintf(stderr, "[vk-broker-client] Connected to %s (zero-copy shm sem_pool=%llu KB, submit_ring=%u KB, pid=%d)\n",
+           broker_sock_path(), (unsigned long long)(r->sem_size >> 10),
+           r->ring_cpu ? (unsigned)(NVGPU_SUBMIT_RING_DATA_SIZE >> 10) : 0U, (int)getpid());
     *out_ctx = (NVGPUContext *)r;
     return 0;
 }
@@ -422,6 +485,19 @@ uint64_t nvgpu_vk_remote_get_gart_available_active(void) {
 
 uint64_t nvgpu_vk_remote_get_gart_budget_active(void) {
     return remote_gart_value(NVGPU_VK_GART_BUDGET_OFFSET, 0ULL);
+}
+
+uint64_t nvgpu_vk_remote_get_bar1_used_active(void) {
+    pthread_mutex_lock(&g_rem_singleton_lock);
+    NVGPUVkRemoteCtx *r = g_rem_singleton;
+    if (r && r->sem_cpu && r->sem_size >= NVGPU_VK_BAR1_USED_64K_OFFSET + sizeof(uint32_t)) {
+        uint32_t blocks64k = __atomic_load_n(
+            (const uint32_t *)(r->sem_cpu + NVGPU_VK_BAR1_USED_64K_OFFSET), __ATOMIC_ACQUIRE);
+        pthread_mutex_unlock(&g_rem_singleton_lock);
+        return (uint64_t)blocks64k << 16;
+    }
+    pthread_mutex_unlock(&g_rem_singleton_lock);
+    return UINT64_MAX;
 }
 
 uint64_t nvgpu_vk_remote_get_gpu_timestamp(NVGPUContext *ctx) {
@@ -516,8 +592,9 @@ void nvgpu_vk_remote_va_free(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size) 
     remote_rpc(r, NVGPU_BOP_VA_FREE, &req, sizeof(req), -1, NULL, 0, NULL, NULL);
 }
 
-int nvgpu_vk_remote_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
-                            uint64_t size, bool is_gart, uint8_t pte_kind, bool invalidate_tlb) {
+int nvgpu_vk_remote_va_bind_ex(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                               uint64_t size, bool is_gart, bool gart_cached,
+                               uint8_t pte_kind, bool invalidate_tlb) {
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
     NVGPUBrokerVaBindReq req = {
         .gpu_va         = gpu_va,
@@ -526,8 +603,15 @@ int nvgpu_vk_remote_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or
         .is_gart        = is_gart ? 1U : 0U,
         .pte_kind       = pte_kind,
         .invalidate_tlb = invalidate_tlb ? 1U : 0U,
+        .gart_cached    = gart_cached ? 1U : 0U,
     };
     return remote_rpc(r, NVGPU_BOP_VA_BIND, &req, sizeof(req), -1, NULL, 0, NULL, NULL) == 0 ? 0 : -1;
+}
+
+int nvgpu_vk_remote_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                            uint64_t size, bool is_gart, uint8_t pte_kind, bool invalidate_tlb) {
+    return nvgpu_vk_remote_va_bind_ex(ctx, gpu_va, phys_or_iova, size,
+                                      is_gart, false, pte_kind, invalidate_tlb);
 }
 
 int nvgpu_vk_remote_va_unbind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size,
@@ -681,6 +765,121 @@ void nvgpu_vk_remote_chan_destroy(NVGPUContext *ctx, NVGPUVkChannel *chan) {
     remote_rpc(r, NVGPU_BOP_CHAN_DESTROY, &chan_id, sizeof(chan_id), -1, NULL, 0, NULL, NULL);
 }
 
+/* Lock-free shared-memory submit ring producer (zero AF_UNIX syscalls and zero
+ * r->rpc_lock contention on hot vkQueueSubmit paths). Returns 0 on success,
+ * 1 if payload exceeds ring chunk size (caller falls back to socket), -1 on error. */
+static int remote_submit_via_ring(NVGPUVkRemoteCtx *r, uint32_t chan_id,
+                                  const NVGPUVkSemOp *waits, uint32_t wait_count,
+                                  const NVGPUGpfifoEntry *execs, uint32_t exec_count,
+                                  const NVGPUVkSemOp *signals, uint32_t signal_count) {
+    NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)r->ring_cpu;
+    const uint32_t data_size = hdr->data_size;
+    const uint32_t mask = data_size - 1U;
+    uint64_t wait_b = (uint64_t)wait_count * sizeof(NVGPUVkSemOp);
+    uint64_t exec_b = (uint64_t)exec_count * sizeof(NVGPUGpfifoEntry);
+    uint64_t sig_b  = (uint64_t)signal_count * sizeof(NVGPUVkSemOp);
+    uint64_t pay_b  = wait_b + exec_b + sig_b;
+    uint64_t rec_b64 = (sizeof(NVGPUSubmitRingRec) + pay_b + 7ULL) & ~7ULL;
+    if (rec_b64 > (uint64_t)(data_size >> 1))
+        return 1; /* Fall back to socket for oversized >128 KB submit */
+    const uint32_t rec_bytes = (uint32_t)rec_b64;
+
+    pthread_mutex_lock(&r->submit_ring_lock);
+    if (__atomic_load_n(&hdr->consumer_closed, __ATOMIC_ACQUIRE) || submit_failed(r)) {
+        pthread_mutex_unlock(&r->submit_ring_lock);
+        return -1;
+    }
+
+    uint32_t wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_RELAXED);
+    uint32_t off = wp & mask;
+    uint32_t tail_room = data_size - off;
+    uint32_t pad_bytes = (tail_room < rec_bytes) ? tail_room : 0U;
+    uint32_t need = pad_bytes + rec_bytes;
+
+    /* Wait for ring space if backpressured (rare with 256 KB ring) */
+    uint32_t rp = __atomic_load_n(&hdr->read_pos, __ATOMIC_ACQUIRE);
+    if (data_size - (wp - rp) < need) {
+        uint64_t start = rem_now_ns();
+        uint64_t spin_dl = start + 50000ULL;
+        while (data_size - (wp - rp) < need) {
+            if (__atomic_load_n(&hdr->consumer_closed, __ATOMIC_ACQUIRE) || submit_failed(r)) {
+                pthread_mutex_unlock(&r->submit_ring_lock);
+                return -1;
+            }
+            if (rem_now_ns() < spin_dl) {
+#if defined(__aarch64__)
+                __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+                __asm__ volatile("pause" ::: "memory");
+#endif
+                rp = __atomic_load_n(&hdr->read_pos, __ATOMIC_ACQUIRE);
+                continue;
+            }
+            /* Wake consumer if sleeping, then sleep on read_pos */
+            if (__atomic_load_n(&hdr->consumer_sleeping, __ATOMIC_ACQUIRE)) {
+                os_sync_wake_by_address_any(&hdr->write_pos, sizeof(uint32_t),
+                                            OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+            }
+            __atomic_store_n(&hdr->producer_waiting, 1U, __ATOMIC_SEQ_CST);
+            rp = __atomic_load_n(&hdr->read_pos, __ATOMIC_ACQUIRE);
+            if (data_size - (wp - rp) < need &&
+                !__atomic_load_n(&hdr->consumer_closed, __ATOMIC_ACQUIRE) && !submit_failed(r)) {
+                struct pollfd peer = { .fd = r->sock, .events = POLLIN };
+                if (poll(&peer, 1, 0) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                    __atomic_store_n(&hdr->producer_waiting, 0U, __ATOMIC_RELEASE);
+                    pthread_mutex_unlock(&r->submit_ring_lock);
+                    return -1;
+                }
+                os_sync_wait_on_address_with_timeout(
+                    &hdr->read_pos, rp, sizeof(uint32_t),
+                    OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                    OS_CLOCK_MACH_ABSOLUTE_TIME, 2000000ULL);
+            }
+            __atomic_store_n(&hdr->producer_waiting, 0U, __ATOMIC_RELEASE);
+            rp = __atomic_load_n(&hdr->read_pos, __ATOMIC_ACQUIRE);
+        }
+    }
+
+    uint8_t *ring_data = r->ring_cpu + NVGPU_SUBMIT_RING_HDR_BYTES;
+    if (pad_bytes > 0U) {
+        NVGPUSubmitRingRec pad_rec = {
+            .rec_bytes    = pad_bytes,
+            .chan_id      = 0U,
+            .wait_count   = 0U,
+            .exec_count   = 0U,
+            .signal_count = 0U,
+            .pad          = 0U,
+        };
+        memcpy(ring_data + off, &pad_rec, sizeof(pad_rec));
+        off = 0U;
+    }
+
+    NVGPUSubmitRingRec rec = {
+        .rec_bytes    = rec_bytes,
+        .chan_id      = chan_id,
+        .wait_count   = wait_count,
+        .exec_count   = exec_count,
+        .signal_count = signal_count,
+        .pad          = 0U,
+    };
+    memcpy(ring_data + off, &rec, sizeof(rec));
+    uint8_t *dst = ring_data + off + sizeof(rec);
+    if (wait_count)   { memcpy(dst, waits,   (size_t)wait_b); dst += wait_b; }
+    if (exec_count)   { memcpy(dst, execs,   (size_t)exec_b); dst += exec_b; }
+    if (signal_count) { memcpy(dst, signals, (size_t)sig_b);  }
+
+    /* Publish with SEQ_CST so Dekker handshake with consumer_sleeping is exact */
+    __atomic_store_n(&hdr->write_pos, wp + need, __ATOMIC_SEQ_CST);
+    if (__atomic_load_n(&hdr->consumer_sleeping, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&hdr->wake_syscalls, 1ULL, __ATOMIC_RELAXED);
+        os_sync_wake_by_address_any(&hdr->write_pos, sizeof(uint32_t),
+                                    OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    }
+
+    pthread_mutex_unlock(&r->submit_ring_lock);
+    return submit_failed(r) ? -1 : 0;
+}
+
 int nvgpu_vk_remote_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
                                 const NVGPUVkSemOp *waits, uint32_t wait_count,
                                 const NVGPUGpfifoEntry *execs, uint32_t exec_count,
@@ -692,6 +891,28 @@ int nvgpu_vk_remote_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
                     exec_count   * sizeof(NVGPUGpfifoEntry) +
                     signal_count * sizeof(NVGPUVkSemOp);
     if (!r || !chan_id || submit_failed(r) || req_sz > (16U << 20)) return -1;
+
+    /* If this client has live WC BAR1 allocations, flush Apple Silicon's write-combining
+     * buffers and drain the USB4/PCIe posted-write queue via a BAR1 readback BEFORE the
+     * broker rings the GPU doorbell (prevents GPU reading stale data from BAR1 VRAM). */
+    if (r->bar1_mapped && __atomic_load_n(&r->bar1_active_allocs, __ATOMIC_ACQUIRE) > 0) {
+        __sync_synchronize();
+        uint64_t foff = __atomic_load_n(&r->bar1_flush_off, __ATOMIC_RELAXED);
+        if (foff + 4ULL <= r->bar1_size) {
+            (void)*(volatile const uint32_t *)(r->bar1_cpu + foff);
+            __sync_synchronize();
+        }
+    }
+
+    /* Fast path: lock-free shared-memory submit ring (zero AF_UNIX syscalls) */
+    if (!r->sync_submit && r->ring_cpu != NULL) {
+        int rrc = remote_submit_via_ring(r, chan_id, waits, wait_count,
+                                         execs, exec_count, signals, signal_count);
+        if (rrc <= 0)
+            return rrc;
+        /* rrc == 1: payload > 128 KB; fall through to socket path */
+    }
+
     _Alignas(uint64_t) uint8_t stack_buf[4096];
     uint8_t *buf = (req_sz <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(req_sz);
     if (!buf) return -1;
@@ -706,18 +927,6 @@ int nvgpu_vk_remote_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
     if (wait_count)   { memcpy(p, waits,   wait_count   * sizeof(NVGPUVkSemOp));     p += wait_count   * sizeof(NVGPUVkSemOp); }
     if (exec_count)   { memcpy(p, execs,   exec_count   * sizeof(NVGPUGpfifoEntry)); p += exec_count   * sizeof(NVGPUGpfifoEntry); }
     if (signal_count) { memcpy(p, signals, signal_count * sizeof(NVGPUVkSemOp));     p += signal_count * sizeof(NVGPUVkSemOp); }
-
-    /* If this client has live WC BAR1 allocations, flush Apple Silicon's write-combining
-     * buffers and drain the USB4/PCIe posted-write queue via a BAR1 readback BEFORE the
-     * broker rings the GPU doorbell (prevents GPU reading stale data from BAR1 VRAM). */
-    if (r->bar1_mapped && __atomic_load_n(&r->bar1_active_allocs, __ATOMIC_ACQUIRE) > 0) {
-        __sync_synchronize();
-        uint64_t foff = __atomic_load_n(&r->bar1_flush_off, __ATOMIC_RELAXED);
-        if (foff + 4ULL <= r->bar1_size) {
-            (void)*(volatile const uint32_t *)(r->bar1_cpu + foff);
-            __sync_synchronize();
-        }
-    }
 
     int st = 0;
     if (!r->sync_submit) {

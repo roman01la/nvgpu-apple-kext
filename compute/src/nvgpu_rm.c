@@ -814,6 +814,7 @@ int nvgpu_mmu_map_ex(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
             dpde[0] = mmu_make_pte_ex(cur_pa, aperture, pte_kind);
             dpde[1] = 0;
             vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
+            rm->mmu_2m_count++;
             cur_va += page2m;
             cur_pa += page2m;
             rem    -= page2m;
@@ -833,6 +834,7 @@ int nvgpu_mmu_map_ex(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
             rem    -= 4096ULL;
             pti++;
         }
+        rm->mmu_4k_count += (uint64_t)(pti - pti_start);
         vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt4k[pti_start]),
                           &pt4k[pti_start], (uint64_t)(pti - pti_start) * 8ULL);
     }
@@ -847,6 +849,11 @@ int nvgpu_mmu_map_ex(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
 int nvgpu_mmu_map(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
                   uint64_t size, uint32_t aperture, bool invalidate_tlb) {
     return nvgpu_mmu_map_ex(rm, gpu_va, phys_addr, size, aperture, 0U, invalidate_tlb);
+}
+
+void nvgpu_mmu_get_page_stats(NVGPURm *rm, uint64_t *pages_2m, uint64_t *pages_4k) {
+    if (pages_2m) *pages_2m = rm ? rm->mmu_2m_count : 0ULL;
+    if (pages_4k) *pages_4k = rm ? rm->mmu_4k_count : 0ULL;
 }
 
 int nvgpu_mmu_map_sparse(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate_tlb) {
