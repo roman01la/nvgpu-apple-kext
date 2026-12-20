@@ -1,0 +1,48 @@
+/*
+ * nvgpu_internal.h
+ *
+ * Internal cross-TU hooks shared between nvgpu_compute.c and nvgpu_vk.c.
+ */
+
+#ifndef NVGPU_INTERNAL_H
+#define NVGPU_INTERNAL_H
+
+#include "nvgpu_compute.h"
+#include "nvgpu_gsp.h"
+#include "nvgpu_rm.h"
+#include "nvgpu_vk.h"
+
+/* Opaque Vulkan KMD runtime state attached to NVGPUContext */
+typedef struct NVGPUVkState NVGPUVkState;
+
+/* Accessors exposed by nvgpu_compute.c to nvgpu_vk.c */
+NVGPUClient      *nvgpu_ctx_get_client(NVGPUContext *ctx);
+NVGPUGsp         *nvgpu_ctx_get_gsp(NVGPUContext *ctx);
+NVGPURm          *nvgpu_ctx_get_rm(NVGPUContext *ctx);
+const NVGPUChannel *nvgpu_ctx_get_gr_chan(const NVGPUContext *ctx);
+const NVGPUDeviceProps *nvgpu_ctx_get_props_ptr(const NVGPUContext *ctx);
+uint64_t          nvgpu_ctx_read_ptimer_ns(NVGPUContext *ctx);
+int               nvgpu_ctx_promote_gr_channel(NVGPURm *rm, NVGPUChannel *ch, NVGPUContext *ctx);
+int               nvgpu_ctx_create_nvdec_channel(NVGPUContext *ctx, NVGPUChannel *out_ch, uint32_t *out_cls_eng_id);
+NVGPUVkState    **nvgpu_ctx_vk_state_slot(NVGPUContext *ctx);
+
+/* Broker-server internal helpers exported by nvgpu_vk.c to nvgpu_brokerd.c */
+int nvgpu_vk_broker_get_sem_pool(NVGPUContext *ctx, int *out_fd, uint64_t *out_size, uint64_t *out_gpu_va);
+int nvgpu_vk_broker_get_gart_slab(NVGPUContext *ctx, uint64_t iova, uint64_t size,
+                                  uint32_t *out_slab_id, uint64_t *out_slab_off,
+                                  uint64_t *out_slab_size, int *out_shm_fd);
+int nvgpu_vk_broker_export_mem(NVGPUContext *ctx, uint64_t phys_or_iova, uint64_t size,
+                               bool is_gart, uint64_t *out_export_id,
+                               uint32_t *out_slab_id, uint64_t *out_slab_off, uint64_t *out_slab_size);
+int nvgpu_vk_broker_import_mem(NVGPUContext *ctx, uint64_t export_id,
+                               uint64_t *out_phys_or_iova, uint64_t *out_size, bool *out_is_gart,
+                               uint32_t *out_slab_id, uint64_t *out_slab_off,
+                               uint64_t *out_slab_size, int *out_shm_fd);
+void nvgpu_vk_broker_release_export(NVGPUContext *ctx, uint64_t export_id);
+
+/* Teardown hooks called by nvgpu_ctx_destroy() in strict DART-safe 3-phase order */
+void nvgpu_vk_teardown_phase1_rm(NVGPUContext *ctx, bool channels_clean);
+void nvgpu_vk_teardown_phase2_pre_flr(NVGPUContext *ctx);
+void nvgpu_vk_teardown_phase3_dma(NVGPUContext *ctx);
+
+#endif /* NVGPU_INTERNAL_H */

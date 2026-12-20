@@ -1,0 +1,278 @@
+/*
+ * nvgpu_broker_proto.h
+ *
+ * Local Unix-domain socket (AF_UNIX + SCM_RIGHTS) IPC protocol between
+ * nvgpu-brokerd (single GSP-RM + DART owner) and any number of concurrent
+ * Vulkan client processes on macOS ARM64.
+ *
+ * Data-plane memory (1 MB 64-bit hardware timeline semaphore pool and all
+ * 16 MB DART-pinned GART slabs) is shared ZERO-COPY via POSIX shm FDs passed
+ * over SCM_RIGHTS and mmap(MAP_SHARED) directly into each client process.
+ */
+
+#ifndef NVGPU_BROKER_PROTO_H
+#define NVGPU_BROKER_PROTO_H
+
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <unistd.h>
+
+#include "nvgpu_vk.h"
+
+#define NVGPU_BROKER_DEFAULT_SOCK  "/tmp/nvgpu_rtx5070.sock"
+#define NVGPU_BROKER_MAGIC         0x4E56424BU /* "NVBK" */
+#define NVGPU_BROKER_PROTO_VER     1U
+#define NVGPU_EXT_MEM_MAGIC        0x4E56454D58543031ULL /* "NVEMXT01" */
+
+enum NVGPUBrokerOp {
+    NVGPU_BOP_HELLO           = 1,
+    NVGPU_BOP_GET_VRAM_USED   = 2,
+    NVGPU_BOP_GET_TIMESTAMP   = 3,
+    NVGPU_BOP_GET_IRQ_COUNT   = 4,
+    NVGPU_BOP_ALLOC_VRAM      = 5,
+    NVGPU_BOP_FREE_VRAM       = 6,
+    NVGPU_BOP_ALLOC_GART      = 7,
+    NVGPU_BOP_FREE_GART       = 8,
+    NVGPU_BOP_VA_ALLOC        = 9,
+    NVGPU_BOP_VA_FREE         = 10,
+    NVGPU_BOP_VA_BIND         = 11,
+    NVGPU_BOP_VA_UNBIND       = 12,
+    NVGPU_BOP_TLB_INV         = 13,
+    NVGPU_BOP_SEM_ALLOC       = 14,
+    NVGPU_BOP_SEM_FREE        = 15,
+    NVGPU_BOP_SEM_SIGNAL_CPU  = 16,
+    NVGPU_BOP_SEM_WAIT        = 17,
+    NVGPU_BOP_CHAN_CREATE      = 18,
+    NVGPU_BOP_CHAN_DESTROY     = 19,
+    NVGPU_BOP_CHAN_SUBMIT      = 20,
+    NVGPU_BOP_CHAN_SYNC        = 21,
+    NVGPU_BOP_MEM_EXPORT       = 22,
+    NVGPU_BOP_MEM_IMPORT       = 23,
+    NVGPU_BOP_MEM_RELEASE_EXT  = 24,
+    NVGPU_BOP_PING             = 25,
+};
+
+typedef struct NVGPUBrokerHdr {
+    uint32_t magic;
+    uint32_t op;
+    uint32_t payload_len;
+    int32_t  status; /* 0 = OK, else negative errno/error */
+} NVGPUBrokerHdr;
+
+typedef struct NVGPUBrokerHelloResp {
+    NVGPUVkDeviceInfo info;
+    uint64_t          sem_pool_size;
+    uint64_t          sem_pool_gpu_va;
+} NVGPUBrokerHelloResp;
+
+typedef struct NVGPUBrokerAllocReq {
+    uint64_t size;
+    uint64_t align;
+    uint64_t fixed_va;
+    uint32_t flags; /* bit0=sparse */
+    uint32_t pad;
+} NVGPUBrokerAllocReq;
+
+typedef struct NVGPUBrokerAllocGartResp {
+    uint64_t iova;
+    uint64_t slab_off;
+    uint64_t slab_size;
+    uint32_t slab_id;
+    uint32_t has_fd; /* 1 if shm_fd attached via SCM_RIGHTS */
+} NVGPUBrokerAllocGartResp;
+
+typedef struct NVGPUBrokerFreeReq {
+    uint64_t addr;
+    uint64_t size;
+    uint32_t flags; /* bit0=sparse, bit1=invalidate_tlb */
+    uint32_t pad;
+} NVGPUBrokerFreeReq;
+
+typedef struct NVGPUBrokerVaBindReq {
+    uint64_t gpu_va;
+    uint64_t phys_or_iova;
+    uint64_t size;
+    uint8_t  is_gart;
+    uint8_t  pte_kind;
+    uint8_t  invalidate_tlb;
+    uint8_t  pad[5];
+} NVGPUBrokerVaBindReq;
+
+typedef struct NVGPUBrokerSemAllocResp {
+    uint32_t id;
+    uint32_t pad;
+    uint64_t gpu_va;
+} NVGPUBrokerSemAllocResp;
+
+typedef struct NVGPUBrokerSemWaitReq {
+    uint64_t timeout_ns;
+    uint32_t count;
+    uint32_t wait_any;
+    /* Followed by count x uint32_t sem_ids, then count x uint64_t values */
+} NVGPUBrokerSemWaitReq;
+
+typedef struct NVGPUBrokerChanSubmitReq {
+    uint32_t chan_id;
+    uint32_t wait_count;
+    uint32_t exec_count;
+    uint32_t signal_count;
+    /* Followed by waits[wait_count], execs[exec_count], signals[signal_count] */
+} NVGPUBrokerChanSubmitReq;
+
+typedef struct NVGPUBrokerChanSyncReq {
+    uint32_t chan_id;
+    uint32_t timeout_ms;
+} NVGPUBrokerChanSyncReq;
+
+/* Token written into a tiny unlinked shm FD for cross-process VK_KHR_external_memory_fd */
+typedef struct NVGPUExtMemToken {
+    uint64_t magic;
+    uint64_t export_id;
+    uint64_t phys_or_iova;
+    uint64_t size;
+    uint64_t slab_off;
+    uint64_t slab_size;
+    uint32_t slab_id;
+    uint32_t is_gart;
+    uint32_t owner_pid;
+    uint32_t pad;
+} NVGPUExtMemToken;
+
+typedef struct NVGPUBrokerMemExportReq {
+    uint64_t phys_or_iova;
+    uint64_t size;
+    uint32_t is_gart;
+    uint32_t pad;
+} NVGPUBrokerMemExportReq;
+
+typedef struct NVGPUBrokerMemImportResp {
+    uint64_t export_id;
+    uint64_t phys_or_iova;
+    uint64_t size;
+    uint64_t slab_off;
+    uint64_t slab_size;
+    uint32_t slab_id;
+    uint32_t is_gart;
+    uint32_t has_fd; /* 1 if GART slab shm_fd attached via SCM_RIGHTS */
+    uint32_t pad;
+} NVGPUBrokerMemImportResp;
+
+/* =========================================================================
+ * Socket Framing Helpers (exact-byte read/write + optional SCM_RIGHTS FD)
+ * ========================================================================= */
+static inline int broker_write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = send(fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static inline int broker_read_all(int fd, void *buf, size_t len) {
+    uint8_t *p = (uint8_t *)buf;
+    while (len > 0) {
+        ssize_t n = recv(fd, p, len, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        p += (size_t)n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
+static inline int broker_send_msg(int sock, const NVGPUBrokerHdr *hdr,
+                                  const void *payload, int pass_fd) {
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+
+    struct iovec iov[2];
+    iov[0].iov_base = (void *)hdr;
+    iov[0].iov_len  = sizeof(*hdr);
+    msg.msg_iov     = iov;
+    msg.msg_iovlen  = 1;
+
+    uint8_t cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+    if (pass_fd >= 0) {
+        msg.msg_control    = cbuf;
+        msg.msg_controllen = sizeof(cbuf);
+        struct cmsghdr *cm = CMSG_FIRSTHDR(&msg);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type  = SCM_RIGHTS;
+        cm->cmsg_len   = CMSG_LEN(sizeof(int));
+        memcpy(CMSG_DATA(cm), &pass_fd, sizeof(int));
+    }
+
+    /* Send header (+ optional SCM_RIGHTS FD) atomically first */
+    ssize_t n;
+    do {
+        n = sendmsg(sock, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) return -1;
+    if ((size_t)n < sizeof(*hdr)) {
+        if (broker_write_all(sock, (const uint8_t *)hdr + n, sizeof(*hdr) - (size_t)n) != 0)
+            return -1;
+    }
+    if (hdr->payload_len > 0 && payload) {
+        if (broker_write_all(sock, payload, hdr->payload_len) != 0)
+            return -1;
+    }
+    return 0;
+}
+
+static inline int broker_recv_hdr(int sock, NVGPUBrokerHdr *hdr, int *out_fd) {
+    if (out_fd) *out_fd = -1;
+
+    struct msghdr msg;
+    memset(&msg, 0, sizeof(msg));
+    struct iovec iov = { .iov_base = hdr, .iov_len = sizeof(*hdr) };
+    uint8_t cbuf[CMSG_SPACE(sizeof(int))];
+    memset(cbuf, 0, sizeof(cbuf));
+
+    msg.msg_iov        = &iov;
+    msg.msg_iovlen     = 1;
+    msg.msg_control    = cbuf;
+    msg.msg_controllen = sizeof(cbuf);
+
+    ssize_t n;
+    do {
+        n = recvmsg(sock, &msg, 0);
+    } while (n < 0 && errno == EINTR);
+    if (n <= 0) return -1;
+
+    if (out_fd) {
+        for (struct cmsghdr *cm = CMSG_FIRSTHDR(&msg); cm != NULL; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+                cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                int rfd = -1;
+                memcpy(&rfd, CMSG_DATA(cm), sizeof(int));
+                *out_fd = rfd;
+                break;
+            }
+        }
+    }
+
+    if ((size_t)n < sizeof(*hdr)) {
+        if (broker_read_all(sock, (uint8_t *)hdr + n, sizeof(*hdr) - (size_t)n) != 0)
+            return -1;
+    }
+    if (hdr->magic != NVGPU_BROKER_MAGIC) return -1;
+    return 0;
+}
+
+#endif /* NVGPU_BROKER_PROTO_H */

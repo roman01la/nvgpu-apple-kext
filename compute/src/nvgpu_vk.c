@@ -1,0 +1,2076 @@
+/*
+ * nvgpu_vk.c
+ *
+ * Native macOS Blackwell (GB205 / RTX 5070) Vulkan KMD bridge inside
+ * libnvgpu_compute.dylib for Mesa NVK (`nvkmd_nvgpu`).
+ */
+
+#include "nvgpu_vk.h"
+#include "nvgpu_internal.h"
+#include "nvgpu_broker_proto.h"
+#include "nvgpu_vk_remote.h"
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+/* =========================================================================
+ * Blackwell BAR0 Interrupt & Host Semaphore Constants (verified 620.85.02)
+ * ========================================================================= */
+#define REG_NV_VF_CPU_INTR_LEAF(i)           (0x00B81000U + (i) * 4U)
+#define REG_NV_VF_CPU_INTR_LEAF_EN_SET(i)    (0x00B81200U + (i) * 4U)
+#define REG_NV_VF_CPU_INTR_LEAF_EN_CLEAR(i)  (0x00B81400U + (i) * 4U)
+#define REG_NV_VF_CPU_INTR_TOP(i)            (0x00B81600U + (i) * 4U)
+#define REG_NV_VF_CPU_INTR_TOP_EN_SET(i)     (0x00B81608U + (i) * 4U)
+#define REG_NV_VF_CPU_INTR_TOP_EN_CLEAR(i)   (0x00B81610U + (i) * 4U)
+
+/* Host Channel (NVCA6F / NVC56F) Methods */
+#define HOST_NON_STALL_INTERRUPT             0x0020U
+#define HOST_SEM_ADDR_LO                     0x005CU
+#define HOST_SEM_ADDR_HI                     0x0060U
+#define HOST_SEM_PAYLOAD_LO                  0x0064U
+#define HOST_SEM_PAYLOAD_HI                  0x0068U
+#define HOST_SEM_EXECUTE                     0x006CU
+
+/* NVC56F_SEM_EXECUTE flags */
+#define SEM_EXEC_OP_RELEASE                  0x00000001U
+#define SEM_EXEC_OP_ACQ_STRICT_GEQ           0x00000002U
+#define SEM_EXEC_ACQ_SWITCH_TSG_EN           (1U << 12)
+#define SEM_EXEC_RELEASE_WFI_EN              (1U << 20)
+#define SEM_EXEC_PAYLOAD_64BIT               (1U << 24)
+
+/* Persistent DART GART Slab Config (1 GB budget inside Apple Silicon 1.79 GB DART cap) */
+#define NVGPU_VK_GART_SLAB_DEFAULT_BYTES     (16ULL * 1024ULL * 1024ULL)
+#define NVGPU_VK_GART_MAX_SLABS              64U
+#define NVGPU_VK_GART_BUDGET_BYTES           (1024ULL * 1024ULL * 1024ULL)
+#define NVGPU_VK_GART_MIN_ALIGN_BYTES        16384ULL /* Apple Silicon 16 KB VM page size */
+
+/* Persistent 64-bit Hardware Timeline Semaphore Pool (1 MB DART slab = 65,536 semaphores) */
+#define NVGPU_VK_MAX_SEMS                    65536U
+#define NVGPU_VK_SEM_STRIDE                  16U /* 16-byte aligned for 64-bit + timestamp */
+#define NVGPU_VK_SEM_POOL_BYTES              (NVGPU_VK_MAX_SEMS * NVGPU_VK_SEM_STRIDE) /* 1 MB */
+
+/* In-process refcounted persistent NVGPUContext singleton (avoids GSP cold-boot per VkDevice) */
+static pthread_mutex_t g_vk_singleton_lock = PTHREAD_MUTEX_INITIALIZER;
+static NVGPUContext   *g_vk_singleton_ctx  = NULL;
+static uint32_t        g_vk_singleton_refs = 0;
+static bool            g_vk_atexit_reg     = false;
+
+static void vk_singleton_atexit(void) {
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    NVGPUContext *ctx = g_vk_singleton_ctx;
+    g_vk_singleton_ctx = NULL;
+    g_vk_singleton_refs = 0;
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+    if (ctx) {
+        nvgpu_ctx_destroy(ctx);
+    }
+}
+
+#define NVGPU_VK_MAX_EXPORTS                 1024U
+#define NVGPU_VK_BAR1_SLOTS                  64U   /* 64 x 2 MB = 128 MB WC BAR1 pool */
+#define NVGPU_VK_BAR1_BASE_SLOT              32U   /* Start at BAR1 offset 64 MB (clear of GSP low slots) */
+
+typedef struct GartSlab {
+    NVGPUDMABuffer dma;
+    uint64_t       iova;        /* DART IOVA if 1 segment, or synthetic key if multi-segment */
+    uint8_t       *cpu;
+    uint64_t       size;
+    int            shm_fd;      /* POSIX shm FD for zero-copy multi-process sharing (-1 if kernel DMA) */
+    bool           is_pinned_shm;
+} GartSlab;
+
+typedef struct GartFreeRange {
+    uint64_t iova;
+    uint64_t size;
+} GartFreeRange;
+
+typedef struct ExportedMemEntry {
+    bool     in_use;
+    uint64_t export_id;
+    uint64_t phys_or_iova;
+    uint64_t size;
+    uint32_t slab_id;
+    uint64_t slab_off;
+    uint64_t slab_size;
+    bool     is_gart;
+    uint32_t refcount;
+} ExportedMemEntry;
+
+typedef struct Bar1Slot {
+    bool     in_use;
+    uint64_t vram_pa;
+    uint64_t size;
+    uint32_t num_slots;
+} Bar1Slot;
+
+struct NVGPUVkChannel {
+    NVGPUChannel           ch;
+    NVGPUChannel          *ch_ptr; /* points to &ch, or &rm->ce_chan when borrows_rm_ce==true */
+    uint32_t               engines_mask;
+    uint32_t               sync_sem_id;
+    uint64_t               sync_seq;
+    pthread_mutex_t        lock;
+    bool                   borrows_rm_ce;
+    bool                   rm_alive;
+    bool                   in_use;
+    struct NVGPUVkChannel *next;
+};
+
+struct NVGPUVkState {
+    NVGPUContext    *ctx;
+    pthread_mutex_t  rm_lock;
+
+    /* Apple-DART-safe persistent GART slab allocator (POSIX shm-backed when available) */
+    pthread_mutex_t  gart_lock;
+    GartSlab         slabs[NVGPU_VK_GART_MAX_SLABS];
+    uint32_t         num_slabs;
+    uint64_t         gart_allocated_bytes;
+    GartFreeRange   *gart_free;
+    uint32_t         gart_free_count;
+    uint32_t         gart_free_cap;
+
+    /* 64-bit GPU hardware timeline semaphore pool (65,536 slots, O(1) rotating cursor) */
+    pthread_mutex_t  sem_lock;
+    NVGPUDMABuffer   dma_sem_pool;
+    int              sem_pool_fd;
+    bool             sem_pool_pinned;
+    uint64_t         sem_pool_gpu_va;
+    uint8_t         *sem_pool_cpu;
+    uint8_t          sem_used[NVGPU_VK_MAX_SEMS];
+    uint32_t         sem_alloc_cursor;
+
+    /* MSI-X non-stall interrupt listener */
+    pthread_mutex_t  irq_lock;
+    pthread_cond_t   irq_cond;
+    pthread_t        irq_thread;
+    CFRunLoopRef     irq_runloop;
+    bool             irq_thread_started;
+    bool             irq_ready;
+    bool             irq_stopping;
+    uint32_t         irq_vec_mask;
+    volatile uint64_t irq_count;
+
+    /* Cross-process / in-process external memory export table */
+    pthread_mutex_t  ext_lock;
+    ExportedMemEntry exports[NVGPU_VK_MAX_EXPORTS];
+    uint64_t         next_export_id;
+
+    /* 256 MB Write-Combining BAR1 direct VRAM mapping (DEVICE_LOCAL | HOST_VISIBLE) */
+    pthread_mutex_t  bar1_lock;
+    volatile uint8_t *bar1_cpu;
+    size_t           bar1_size;
+    uint64_t         bar1_pd0_pa;
+    bool             bar1_probed;
+    bool             bar1_ready;
+    Bar1Slot         bar1_slots[NVGPU_VK_BAR1_SLOTS];
+
+    /* True dual-CE allocation tracker + tracked Vulkan channels */
+    bool             rm_ce_borrowed;
+    NVGPUVkChannel  *chan_list;
+
+    /* Direct NV_DISPLAY (VK_KHR_display) engine handle */
+    NVGPUDisplay    *disp;
+};
+
+/* =========================================================================
+ * Helpers
+ * ========================================================================= */
+static inline uint64_t vk_align_up(uint64_t v, uint64_t a) {
+    if (a <= 1ULL) return v;
+    return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+static inline uint64_t vk_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static inline uint32_t vk_pb_hdr_incr(uint32_t subch, uint32_t method_bytes, uint32_t count) {
+    return (1U << 29) | ((count & 0x1FFFU) << 16) | ((subch & 7U) << 13) | ((method_bytes >> 2) & 0xFFFU);
+}
+
+static inline void vk_bar0_wr32(NVGPUGsp *gsp, uint32_t off, uint32_t val) {
+    __sync_synchronize();
+    *(volatile uint32_t *)(gsp->bar0 + off) = val;
+    __sync_synchronize();
+}
+
+static inline uint32_t vk_bar0_rd32(NVGPUGsp *gsp, uint32_t off) {
+    uint32_t v = *(volatile const uint32_t *)(gsp->bar0 + off);
+    __sync_synchronize();
+    return v;
+}
+
+static void fill_device_info_from_client(const NVGPUClient *c, const NVGPUDeviceProps *props,
+                                         bool msix_enabled, NVGPUVkDeviceInfo *out) {
+    memset(out, 0, sizeof(*out));
+    out->pci_vendor_id        = (uint16_t)c->info.vendor_id;
+    out->pci_device_id        = (uint16_t)c->info.device_id;
+    out->pci_subsys_vendor_id = (uint16_t)c->info.subsys_vendor_id;
+    out->pci_subsys_id        = (uint16_t)c->info.subsys_id;
+    out->pci_bus              = (uint8_t)c->info.pci_bus;
+    out->pci_dev              = (uint8_t)c->info.pci_device;
+    out->pci_func             = (uint8_t)c->info.pci_function;
+    out->pci_revision_id      = (uint8_t)c->info.revision_id;
+
+    /* Blackwell GB205 (RTX 5070: 0x10de:0x2f04) */
+    out->chipset          = 0x01b5U;
+    out->sm               = 120U;
+    out->gpc_count        = props ? (uint8_t)props->num_gpcs : 4U;
+    out->tpc_count        = props ? (uint16_t)(props->num_gpcs * props->num_tpc_per_gpc) : 24U;
+    out->mp_count         = props ? (uint16_t)props->total_sms : 48U;
+    out->max_warps_per_mp = props ? (uint16_t)props->max_warps_per_sm : 48U;
+
+    out->cls_copy         = (uint16_t)BLACKWELL_DMA_COPY_B;          /* 0xCAB5 */
+    out->cls_eng2d        = (uint16_t)FERMI_TWOD_A;                  /* 0x902D */
+    out->cls_eng3d        = (uint16_t)BLACKWELL_B;                   /* 0xCE97 */
+    out->cls_m2mf         = (uint16_t)BLACKWELL_INLINE_TO_MEMORY_A;  /* 0xCD40 */
+    out->cls_compute      = (uint16_t)BLACKWELL_COMPUTE_B;           /* 0xCEC0 */
+
+    out->vram_size_bytes   = props ? props->vram_size_bytes : (12ULL * 1024ULL * 1024ULL * 1024ULL);
+    out->bar1_size_bytes   = (c->info.num_bars > 1 && (c->info.bars[1].flags & 1U))
+                             ? c->info.bars[1].length : 0ULL;
+    out->gart_budget_bytes = NVGPU_VK_GART_BUDGET_BYTES;
+    out->num_irq_vectors   = c->info.num_irq_vectors;
+    out->irq_type          = c->info.irq_type;
+    out->msix_enabled      = msix_enabled;
+    snprintf(out->device_name, sizeof(out->device_name),
+             "NVIDIA GeForce RTX 5070 (GB205)");
+}
+
+/* =========================================================================
+ * MSI-X Non-Stall Interrupt Listener Thread
+ * ========================================================================= */
+static void vk_msix_callback(uint32_t vector, uint64_t count, uint64_t timestamp, void *user_ctx) {
+    (void)vector;
+    (void)count;
+    (void)timestamp;
+    NVGPUVkState *st = (NVGPUVkState *)user_ctx;
+    if (!st || st->irq_stopping) return;
+
+    NVGPUGsp *gsp = nvgpu_ctx_get_gsp(st->ctx);
+    if (gsp && gsp->bar0 && gsp->booted) {
+        /* Clear pending non-stall interrupt leaf bits (subtree 0 -> leaves 0 and 1) */
+        uint32_t l0 = vk_bar0_rd32(gsp, REG_NV_VF_CPU_INTR_LEAF(0));
+        if (l0) vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_LEAF(0), l0);
+        uint32_t l1 = vk_bar0_rd32(gsp, REG_NV_VF_CPU_INTR_LEAF(1));
+        if (l1) vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_LEAF(1), l1);
+    }
+
+    __atomic_add_fetch(&st->irq_count, 1ULL, __ATOMIC_RELAXED);
+
+    pthread_mutex_lock(&st->irq_lock);
+    pthread_cond_broadcast(&st->irq_cond);
+    pthread_mutex_unlock(&st->irq_lock);
+
+    /* Re-arm non-stall subtree 0 after clearing leaf bits */
+    if (gsp && gsp->bar0 && gsp->booted && !st->irq_stopping) {
+        vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_TOP_EN_SET(0), 0x1U);
+    }
+}
+
+static void *vk_irq_thread_main(void *arg) {
+    NVGPUVkState *st = (NVGPUVkState *)arg;
+    NVGPUClient *c = nvgpu_ctx_get_client(st->ctx);
+    NVGPUGsp *gsp = nvgpu_ctx_get_gsp(st->ctx);
+
+    pthread_mutex_lock(&st->irq_lock);
+    st->irq_runloop = CFRunLoopGetCurrent();
+    CFRetain(st->irq_runloop);
+    pthread_mutex_unlock(&st->irq_lock);
+
+    NVGPUSharedIRQPage *irq_page = NULL;
+    if (nvgpu_map_irq_page(c, &irq_page) == 0 && c->info.num_irq_vectors > 0) {
+        /* Enable vector 0 (and vector 1 if multi-vector MSI-X) for non-stall delivery.
+         * Primary ISR ack writes TOP_EN_CLEAR(0) = 1 to mask subtree 0 until we clear leaves,
+         * preventing any interrupt storm. */
+        uint32_t max_v = (c->info.num_irq_vectors >= 2U) ? 2U : 1U;
+        uint32_t mask = (max_v == 2U) ? 0x3U : 0x1U;
+
+        if (nvgpu_register_irq_async(c, mask, vk_msix_callback, st) == 0) {
+            bool any_ok = false;
+            for (uint32_t v = 0; v < max_v; v++) {
+                NVGPUIRQConfig cfg;
+                memset(&cfg, 0, sizeof(cfg));
+                cfg.vector           = v;
+                cfg.enable           = 1U;
+                cfg.notify_userspace = 1U;
+                cfg.mmio_ack_enable  = 1U;
+                cfg.mmio_ack_offset  = REG_NV_VF_CPU_INTR_TOP_EN_CLEAR(0);
+                cfg.mmio_ack_value   = 0x1U;
+                if (nvgpu_configure_irq(c, &cfg) == 0) {
+                    any_ok = true;
+                }
+            }
+            if (any_ok && gsp && gsp->bar0) {
+                /* Enable all non-stall leaf sources in subtree 0 (leaves 0 and 1) and unmask subtree 0 */
+                vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_LEAF(0), 0xFFFFFFFFU);
+                vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_LEAF(1), 0xFFFFFFFFU);
+                vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_LEAF_EN_SET(0), 0xFFFFFFFFU);
+                vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_LEAF_EN_SET(1), 0xFFFFFFFFU);
+                vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_TOP_EN_SET(0), 0x1U);
+
+                pthread_mutex_lock(&st->irq_lock);
+                st->irq_vec_mask = mask;
+                st->irq_ready = true;
+                pthread_cond_broadcast(&st->irq_cond);
+                pthread_mutex_unlock(&st->irq_lock);
+            }
+        }
+    }
+
+    if (!st->irq_ready) {
+        pthread_mutex_lock(&st->irq_lock);
+        pthread_cond_broadcast(&st->irq_cond);
+        pthread_mutex_unlock(&st->irq_lock);
+        return NULL;
+    }
+
+    /* Run CFRunLoop until stopped in nvgpu_vk_teardown_phase2_pre_flr() */
+    while (!st->irq_stopping) {
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+    }
+    return NULL;
+}
+
+/* =========================================================================
+ * Persistent DART GART Slab Allocator (Zero DART Unmaps While GPU Alive!)
+ * ========================================================================= */
+static void gart_freelist_insert(NVGPUVkState *st, uint64_t iova, uint64_t size) {
+    if (size == 0) return;
+    uint32_t idx = 0;
+    while (idx < st->gart_free_count && st->gart_free[idx].iova < iova) idx++;
+
+    bool merged_prev = false;
+    if (idx > 0 && st->gart_free[idx - 1].iova + st->gart_free[idx - 1].size == iova) {
+        st->gart_free[idx - 1].size += size;
+        merged_prev = true;
+    }
+    if (idx < st->gart_free_count && iova + size == st->gart_free[idx].iova) {
+        if (merged_prev) {
+            st->gart_free[idx - 1].size += st->gart_free[idx].size;
+            memmove(&st->gart_free[idx], &st->gart_free[idx + 1],
+                    (size_t)(st->gart_free_count - idx - 1U) * sizeof(GartFreeRange));
+            st->gart_free_count--;
+        } else {
+            st->gart_free[idx].iova = iova;
+            st->gart_free[idx].size += size;
+        }
+        return;
+    }
+    if (merged_prev) return;
+
+    if (st->gart_free_count >= st->gart_free_cap) {
+        uint32_t ncap = st->gart_free_cap ? st->gart_free_cap * 2U : 256U;
+        GartFreeRange *nl = (GartFreeRange *)realloc(st->gart_free, (size_t)ncap * sizeof(GartFreeRange));
+        if (!nl) return;
+        st->gart_free = nl;
+        st->gart_free_cap = ncap;
+    }
+    memmove(&st->gart_free[idx + 1], &st->gart_free[idx],
+            (size_t)(st->gart_free_count - idx) * sizeof(GartFreeRange));
+    st->gart_free[idx] = (GartFreeRange){ .iova = iova, .size = size };
+    st->gart_free_count++;
+}
+
+static bool gart_freelist_alloc(NVGPUVkState *st, uint64_t size, uint64_t align, uint64_t *out_iova) {
+    int best = -1;
+    uint64_t best_waste = ~0ULL;
+    uint64_t best_start = 0;
+    for (uint32_t i = 0; i < st->gart_free_count; i++) {
+        uint64_t start = vk_align_up(st->gart_free[i].iova, align);
+        uint64_t end   = st->gart_free[i].iova + st->gart_free[i].size;
+        if (start >= st->gart_free[i].iova && start + size <= end && start + size >= start) {
+            uint64_t waste = st->gart_free[i].size - size;
+            if (waste < best_waste) {
+                best_waste = waste;
+                best = (int)i;
+                best_start = start;
+                if (waste == 0) break;
+            }
+        }
+    }
+    if (best < 0) return false;
+
+    uint64_t ob = st->gart_free[best].iova;
+    uint64_t oe = ob + st->gart_free[best].size;
+    uint64_t prefix = best_start - ob;
+    uint64_t suffix = oe - (best_start + size);
+    memmove(&st->gart_free[best], &st->gart_free[best + 1],
+            (size_t)(st->gart_free_count - (uint32_t)best - 1U) * sizeof(GartFreeRange));
+    st->gart_free_count--;
+    if (prefix > 0) gart_freelist_insert(st, ob, prefix);
+    if (suffix > 0) gart_freelist_insert(st, best_start + size, suffix);
+    *out_iova = best_start;
+    return true;
+}
+
+static void *gart_iova_to_cpu(NVGPUVkState *st, uint64_t iova, uint64_t size) {
+    for (uint32_t i = 0; i < st->num_slabs; i++) {
+        if (iova >= st->slabs[i].iova &&
+            iova + size <= st->slabs[i].iova + st->slabs[i].size) {
+            return st->slabs[i].cpu + (iova - st->slabs[i].iova);
+        }
+    }
+    return NULL;
+}
+
+/* Allocate an unlinked POSIX shm RAM buffer and pin it via Apple DART for
+ * zero-copy cross-process sharing. Falls back to nvgpu_dma_alloc() on failure. */
+static uint32_t g_shm_seq = 0;
+
+static int vk_alloc_shareable_dma(NVGPUClient *c, uint64_t size,
+                                  NVGPUDMABuffer *out_dma, uint8_t **out_cpu,
+                                  int *out_fd, bool *out_pinned) {
+    *out_fd     = -1;
+    *out_pinned = false;
+    *out_cpu    = NULL;
+    memset(out_dma, 0, sizeof(*out_dma));
+
+    uint64_t aligned = vk_align_up(size, NVGPU_VK_GART_MIN_ALIGN_BYTES);
+
+    /* Try POSIX shm_open + immediate shm_unlink (pure RAM Mach memory object) */
+    char name[32];
+    uint32_t seq = __atomic_add_fetch(&g_shm_seq, 1U, __ATOMIC_RELAXED);
+    snprintf(name, sizeof(name), "/nvg_%u_%u", (unsigned)(getpid() & 0xFFFF), (unsigned)seq);
+    int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+    if (fd >= 0) {
+        shm_unlink(name);
+        if (ftruncate(fd, (off_t)aligned) == 0) {
+            void *p = mmap(NULL, (size_t)aligned, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            if (p != MAP_FAILED) {
+                /* Fault and zero every page in RAM before wiring with Apple DART */
+                memset(p, 0, (size_t)aligned);
+                if (nvgpu_dma_pin_user(c, p, aligned, NVGPU_DMA_DIR_INOUT, out_dma) == 0) {
+                    *out_cpu    = (uint8_t *)p;
+                    *out_fd     = fd;
+                    *out_pinned = true;
+                    return 0;
+                }
+                munmap(p, (size_t)aligned);
+            }
+        }
+        close(fd);
+    }
+
+    /* Fallback: kernel IOBufferMemoryDescriptor DMA (single-process mode) */
+    if (nvgpu_dma_alloc(c, aligned, NVGPU_DMA_DIR_INOUT, true, out_dma) != 0) {
+        return -1;
+    }
+    memset(out_dma->mapped_ptr, 0, out_dma->mapped_size);
+    *out_cpu = (uint8_t *)out_dma->mapped_ptr;
+    return 0;
+}
+
+static int vk_map_dma_to_mmu(NVGPURm *rm, uint64_t gpu_va, const NVGPUDMABuffer *dma,
+                             uint64_t dma_off, uint64_t size, uint8_t pte_kind, bool inv_tlb) {
+    if (dma->info.num_segments == 1U || !dma->segments) {
+        return nvgpu_mmu_map_ex(rm, gpu_va, dma->info.first_iova + dma_off,
+                                size, NVGPU_MMU_APERTURE_SYSMEM_COH, pte_kind, inv_tlb);
+    }
+    uint64_t cur_off = 0, mapped = 0;
+    for (uint32_t i = 0; i < dma->info.num_segments && mapped < size; i++) {
+        uint64_t slen = dma->segments[i].length;
+        if (cur_off + slen <= dma_off) {
+            cur_off += slen;
+            continue;
+        }
+        uint64_t seg_skip = (dma_off > cur_off) ? (dma_off - cur_off) : 0ULL;
+        uint64_t chunk = slen - seg_skip;
+        if (chunk > size - mapped) chunk = size - mapped;
+        bool last = (mapped + chunk >= size);
+        if (nvgpu_mmu_map_ex(rm, gpu_va + mapped, dma->segments[i].iova + seg_skip,
+                             chunk, NVGPU_MMU_APERTURE_SYSMEM_COH, pte_kind,
+                             last && inv_tlb) != 0) {
+            return -1;
+        }
+        mapped += chunk;
+        cur_off += slen;
+    }
+    return (mapped == size) ? 0 : -1;
+}
+
+static int gart_find_slab_locked(const NVGPUVkState *st, uint64_t iova, uint64_t size,
+                                 uint32_t *out_idx, uint64_t *out_off) {
+    for (uint32_t i = 0; i < st->num_slabs; i++) {
+        if (iova >= st->slabs[i].iova &&
+            iova + size <= st->slabs[i].iova + st->slabs[i].size) {
+            if (out_idx) *out_idx = i;
+            if (out_off) *out_off = iova - st->slabs[i].iova;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int gart_add_slab_locked(NVGPUVkState *st, uint64_t min_bytes) {
+    if (st->num_slabs >= NVGPU_VK_GART_MAX_SLABS) return -1;
+    uint64_t slab_sz = NVGPU_VK_GART_SLAB_DEFAULT_BYTES;
+    if (min_bytes > slab_sz) slab_sz = vk_align_up(min_bytes, NVGPU_VK_GART_MIN_ALIGN_BYTES);
+    if (st->gart_allocated_bytes + slab_sz > NVGPU_VK_GART_BUDGET_BYTES) {
+        fprintf(stderr, "[vk-gart] DART budget exceeded (cur=%llu MB + req=%llu MB > %llu MB)\n",
+                (unsigned long long)(st->gart_allocated_bytes >> 20),
+                (unsigned long long)(slab_sz >> 20),
+                (unsigned long long)(NVGPU_VK_GART_BUDGET_BYTES >> 20));
+        return -1;
+    }
+
+    NVGPUClient *c = nvgpu_ctx_get_client(st->ctx);
+    uint32_t slab_idx = st->num_slabs;
+    GartSlab *s = &st->slabs[slab_idx];
+    memset(s, 0, sizeof(*s));
+    s->shm_fd = -1;
+
+    uint8_t *cpu = NULL;
+    if (vk_alloc_shareable_dma(c, slab_sz, &s->dma, &cpu, &s->shm_fd, &s->is_pinned_shm) != 0) {
+        return -1;
+    }
+    /* Use real contiguous DART IOVA if 1 segment, else synthetic slab key for multi-seg walk */
+    s->iova = (s->dma.info.num_segments == 1U)
+              ? s->dma.info.first_iova
+              : (0xF000000000000000ULL | ((uint64_t)slab_idx << 32));
+    s->cpu  = cpu;
+    s->size = s->dma.info.size;
+    st->num_slabs++;
+    st->gart_allocated_bytes += s->size;
+    gart_freelist_insert(st, s->iova, s->size);
+    return 0;
+}
+
+/* =========================================================================
+ * Lazy Initialization & 3-Phase DART-Safe Teardown
+ * ========================================================================= */
+static NVGPUVkState *vk_ensure_state(NVGPUContext *ctx) {
+    if (!ctx) return NULL;
+    NVGPUVkState **slot = nvgpu_ctx_vk_state_slot(ctx);
+    if (*slot) return *slot;
+
+    NVGPUVkState *st = (NVGPUVkState *)calloc(1, sizeof(*st));
+    if (!st) return NULL;
+    st->ctx = ctx;
+    st->sem_pool_fd = -1;
+    st->next_export_id = 1ULL;
+    pthread_mutex_init(&st->rm_lock, NULL);
+    pthread_mutex_init(&st->gart_lock, NULL);
+    pthread_mutex_init(&st->sem_lock, NULL);
+    pthread_mutex_init(&st->irq_lock, NULL);
+    pthread_cond_init(&st->irq_cond, NULL);
+    pthread_mutex_init(&st->ext_lock, NULL);
+    pthread_mutex_init(&st->bar1_lock, NULL);
+
+    /* Allocate persistent 1 MB uncached shareable DART sysmem pool for 65,536 timeline semaphores */
+    NVGPUClient *c = nvgpu_ctx_get_client(ctx);
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    if (vk_alloc_shareable_dma(c, NVGPU_VK_SEM_POOL_BYTES, &st->dma_sem_pool,
+                               &st->sem_pool_cpu, &st->sem_pool_fd, &st->sem_pool_pinned) != 0) {
+        fprintf(stderr, "[vk] failed to allocate 1 MB semaphore pool\n");
+        free(st);
+        return NULL;
+    }
+    st->sem_pool_gpu_va = nvgpu_mmu_alloc_va(rm, NVGPU_VK_SEM_POOL_BYTES, 65536ULL);
+    if (vk_map_dma_to_mmu(rm, st->sem_pool_gpu_va, &st->dma_sem_pool, 0,
+                          NVGPU_VK_SEM_POOL_BYTES, 0U, true) != 0) {
+        fprintf(stderr, "[vk] failed to map semaphore pool into MMU v3\n");
+        free(st);
+        return NULL;
+    }
+
+    /* Pre-allocate 1st 16 MB DART GART slab */
+    if (gart_add_slab_locked(st, NVGPU_VK_GART_SLAB_DEFAULT_BYTES) != 0) {
+        fprintf(stderr, "[vk] warning: initial 16 MB GART slab alloc failed\n");
+    }
+
+    *slot = st;
+
+    /* Start MSI-X listener thread (unless explicitly disabled via NVGPU_NO_MSIX=1) */
+    if (!getenv("NVGPU_NO_MSIX")) {
+        if (pthread_create(&st->irq_thread, NULL, vk_irq_thread_main, st) == 0) {
+            st->irq_thread_started = true;
+            /* Wait up to 250 ms for CFRunLoop + MSI-X registration to complete */
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_nsec += 250000000L;
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+            pthread_mutex_lock(&st->irq_lock);
+            if (!st->irq_ready) {
+                pthread_cond_timedwait(&st->irq_cond, &st->irq_lock, &ts);
+            }
+            pthread_mutex_unlock(&st->irq_lock);
+            printf("[vk] MSI-X non-stall interrupt listener %s (vec_mask=0x%x)\n",
+                   st->irq_ready ? "ACTIVE" : "FALLBACK-POLL", st->irq_vec_mask);
+        }
+    }
+
+    return st;
+}
+
+void nvgpu_vk_teardown_phase1_rm(NVGPUContext *ctx, bool channels_clean) {
+    if (!ctx) return;
+    NVGPUVkState **slot = nvgpu_ctx_vk_state_slot(ctx);
+    NVGPUVkState *st = *slot;
+    if (!st) return;
+
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
+    if (channels_clean && rm && gsp && gsp->booted) {
+        if (st->disp) {
+            nvgpu_disp_destroy(st->disp);
+            st->disp = NULL;
+        }
+        for (NVGPUVkChannel *c = st->chan_list; c; c = c->next) {
+            if (c->rm_alive) {
+                nvgpu_vk_chan_sync(ctx, c, 1000);
+                if (!c->borrows_rm_ce) {
+                    nvgpu_channel_destroy(rm, &c->ch);
+                } else {
+                    st->rm_ce_borrowed = false;
+                }
+                c->rm_alive = false;
+            }
+        }
+    }
+}
+
+void nvgpu_vk_teardown_phase2_pre_flr(NVGPUContext *ctx) {
+    if (!ctx) return;
+    NVGPUVkState **slot = nvgpu_ctx_vk_state_slot(ctx);
+    NVGPUVkState *st = *slot;
+    if (!st) return;
+
+    st->irq_stopping = true;
+    NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
+    NVGPUClient *c = nvgpu_ctx_get_client(ctx);
+    if (gsp && gsp->bar0 && gsp->booted && st->irq_ready) {
+        vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_TOP_EN_CLEAR(0), 0x1U);
+        vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_LEAF_EN_CLEAR(0), 0xFFFFFFFFU);
+        vk_bar0_wr32(gsp, REG_NV_VF_CPU_INTR_LEAF_EN_CLEAR(1), 0xFFFFFFFFU);
+    }
+    if (c && st->irq_vec_mask) {
+        for (uint32_t v = 0; v < 32; v++) {
+            if (st->irq_vec_mask & (1U << v)) {
+                NVGPUIRQConfig cfg;
+                memset(&cfg, 0, sizeof(cfg));
+                cfg.vector = v;
+                cfg.enable = 0U;
+                nvgpu_configure_irq(c, &cfg);
+            }
+        }
+        st->irq_vec_mask = 0;
+    }
+    if (st->irq_thread_started) {
+        pthread_mutex_lock(&st->irq_lock);
+        if (st->irq_runloop) {
+            CFRunLoopStop(st->irq_runloop);
+        }
+        pthread_mutex_unlock(&st->irq_lock);
+        pthread_join(st->irq_thread, NULL);
+        st->irq_thread_started = false;
+    }
+    if (st->irq_runloop) {
+        CFRelease(st->irq_runloop);
+        st->irq_runloop = NULL;
+    }
+}
+
+void nvgpu_vk_teardown_phase3_dma(NVGPUContext *ctx) {
+    if (!ctx) return;
+    NVGPUVkState **slot = nvgpu_ctx_vk_state_slot(ctx);
+    NVGPUVkState *st = *slot;
+    if (!st) return;
+
+    NVGPUClient *c = nvgpu_ctx_get_client(ctx);
+
+    /* Free all Vulkan channel DMA buffers (BusMaster is guaranteed 0) */
+    NVGPUVkChannel *ch = st->chan_list;
+    while (ch) {
+        NVGPUVkChannel *next = ch->next;
+        if (!ch->borrows_rm_ce) {
+            nvgpu_channel_free_dma(c, &ch->ch);
+        }
+        pthread_mutex_destroy(&ch->lock);
+        free(ch);
+        ch = next;
+    }
+    st->chan_list = NULL;
+
+    /* Free semaphore pool DMA buffer (+ unmap/close shm FD if pinned) */
+    if (st->dma_sem_pool.mapped_ptr || st->dma_sem_pool.info.size) {
+        nvgpu_dma_free(c, &st->dma_sem_pool);
+    }
+    if (st->sem_pool_pinned && st->sem_pool_cpu) {
+        munmap(st->sem_pool_cpu, NVGPU_VK_SEM_POOL_BYTES);
+    }
+    if (st->sem_pool_fd >= 0) close(st->sem_pool_fd);
+
+    /* Free all persistent GART slabs (BusMaster is guaranteed 0) */
+    for (uint32_t i = 0; i < st->num_slabs; i++) {
+        if (st->slabs[i].dma.mapped_ptr || st->slabs[i].dma.info.size) {
+            nvgpu_dma_free(c, &st->slabs[i].dma);
+        }
+        if (st->slabs[i].is_pinned_shm && st->slabs[i].cpu) {
+            munmap(st->slabs[i].cpu, (size_t)st->slabs[i].size);
+        }
+        if (st->slabs[i].shm_fd >= 0) close(st->slabs[i].shm_fd);
+    }
+    if (st->bar1_cpu) {
+        nvgpu_unmap_bar(c, 1);
+        st->bar1_cpu = NULL;
+    }
+    st->num_slabs = 0;
+    free(st->gart_free);
+    st->gart_free = NULL;
+
+    pthread_mutex_destroy(&st->bar1_lock);
+    pthread_mutex_destroy(&st->ext_lock);
+    pthread_cond_destroy(&st->irq_cond);
+    pthread_mutex_destroy(&st->irq_lock);
+    pthread_mutex_destroy(&st->sem_lock);
+    pthread_mutex_destroy(&st->gart_lock);
+    pthread_mutex_destroy(&st->rm_lock);
+    free(st);
+    *slot = NULL;
+}
+
+/* =========================================================================
+ * Public Vulkan KMD API
+ * ========================================================================= */
+static const char *resolve_fw_dir(const char *fw_dir) {
+    if (fw_dir && fw_dir[0] != '\0') return fw_dir;
+    const char *env = getenv("NVGPU_FW_DIR");
+    if (env && env[0] != '\0') return env;
+
+    /* Resolve firmware relative to libnvgpu_compute.dylib (e.g. compute/build/../firmware) */
+    static char rel_fw_buf[1024];
+    Dl_info dli;
+    struct stat sb;
+    if (dladdr((const void *)resolve_fw_dir, &dli) && dli.dli_fname && dli.dli_fname[0]) {
+        const char *slash = strrchr(dli.dli_fname, '/');
+        if (slash) {
+            size_t dir_len = (size_t)(slash - dli.dli_fname);
+            const char *suffixes[] = { "/../firmware", "/firmware" };
+            for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+                if (dir_len + strlen(suffixes[i]) + 1 < sizeof(rel_fw_buf)) {
+                    memcpy(rel_fw_buf, dli.dli_fname, dir_len);
+                    strcpy(rel_fw_buf + dir_len, suffixes[i]);
+                    if (stat(rel_fw_buf, &sb) == 0 && S_ISDIR(sb.st_mode))
+                        return rel_fw_buf;
+                }
+            }
+        }
+    }
+
+    static const char *defaults[] = {
+        "./compute/firmware",
+        "./firmware",
+    };
+    for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+        if (stat(defaults[i], &sb) == 0 && S_ISDIR(sb.st_mode)) {
+            return defaults[i];
+        }
+    }
+    return defaults[0];
+}
+
+bool nvgpu_vk_is_broker_client(NVGPUContext *ctx) {
+    return nvgpu_vk_is_remote_ptr(ctx);
+}
+
+int nvgpu_vk_probe(NVGPUVkDeviceInfo *out_info) {
+    /* 1. Try multi-process GPU broker first if listening */
+    if (nvgpu_vk_remote_probe(out_info) == 0) {
+        return 0;
+    }
+
+    /* 2. If this process already holds the booted persistent GPU context, answer directly
+     * without opening a competing IOKit user client handle! */
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    NVGPUContext *existing = g_vk_singleton_ctx;
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+    if (existing) {
+        return out_info ? nvgpu_vk_get_info(existing, out_info) : 0;
+    }
+
+    NVGPUClient c;
+    if (nvgpu_open(&c, 0) != 0) {
+        return -1;
+    }
+    if (out_info) {
+        fill_device_info_from_client(&c, NULL, c.info.num_irq_vectors > 0, out_info);
+    }
+    nvgpu_close(&c);
+    return 0;
+}
+
+int nvgpu_vk_open(const char *fw_dir, NVGPUContext **out_ctx) {
+    if (!out_ctx) return -1;
+    *out_ctx = NULL;
+
+    /* 1. Connect transparently to nvgpu-brokerd if running (zero-copy multi-process sharing!) */
+    if (nvgpu_vk_remote_open(out_ctx) == 0) {
+        return 0;
+    }
+
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    if (g_vk_singleton_ctx) {
+        g_vk_singleton_refs++;
+        *out_ctx = g_vk_singleton_ctx;
+        pthread_mutex_unlock(&g_vk_singleton_lock);
+        return 0;
+    }
+
+    const char *resolved = resolve_fw_dir(fw_dir);
+    NVGPUContext *ctx = NULL;
+    if (nvgpu_ctx_create(resolved, &ctx) != 0) {
+        pthread_mutex_unlock(&g_vk_singleton_lock);
+        return -1;
+    }
+    if (!vk_ensure_state(ctx)) {
+        nvgpu_ctx_destroy(ctx);
+        pthread_mutex_unlock(&g_vk_singleton_lock);
+        return -1;
+    }
+    g_vk_singleton_ctx = ctx;
+    g_vk_singleton_refs = 1;
+    if (!g_vk_atexit_reg) {
+        atexit(vk_singleton_atexit);
+        g_vk_atexit_reg = true;
+    }
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+
+    *out_ctx = ctx;
+    return 0;
+}
+
+void nvgpu_vk_close(NVGPUContext *ctx) {
+    if (!ctx) return;
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        nvgpu_vk_remote_close(ctx);
+        return;
+    }
+    bool destroy_now = false;
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    if (ctx == g_vk_singleton_ctx) {
+        if (g_vk_singleton_refs > 0) g_vk_singleton_refs--;
+        if (g_vk_singleton_refs == 0 && getenv("NVGPU_VK_NO_PERSIST") != NULL) {
+            g_vk_singleton_ctx = NULL;
+            destroy_now = true;
+        }
+    } else {
+        destroy_now = true;
+    }
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+
+    if (destroy_now) {
+        nvgpu_ctx_destroy(ctx);
+    }
+}
+
+uint64_t nvgpu_vk_get_vram_used_active(void) {
+    uint64_t rv = nvgpu_vk_remote_get_vram_used_active();
+    if (rv > 0) return rv;
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    NVGPUContext *ctx = g_vk_singleton_ctx;
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+    return ctx ? nvgpu_vk_get_vram_used(ctx) : 0ULL;
+}
+
+uint32_t nvgpu_vk_get_active_context_refs(void) {
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    uint32_t refs = g_vk_singleton_refs;
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+    return refs;
+}
+
+int nvgpu_vk_get_info(NVGPUContext *ctx, NVGPUVkDeviceInfo *out_info) {
+    if (!ctx || !out_info) return -1;
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_get_info(ctx, out_info);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    fill_device_info_from_client(nvgpu_ctx_get_client(ctx),
+                                 nvgpu_ctx_get_props_ptr(ctx),
+                                 st ? st->irq_ready : false,
+                                 out_info);
+    return 0;
+}
+
+uint64_t nvgpu_vk_get_vram_used(NVGPUContext *ctx) {
+    if (!ctx) return 0;
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_get_vram_used(ctx);
+    NVGPUVramStats vs;
+    if (nvgpu_vram_get_stats(ctx, &vs) != 0) return 0;
+    return vs.used_bytes;
+}
+
+uint64_t nvgpu_vk_get_gpu_timestamp(NVGPUContext *ctx) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_get_gpu_timestamp(ctx);
+    return nvgpu_ctx_read_ptimer_ns(ctx);
+}
+
+/* =========================================================================
+ * Physical VRAM & DART GART Slab Allocation
+ * ========================================================================= */
+int nvgpu_vk_alloc_vram(NVGPUContext *ctx, uint64_t size, uint64_t align, uint64_t *out_phys) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_alloc_vram(ctx, size, align, out_phys);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || !out_phys || size == 0) return -1;
+    pthread_mutex_lock(&st->rm_lock);
+    int rc = nvgpu_vram_alloc_phys(nvgpu_ctx_get_rm(ctx), size, align, out_phys);
+    pthread_mutex_unlock(&st->rm_lock);
+    return rc;
+}
+
+void nvgpu_vk_free_vram(NVGPUContext *ctx, uint64_t phys, uint64_t size) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) { nvgpu_vk_remote_free_vram(ctx, phys, size); return; }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || size == 0) return;
+    pthread_mutex_lock(&st->rm_lock);
+    nvgpu_vram_free_phys(nvgpu_ctx_get_rm(ctx), phys, size);
+    pthread_mutex_unlock(&st->rm_lock);
+}
+
+int nvgpu_vk_alloc_gart(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                        uint64_t *out_iova, void **out_cpu_ptr) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_alloc_gart(ctx, size, align, out_iova, out_cpu_ptr);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || !out_iova || size == 0) return -1;
+    /* Align to Apple Silicon 16 KB VM page size for zero-copy Metal WSI & VK_EXT_map_memory_placed */
+    if (align < NVGPU_VK_GART_MIN_ALIGN_BYTES) align = NVGPU_VK_GART_MIN_ALIGN_BYTES;
+    uint64_t sz = vk_align_up(size, NVGPU_VK_GART_MIN_ALIGN_BYTES);
+
+    pthread_mutex_lock(&st->gart_lock);
+    uint64_t iova = 0;
+    bool ok = gart_freelist_alloc(st, sz, align, &iova);
+    if (!ok) {
+        uint64_t need = sz + ((align > NVGPU_VK_GART_MIN_ALIGN_BYTES) ? align : 0ULL);
+        if (gart_add_slab_locked(st, need) == 0) {
+            ok = gart_freelist_alloc(st, sz, align, &iova);
+        }
+    }
+    void *cpu = ok ? gart_iova_to_cpu(st, iova, sz) : NULL;
+    pthread_mutex_unlock(&st->gart_lock);
+
+    if (!ok || !cpu) return -1;
+    /* Note: Fresh slabs are zeroed once on creation; skip redundant memset on reused staging ranges. */
+    *out_iova = iova;
+    if (out_cpu_ptr) *out_cpu_ptr = cpu;
+    return 0;
+}
+
+void nvgpu_vk_free_gart(NVGPUContext *ctx, uint64_t iova, uint64_t size) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) { nvgpu_vk_remote_free_gart(ctx, iova, size); return; }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || size == 0) return;
+    uint64_t sz = vk_align_up(size, NVGPU_VK_GART_MIN_ALIGN_BYTES);
+    pthread_mutex_lock(&st->gart_lock);
+    gart_freelist_insert(st, iova, sz);
+    pthread_mutex_unlock(&st->gart_lock);
+}
+
+/* =========================================================================
+ * 57-bit MMU v3 Virtual Address Space Operations
+ * ========================================================================= */
+int nvgpu_vk_va_alloc(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                      uint64_t fixed_va, bool sparse, uint64_t *out_va) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_va_alloc(ctx, size, align, fixed_va, sparse, out_va);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || !out_va || size == 0) return -1;
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    uint64_t sz = vk_align_up(size, 4096ULL);
+
+    pthread_mutex_lock(&st->rm_lock);
+    uint64_t va = 0;
+    if (fixed_va != 0ULL) {
+        if (nvgpu_mmu_reserve_va_fixed(rm, fixed_va, sz) != 0) {
+            pthread_mutex_unlock(&st->rm_lock);
+            return -1;
+        }
+        va = fixed_va;
+    } else {
+        va = nvgpu_mmu_alloc_va(rm, sz, align);
+    }
+
+    if (sparse) {
+        if (nvgpu_mmu_map_sparse(rm, va, sz, true) != 0) {
+            nvgpu_mmu_free_va(rm, va, sz);
+            pthread_mutex_unlock(&st->rm_lock);
+            return -1;
+        }
+    }
+    pthread_mutex_unlock(&st->rm_lock);
+
+    *out_va = va;
+    return 0;
+}
+
+void nvgpu_vk_va_free(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) { nvgpu_vk_remote_va_free(ctx, gpu_va, size); return; }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || size == 0) return;
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    pthread_mutex_lock(&st->rm_lock);
+    nvgpu_mmu_unmap(rm, gpu_va, size, true);
+    nvgpu_mmu_free_va(rm, gpu_va, size);
+    pthread_mutex_unlock(&st->rm_lock);
+}
+
+int nvgpu_vk_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                     uint64_t size, bool is_gart, uint8_t pte_kind, bool invalidate_tlb) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        return nvgpu_vk_remote_va_bind(ctx, gpu_va, phys_or_iova, size, is_gart, pte_kind, invalidate_tlb);
+    }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || size == 0) return -1;
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+
+    if (is_gart) {
+        /* Handle both single-segment and multi-segment DART-pinned shm GART slabs */
+        uint32_t slab_idx = 0;
+        uint64_t slab_off = 0;
+        pthread_mutex_lock(&st->gart_lock);
+        bool found = (gart_find_slab_locked(st, phys_or_iova, size, &slab_idx, &slab_off) == 0);
+        const NVGPUDMABuffer *dma = found ? &st->slabs[slab_idx].dma : NULL;
+        pthread_mutex_unlock(&st->gart_lock);
+
+        pthread_mutex_lock(&st->rm_lock);
+        int rc = (found && dma)
+                 ? vk_map_dma_to_mmu(rm, gpu_va, dma, slab_off, size, pte_kind, invalidate_tlb)
+                 : nvgpu_mmu_map_ex(rm, gpu_va, phys_or_iova, size, NVGPU_MMU_APERTURE_SYSMEM_COH, pte_kind, invalidate_tlb);
+        pthread_mutex_unlock(&st->rm_lock);
+        return rc;
+    }
+
+    pthread_mutex_lock(&st->rm_lock);
+    int rc = nvgpu_mmu_map_ex(rm, gpu_va, phys_or_iova, size, NVGPU_MMU_APERTURE_VIDMEM, pte_kind, invalidate_tlb);
+    pthread_mutex_unlock(&st->rm_lock);
+    return rc;
+}
+
+int nvgpu_vk_va_unbind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size,
+                       bool sparse, bool invalidate_tlb) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_va_unbind(ctx, gpu_va, size, sparse, invalidate_tlb);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || size == 0) return -1;
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+
+    pthread_mutex_lock(&st->rm_lock);
+    int rc = sparse ? nvgpu_mmu_map_sparse(rm, gpu_va, size, invalidate_tlb)
+                    : nvgpu_mmu_unmap(rm, gpu_va, size, invalidate_tlb);
+    pthread_mutex_unlock(&st->rm_lock);
+    return rc;
+}
+
+int nvgpu_vk_tlb_invalidate(NVGPUContext *ctx) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_tlb_invalidate(ctx);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return -1;
+    pthread_mutex_lock(&st->rm_lock);
+    int rc = nvgpu_mmu_invalidate_tlb(nvgpu_ctx_get_rm(ctx));
+    pthread_mutex_unlock(&st->rm_lock);
+    return rc;
+}
+
+/* =========================================================================
+ * 64-bit Hardware Timeline Semaphores + MSI-X Host Waits
+ * ========================================================================= */
+static inline volatile uint64_t *sem_cpu_ptr_for(NVGPUVkState *st, uint32_t id) {
+    return (volatile uint64_t *)(st->sem_pool_cpu + (size_t)id * NVGPU_VK_SEM_STRIDE);
+}
+
+static inline uint64_t sem_gpu_va_for(NVGPUVkState *st, uint32_t id) {
+    return st->sem_pool_gpu_va + (uint64_t)id * NVGPU_VK_SEM_STRIDE;
+}
+
+int nvgpu_vk_sem_alloc(NVGPUContext *ctx, uint64_t initial_val, NVGPUVkSem *out_sem) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_sem_alloc(ctx, initial_val, out_sem);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || !out_sem) return -1;
+
+    pthread_mutex_lock(&st->sem_lock);
+    uint32_t id = NVGPU_VK_MAX_SEMS;
+    uint32_t cur = st->sem_alloc_cursor;
+    for (uint32_t n = 0; n < NVGPU_VK_MAX_SEMS; n++) {
+        uint32_t idx = (cur + n) & (NVGPU_VK_MAX_SEMS - 1U);
+        if (!st->sem_used[idx]) {
+            st->sem_used[idx] = 1;
+            st->sem_alloc_cursor = (idx + 1U) & (NVGPU_VK_MAX_SEMS - 1U);
+            id = idx;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&st->sem_lock);
+    if (id == NVGPU_VK_MAX_SEMS) return -1;
+
+    volatile uint64_t *ptr = sem_cpu_ptr_for(st, id);
+    __atomic_store_n((uint64_t *)ptr, initial_val, __ATOMIC_RELEASE);
+    *((uint64_t *)ptr + 1) = 0ULL;
+    __sync_synchronize();
+
+    out_sem->id      = id;
+    out_sem->gpu_va  = sem_gpu_va_for(st, id);
+    out_sem->cpu_ptr = ptr;
+    return 0;
+}
+
+void nvgpu_vk_sem_free(NVGPUContext *ctx, uint32_t sem_id) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) { nvgpu_vk_remote_sem_free(ctx, sem_id); return; }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || sem_id >= NVGPU_VK_MAX_SEMS) return;
+    pthread_mutex_lock(&st->sem_lock);
+    st->sem_used[sem_id] = 0;
+    pthread_mutex_unlock(&st->sem_lock);
+}
+
+uint64_t nvgpu_vk_sem_get(NVGPUContext *ctx, uint32_t sem_id) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_sem_get(ctx, sem_id);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || sem_id >= NVGPU_VK_MAX_SEMS) return 0ULL;
+    return __atomic_load_n((uint64_t *)sem_cpu_ptr_for(st, sem_id), __ATOMIC_ACQUIRE);
+}
+
+void nvgpu_vk_sem_signal_cpu(NVGPUContext *ctx, uint32_t sem_id, uint64_t value) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) { nvgpu_vk_remote_sem_signal_cpu(ctx, sem_id, value); return; }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || sem_id >= NVGPU_VK_MAX_SEMS) return;
+    volatile uint64_t *ptr = sem_cpu_ptr_for(st, sem_id);
+    __atomic_store_n((uint64_t *)ptr, value, __ATOMIC_RELEASE);
+    __sync_synchronize();
+
+    pthread_mutex_lock(&st->irq_lock);
+    pthread_cond_broadcast(&st->irq_cond);
+    pthread_mutex_unlock(&st->irq_lock);
+}
+
+static bool sems_satisfied(NVGPUVkState *st, const uint32_t *sem_ids,
+                           const uint64_t *values, uint32_t count, bool wait_any) {
+    if (count == 0) return true;
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t id = sem_ids[i];
+        if (id >= NVGPU_VK_MAX_SEMS) return false;
+        uint64_t cur = __atomic_load_n((uint64_t *)sem_cpu_ptr_for(st, id), __ATOMIC_ACQUIRE);
+        bool done = (cur >= values[i]);
+        if (wait_any && done) return true;
+        if (!wait_any && !done) return false;
+    }
+    return !wait_any;
+}
+
+int nvgpu_vk_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
+                      const uint64_t *values, uint32_t count,
+                      bool wait_any, uint64_t timeout_ns) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        return nvgpu_vk_remote_sem_wait(ctx, sem_ids, values, count, wait_any, timeout_ns);
+    }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return -1;
+    if (count == 0) return 0;
+
+    if (sems_satisfied(st, sem_ids, values, count, wait_any)) return 0;
+    if (timeout_ns == 0) return ETIMEDOUT;
+
+    uint64_t start_ns = vk_now_ns();
+    uint64_t deadline_ns = (timeout_ns > UINT64_MAX - start_ns) ? UINT64_MAX : (start_ns + timeout_ns);
+
+    /* Fast adaptive spin (~50 us) for sub-100us GPU workloads */
+    uint64_t spin_until = start_ns + 50000ULL;
+    if (spin_until > deadline_ns) spin_until = deadline_ns;
+    while (vk_now_ns() < spin_until) {
+        if (sems_satisfied(st, sem_ids, values, count, wait_any)) return 0;
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+        __asm__ volatile("pause" ::: "memory");
+#endif
+    }
+
+    /* Sleep on MSI-X / CPU-signal condvar (zero P-core busy-wait!) */
+    bool logged_hang = false;
+    pthread_mutex_lock(&st->irq_lock);
+    while (!sems_satisfied(st, sem_ids, values, count, wait_any)) {
+        uint64_t now = vk_now_ns();
+        if (!logged_hang && (now - start_ns) >= 3000000000ULL) {
+            logged_hang = true;
+            fprintf(stderr, "[vk] sem_wait >3s (count=%u wait_any=%d):", count, (int)wait_any);
+            for (uint32_t i = 0; i < count && i < 4U; i++) {
+                uint64_t cur = (sem_ids[i] < NVGPU_VK_MAX_SEMS)
+                                   ? __atomic_load_n((uint64_t *)sem_cpu_ptr_for(st, sem_ids[i]), __ATOMIC_ACQUIRE)
+                                   : ~0ULL;
+                fprintf(stderr, " [id=%u cur=%llu want=%llu]",
+                        sem_ids[i], (unsigned long long)cur, (unsigned long long)values[i]);
+            }
+            fprintf(stderr, " irqs=%llu\n", (unsigned long long)st->irq_count);
+            for (NVGPUVkChannel *c = st->chan_list; c; c = c->next) {
+                if (!c->rm_alive || !c->ch_ptr) continue;
+                volatile uint64_t *gp_p = (volatile uint64_t *)((volatile uint8_t *)c->ch_ptr->sem_cpu + 256U);
+                fprintf(stderr, "  ch[%u]: gp_done=%llu gp_total_put=%llu gp_last_marked=%llu gp_put=%u pb_put=%u last_ext=0x%llx\n",
+                        c->ch_ptr->chid, (unsigned long long)*gp_p,
+                        (unsigned long long)c->ch_ptr->gp_total_put,
+                        (unsigned long long)c->ch_ptr->gp_last_marked_put,
+                        c->ch_ptr->gp_put, c->ch_ptr->pb_put,
+                        (unsigned long long)c->ch_ptr->gp_last_ext_base);
+                if (c->ch_ptr->chid == 11) {
+                    uint32_t start = (c->ch_ptr->gp_put > 20) ? (c->ch_ptr->gp_put - 20) : 0;
+                    for (uint32_t j = start; j < c->ch_ptr->gp_put; j++) {
+                        uint64_t gpe = c->ch_ptr->gpfifo_cpu[j];
+                        uint32_t e0 = (uint32_t)gpe, e1 = (uint32_t)(gpe >> 32);
+                        uint64_t va = ((uint64_t)(e1 & 0xFFU) << 32) | (e0 & 0xFFFFFFFCU);
+                        uint32_t len = (e1 >> 10) & 0x1FFFFFU;
+                        fprintf(stderr, "    gp[%u]: e0=0x%08x e1=0x%08x va=0x%llx len=%u\n",
+                                j, e0, e1, (unsigned long long)va, len);
+                    }
+                    fprintf(stderr, "    sems 0..24:");
+                    for (uint32_t s = 0; s < 24; s++) {
+                        if (st->sem_used[s]) {
+                            fprintf(stderr, " [%u]=%llu", s,
+                                    (unsigned long long)__atomic_load_n((uint64_t *)sem_cpu_ptr_for(st, s), __ATOMIC_ACQUIRE));
+                        }
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+            nvgpu_gsp_drain_events(nvgpu_ctx_get_gsp(ctx));
+        }
+        if (now >= deadline_ns) {
+            pthread_mutex_unlock(&st->irq_lock);
+            return ETIMEDOUT;
+        }
+        /* Wake immediately on MSI-X interrupt or safety-poll slice (2 ms when MSI-X active, 250 us fallback) */
+        uint64_t slice_ns = st->irq_ready ? 2000000ULL : 250000ULL;
+        uint64_t rem_ns = deadline_ns - now;
+        if (slice_ns > rem_ns) slice_ns = rem_ns;
+
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        uint64_t abs_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec + slice_ns;
+        ts.tv_sec  = (time_t)(abs_ns / 1000000000ULL);
+        ts.tv_nsec = (long)(abs_ns % 1000000000ULL);
+        pthread_cond_timedwait(&st->irq_cond, &st->irq_lock, &ts);
+    }
+    pthread_mutex_unlock(&st->irq_lock);
+    return 0;
+}
+
+uint64_t nvgpu_vk_get_irq_count(NVGPUContext *ctx) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_get_irq_count(ctx);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return 0ULL;
+    return __atomic_load_n(&st->irq_count, __ATOMIC_RELAXED);
+}
+
+/* =========================================================================
+ * Multi-Engine Vulkan Channels (GR0 3D+Compute+2D+I2M+GRCE & COPY5)
+ * ========================================================================= */
+typedef struct GrAttachCtx {
+    NVGPUContext *ctx;
+    uint32_t      engines_mask;
+    uint32_t      primary_class;
+} GrAttachCtx;
+
+typedef struct NvB0B5AllocParamsLocal {
+    uint32_t version;
+    uint32_t engineType;
+} NvB0B5AllocParamsLocal;
+
+static int vk_gr_post_engine_cb(NVGPURm *rm, NVGPUChannel *ch, void *user_ctx) {
+    GrAttachCtx *ac = (GrAttachCtx *)user_ctx;
+
+    /* 1. Promote Golden GR context buffers for this GR0 channel */
+    if (nvgpu_ctx_promote_gr_channel(rm, ch, ac->ctx) != 0) {
+        return -1;
+    }
+
+    /* 2. Attach all additional requested engine classes onto this SYNC GR0 channel */
+    if ((ac->engines_mask & NVGPU_VK_ENG_3D) && ac->primary_class != BLACKWELL_B) {
+        if (nvgpu_channel_add_engine(rm, ch, BLACKWELL_B, NULL, 0, NULL) != 0) return -1;
+    }
+    if ((ac->engines_mask & NVGPU_VK_ENG_COMPUTE) && ac->primary_class != BLACKWELL_COMPUTE_B) {
+        if (nvgpu_channel_add_engine(rm, ch, BLACKWELL_COMPUTE_B, NULL, 0, NULL) != 0) return -1;
+    }
+    if (ac->engines_mask & NVGPU_VK_ENG_M2MF) {
+        if (nvgpu_channel_add_engine(rm, ch, BLACKWELL_INLINE_TO_MEMORY_A, NULL, 0, NULL) != 0) return -1;
+    }
+    if (ac->engines_mask & NVGPU_VK_ENG_2D) {
+        if (nvgpu_channel_add_engine(rm, ch, FERMI_TWOD_A, NULL, 0, NULL) != 0) return -1;
+    }
+    if (ac->engines_mask & NVGPU_VK_ENG_COPY) {
+        /* GRCE (COPY0, engineType=9) shares the GR0 TSG */
+        NvB0B5AllocParamsLocal ce_p = { .version = 1U, .engineType = 9U };
+        if (nvgpu_channel_add_engine(rm, ch, BLACKWELL_DMA_COPY_B, &ce_p, sizeof(ce_p), NULL) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int nvgpu_vk_chan_create(NVGPUContext *ctx, uint32_t engines_mask, NVGPUVkChannel **out_chan) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_chan_create(ctx, engines_mask, out_chan);
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || !out_chan || engines_mask == 0) return -1;
+    *out_chan = NULL;
+
+    NVGPUVkChannel *vkch = (NVGPUVkChannel *)calloc(1, sizeof(*vkch));
+    if (!vkch) return -1;
+    vkch->engines_mask = engines_mask;
+    pthread_mutex_init(&vkch->lock, NULL);
+
+    NVGPUVkSem sync_sem;
+    if (nvgpu_vk_sem_alloc(ctx, 0ULL, &sync_sem) != 0) {
+        pthread_mutex_destroy(&vkch->lock);
+        free(vkch);
+        return -1;
+    }
+    vkch->sync_sem_id = sync_sem.id;
+
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    bool needs_gr   = (engines_mask & (NVGPU_VK_ENG_3D | NVGPU_VK_ENG_2D |
+                                       NVGPU_VK_ENG_M2MF | NVGPU_VK_ENG_COMPUTE)) != 0;
+    bool needs_vdec = (engines_mask & NVGPU_VK_ENG_VDEC) != 0;
+    uint32_t vdec_cls_eng = 0;
+
+    pthread_mutex_lock(&st->rm_lock);
+    int rc = 0;
+    vkch->ch_ptr = &vkch->ch;
+    if (needs_vdec) {
+        /* 6th-Gen NVDEC0 (0xCFB0) dedicated hardware video decode channel */
+        rc = nvgpu_ctx_create_nvdec_channel(ctx, &vkch->ch, &vdec_cls_eng);
+    } else if (needs_gr) {
+        uint32_t primary_cls = (engines_mask & NVGPU_VK_ENG_3D) ? BLACKWELL_B : BLACKWELL_COMPUTE_B;
+        GrAttachCtx ac = { .ctx = ctx, .engines_mask = engines_mask, .primary_class = primary_cls };
+        /* SUBCONTEXT_SYNC (0) supports 3D (0xCE97), Compute (0xCEC0), I2M (0xCD40), 2D (0x902D), & GRCE (0xCAB5)! */
+        rc = nvgpu_channel_create_ex(rm, &vkch->ch,
+                                     NV2080_ENGINE_TYPE_GRAPHICS, primary_cls,
+                                     0U /* SUBCONTEXT_SYNC */,
+                                     NULL, 0,
+                                     vk_gr_post_engine_cb, &ac);
+    } else if (!st->rm_ce_borrowed && rm->ce_ready) {
+        /* 1st Copy-only channel borrows COPY5 (et=14, PCE 2+3, independent runlist 0xd03800)
+         * for true dual-CE hardware parallelism with GR0 + COPY0 (PCE 0+1)! */
+        vkch->borrows_rm_ce = true;
+        vkch->ch_ptr = &rm->ce_chan;
+        st->rm_ce_borrowed = true;
+        rc = 0;
+    } else {
+        /* Additional Copy/Transfer queues use dedicated COPY0 (et=9, PCE 0+1) channels on gr_chan's TSG */
+        rc = nvgpu_channel_create_shared_ce(rm, nvgpu_ctx_get_gr_chan(ctx), &vkch->ch);
+    }
+
+    if (rc == 0) {
+        vkch->rm_alive = true;
+        vkch->in_use   = true;
+        vkch->next     = st->chan_list;
+        st->chan_list  = vkch;
+    } else {
+        /* Even on failure, keep DMA tracked in chan_list for Phase 3 DART-safe cleanup! */
+        vkch->rm_alive = false;
+        vkch->in_use   = false;
+        vkch->next     = st->chan_list;
+        st->chan_list  = vkch;
+    }
+    pthread_mutex_unlock(&st->rm_lock);
+
+    if (rc != 0) {
+        nvgpu_vk_sem_free(ctx, vkch->sync_sem_id);
+        return -1;
+    }
+
+    /* Pre-bind all requested engine objects to Mesa NVK's fixed subchannels:
+     *   subch 0 = 3D (0xCE97), 1 = Compute (0xCEC0), 2 = M2MF (0xCD40),
+     *   3 = 2D (0x902D), 4 = Copy (0xCAB5) or NVDEC0 (0xCFB0). */
+    {
+        uint32_t init_pb[16];
+        uint32_t n = 0;
+        if (engines_mask & NVGPU_VK_ENG_3D) {
+            init_pb[n++] = vk_pb_hdr_incr(0, 0x0000U, 1);
+            init_pb[n++] = BLACKWELL_B;
+        }
+        if (engines_mask & NVGPU_VK_ENG_COMPUTE) {
+            init_pb[n++] = vk_pb_hdr_incr(1, 0x0000U, 1);
+            init_pb[n++] = BLACKWELL_COMPUTE_B;
+        }
+        if (engines_mask & NVGPU_VK_ENG_M2MF) {
+            init_pb[n++] = vk_pb_hdr_incr(2, 0x0000U, 1);
+            init_pb[n++] = BLACKWELL_INLINE_TO_MEMORY_A;
+        }
+        if (engines_mask & NVGPU_VK_ENG_2D) {
+            init_pb[n++] = vk_pb_hdr_incr(3, 0x0000U, 1);
+            init_pb[n++] = FERMI_TWOD_A;
+        }
+        if (engines_mask & NVGPU_VK_ENG_COPY) {
+            init_pb[n++] = vk_pb_hdr_incr(4, 0x0000U, 1);
+            init_pb[n++] = BLACKWELL_DMA_COPY_B;
+        }
+        if (engines_mask & NVGPU_VK_ENG_VDEC) {
+            init_pb[n++] = vk_pb_hdr_incr(4, 0x0000U, 1);
+            init_pb[n++] = vdec_cls_eng ? vdec_cls_eng : 0x0000CFB0U;
+        }
+        if (n > 0) {
+            pthread_mutex_lock(&vkch->lock);
+            int pb_rc = nvgpu_channel_push_words(rm, vkch->ch_ptr, init_pb, n, true);
+            pthread_mutex_unlock(&vkch->lock);
+            if (pb_rc != 0 || nvgpu_vk_chan_sync(ctx, vkch, 3000) != 0) {
+                fprintf(stderr, "[vk] SET_OBJECT subchannel bind failed on chid=%u (mask=0x%x)\n",
+                        vkch->ch_ptr->chid, engines_mask);
+                nvgpu_vk_chan_destroy(ctx, vkch);
+                return -1;
+            }
+        }
+    }
+
+    printf("[vk] Created channel chid=%u (mask=0x%x, %s, extra_engines=%u) — subchannels bound!\n",
+           vkch->ch_ptr->chid, engines_mask,
+           needs_vdec ? "NVDEC0/0xCFB0" : (vkch->borrows_rm_ce ? "COPY5/PCE2+3" : (needs_gr ? "GR0" : "COPY0/PCE0+1")),
+           vkch->ch_ptr->num_extra_engines);
+    *out_chan = vkch;
+    return 0;
+}
+
+void nvgpu_vk_chan_destroy(NVGPUContext *ctx, NVGPUVkChannel *chan) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) { nvgpu_vk_remote_chan_destroy(ctx, chan); return; }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || !chan) return;
+
+    nvgpu_vk_chan_sync(ctx, chan, 2000);
+
+    pthread_mutex_lock(&st->rm_lock);
+    if (chan->rm_alive) {
+        if (chan->borrows_rm_ce) {
+            st->rm_ce_borrowed = false;
+        } else {
+            nvgpu_channel_destroy(nvgpu_ctx_get_rm(ctx), &chan->ch);
+        }
+        chan->rm_alive = false;
+    }
+    chan->in_use = false;
+    pthread_mutex_unlock(&st->rm_lock);
+
+    nvgpu_vk_sem_free(ctx, chan->sync_sem_id);
+    /* DART SAFETY: Keep chan->ch DMA buffers allocated in st->chan_list until Phase 3 after GPU FLR! */
+}
+
+int nvgpu_vk_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
+                         const NVGPUVkSemOp *waits, uint32_t wait_count,
+                         const NVGPUGpfifoEntry *execs, uint32_t exec_count,
+                         const NVGPUVkSemOp *signals, uint32_t signal_count) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        return nvgpu_vk_remote_chan_submit(ctx, chan, waits, wait_count, execs, exec_count, signals, signal_count);
+    }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || !chan || !chan->rm_alive || !chan->ch_ptr) return -1;
+
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    NVGPUChannel *hwch = chan->ch_ptr;
+    pthread_mutex_lock(&chan->lock);
+
+    int rc = 0;
+
+    /* 1. Hardware 64-bit semaphore waits (ACQ_STRICT_GEQ + SWITCH_TSG) */
+    for (uint32_t i = 0; i < wait_count && rc == 0; i++) {
+        if (waits[i].sem_id >= NVGPU_VK_MAX_SEMS) { rc = -1; break; }
+        uint64_t sva = sem_gpu_va_for(st, waits[i].sem_id);
+        uint32_t pb[6];
+        pb[0] = vk_pb_hdr_incr(0, HOST_SEM_ADDR_LO, 5);
+        pb[1] = (uint32_t)(sva & 0xFFFFFFFFULL);
+        pb[2] = (uint32_t)(sva >> 32);
+        pb[3] = (uint32_t)(waits[i].value & 0xFFFFFFFFULL);
+        pb[4] = (uint32_t)(waits[i].value >> 32);
+        pb[5] = SEM_EXEC_OP_ACQ_STRICT_GEQ | SEM_EXEC_ACQ_SWITCH_TSG_EN | SEM_EXEC_PAYLOAD_64BIT;
+        rc = nvgpu_channel_push_words(rm, hwch, pb, 6, false);
+    }
+
+    /* 2. Zero-copy raw GPFIFO pushbuffer segments */
+    if (rc == 0 && exec_count > 0 && execs) {
+        rc = nvgpu_channel_push_gpfifo(rm, hwch, execs, exec_count, false);
+    }
+
+    /* 3. Hardware 64-bit semaphore releases (WFI) + NON_STALL_INTERRUPT for MSI-X wakeup */
+    if (rc == 0 && signal_count > 0 && signals) {
+        for (uint32_t i = 0; i < signal_count && rc == 0; i++) {
+            if (signals[i].sem_id >= NVGPU_VK_MAX_SEMS) { rc = -1; break; }
+            uint64_t sva = sem_gpu_va_for(st, signals[i].sem_id);
+            uint32_t pb[8];
+            uint32_t n = 0;
+            pb[n++] = vk_pb_hdr_incr(0, HOST_SEM_ADDR_LO, 5);
+            pb[n++] = (uint32_t)(sva & 0xFFFFFFFFULL);
+            pb[n++] = (uint32_t)(sva >> 32);
+            pb[n++] = (uint32_t)(signals[i].value & 0xFFFFFFFFULL);
+            pb[n++] = (uint32_t)(signals[i].value >> 32);
+            pb[n++] = SEM_EXEC_OP_RELEASE | SEM_EXEC_RELEASE_WFI_EN | SEM_EXEC_PAYLOAD_64BIT;
+            if (i + 1U == signal_count && st->irq_ready) {
+                pb[n++] = vk_pb_hdr_incr(0, HOST_NON_STALL_INTERRUPT, 1);
+                pb[n++] = 0U;
+            }
+            rc = nvgpu_channel_push_words(rm, hwch, pb, n, false);
+        }
+    }
+
+    /* 4. Single doorbell kick for the entire submission batch */
+    if (rc == 0) {
+        nvgpu_channel_kick(rm, hwch);
+    } else {
+        nvgpu_gsp_drain_events(rm->gsp);
+    }
+
+    pthread_mutex_unlock(&chan->lock);
+    return rc;
+}
+
+int nvgpu_vk_chan_sync(NVGPUContext *ctx, NVGPUVkChannel *chan, uint32_t timeout_ms) {
+    if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_chan_sync(ctx, chan, timeout_ms);
+    if (!ctx || !chan || !chan->rm_alive) return -1;
+    uint64_t target = __atomic_add_fetch(&chan->sync_seq, 1ULL, __ATOMIC_SEQ_CST);
+    NVGPUVkSemOp sig = { .sem_id = chan->sync_sem_id, .value = target };
+    if (nvgpu_vk_chan_submit(ctx, chan, NULL, 0, NULL, 0, &sig, 1) != 0) {
+        return -1;
+    }
+    int rc = nvgpu_vk_sem_wait(ctx, &chan->sync_sem_id, &target, 1, false,
+                               (uint64_t)timeout_ms * 1000000ULL);
+    return (rc == 0) ? 0 : -1;
+}
+
+/* =========================================================================
+ * Direct BAR0 PRAMIN VRAM Read/Write Helpers
+ * ========================================================================= */
+void nvgpu_vk_vram_write_pramin(NVGPUContext *ctx, uint64_t vram_pa, const void *src, uint64_t size) {
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
+    if (!st || !gsp || !gsp->bar0 || !src || size == 0) return;
+
+    pthread_mutex_lock(&st->rm_lock);
+    uint32_t old_win = vk_bar0_rd32(gsp, 0x10FD40U);
+    const uint8_t *s = (const uint8_t *)src;
+    uint64_t off = 0;
+    while (off < size) {
+        uint64_t cur = vram_pa + off;
+        uint32_t win = (uint32_t)(cur >> 16);
+        uint32_t woff = (uint32_t)(cur & 0xFFFFU);
+        uint64_t chunk = 0x100000ULL - woff;
+        if (chunk > size - off) chunk = size - off;
+        vk_bar0_wr32(gsp, 0x10FD40U, win);
+        volatile uint8_t *dst = (volatile uint8_t *)(gsp->bar0 + 0x700000U + woff);
+        uint64_t i = 0;
+        for (; i + 4ULL <= chunk; i += 4ULL) {
+            uint32_t w;
+            memcpy(&w, s + off + i, 4);
+            *(volatile uint32_t *)(dst + i) = w;
+        }
+        for (; i < chunk; i++) dst[i] = s[off + i];
+        off += chunk;
+    }
+    vk_bar0_wr32(gsp, 0x10FD40U, old_win);
+    pthread_mutex_unlock(&st->rm_lock);
+}
+void nvgpu_vk_vram_read_pramin(NVGPUContext *ctx, void *dst, uint64_t vram_pa, uint64_t size) {
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
+    if (!st || !gsp || !gsp->bar0 || !dst || size == 0) return;
+
+    pthread_mutex_lock(&st->rm_lock);
+    uint32_t old_win = vk_bar0_rd32(gsp, 0x10FD40U);
+    uint8_t *d = (uint8_t *)dst;
+    uint64_t off = 0;
+    while (off < size) {
+        uint64_t cur = vram_pa + off;
+        uint32_t win = (uint32_t)(cur >> 16);
+        uint32_t woff = (uint32_t)(cur & 0xFFFFU);
+        uint64_t chunk = 0x100000ULL - woff;
+        if (chunk > size - off) chunk = size - off;
+        vk_bar0_wr32(gsp, 0x10FD40U, win);
+        volatile const uint8_t *src = (volatile const uint8_t *)(gsp->bar0 + 0x700000U + woff);
+        uint64_t i = 0;
+        for (; i + 4ULL <= chunk; i += 4ULL) {
+            uint32_t w = *(volatile const uint32_t *)(src + i);
+            memcpy(d + off + i, &w, 4);
+        }
+        for (; i < chunk; i++) d[off + i] = src[i];
+        off += chunk;
+    }
+    vk_bar0_wr32(gsp, 0x10FD40U, old_win);
+    pthread_mutex_unlock(&st->rm_lock);
+}
+
+/* =========================================================================
+ * Broker-Server Helpers & Cross-Process External Memory FD Export/Import
+ * ========================================================================= */
+int nvgpu_vk_broker_get_sem_pool(NVGPUContext *ctx, int *out_fd, uint64_t *out_size, uint64_t *out_gpu_va) {
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || st->sem_pool_fd < 0) return -1;
+    if (out_fd)     *out_fd     = st->sem_pool_fd;
+    if (out_size)   *out_size   = NVGPU_VK_SEM_POOL_BYTES;
+    if (out_gpu_va) *out_gpu_va = st->sem_pool_gpu_va;
+    return 0;
+}
+
+int nvgpu_vk_broker_get_gart_slab(NVGPUContext *ctx, uint64_t iova, uint64_t size,
+                                  uint32_t *out_slab_id, uint64_t *out_slab_off,
+                                  uint64_t *out_slab_size, int *out_shm_fd) {
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return -1;
+    pthread_mutex_lock(&st->gart_lock);
+    uint32_t idx = 0;
+    uint64_t off = 0;
+    int rc = gart_find_slab_locked(st, iova, size, &idx, &off);
+    if (rc == 0) {
+        if (out_slab_id)   *out_slab_id   = idx;
+        if (out_slab_off)  *out_slab_off  = off;
+        if (out_slab_size) *out_slab_size = st->slabs[idx].size;
+        if (out_shm_fd)    *out_shm_fd    = st->slabs[idx].shm_fd;
+    }
+    pthread_mutex_unlock(&st->gart_lock);
+    return rc;
+}
+
+int nvgpu_vk_broker_export_mem(NVGPUContext *ctx, uint64_t phys_or_iova, uint64_t size,
+                               bool is_gart, uint64_t *out_export_id,
+                               uint32_t *out_slab_id, uint64_t *out_slab_off, uint64_t *out_slab_size) {
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || size == 0 || !out_export_id) return -1;
+
+    uint32_t slab_id = 0;
+    uint64_t slab_off = 0, slab_size = 0;
+    if (is_gart) {
+        if (nvgpu_vk_broker_get_gart_slab(ctx, phys_or_iova, size, &slab_id, &slab_off, &slab_size, NULL) != 0)
+            return -1;
+    }
+
+    pthread_mutex_lock(&st->ext_lock);
+    int slot = -1;
+    for (uint32_t i = 0; i < NVGPU_VK_MAX_EXPORTS; i++) {
+        if (st->exports[i].in_use &&
+            st->exports[i].phys_or_iova == phys_or_iova &&
+            st->exports[i].size == size &&
+            st->exports[i].is_gart == is_gart) {
+            st->exports[i].refcount++;
+            *out_export_id = st->exports[i].export_id;
+            if (out_slab_id)   *out_slab_id   = st->exports[i].slab_id;
+            if (out_slab_off)  *out_slab_off  = st->exports[i].slab_off;
+            if (out_slab_size) *out_slab_size = st->exports[i].slab_size;
+            pthread_mutex_unlock(&st->ext_lock);
+            return 0;
+        }
+        if (!st->exports[i].in_use && slot < 0) slot = (int)i;
+    }
+    if (slot < 0) {
+        pthread_mutex_unlock(&st->ext_lock);
+        return -1;
+    }
+    uint64_t eid = st->next_export_id++;
+    st->exports[slot] = (ExportedMemEntry){
+        .in_use       = true,
+        .export_id    = eid,
+        .phys_or_iova = phys_or_iova,
+        .size         = size,
+        .slab_id      = slab_id,
+        .slab_off     = slab_off,
+        .slab_size    = slab_size,
+        .is_gart      = is_gart,
+        .refcount     = 1,
+    };
+    pthread_mutex_unlock(&st->ext_lock);
+
+    *out_export_id = eid;
+    if (out_slab_id)   *out_slab_id   = slab_id;
+    if (out_slab_off)  *out_slab_off  = slab_off;
+    if (out_slab_size) *out_slab_size = slab_size;
+    return 0;
+}
+
+int nvgpu_vk_broker_import_mem(NVGPUContext *ctx, uint64_t export_id,
+                               uint64_t *out_phys_or_iova, uint64_t *out_size, bool *out_is_gart,
+                               uint32_t *out_slab_id, uint64_t *out_slab_off,
+                               uint64_t *out_slab_size, int *out_shm_fd) {
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || export_id == 0) return -1;
+
+    pthread_mutex_lock(&st->ext_lock);
+    int found = -1;
+    for (uint32_t i = 0; i < NVGPU_VK_MAX_EXPORTS; i++) {
+        if (st->exports[i].in_use && st->exports[i].export_id == export_id) {
+            st->exports[i].refcount++;
+            found = (int)i;
+            break;
+        }
+    }
+    if (found < 0) {
+        pthread_mutex_unlock(&st->ext_lock);
+        return -1;
+    }
+    ExportedMemEntry e = st->exports[found];
+    pthread_mutex_unlock(&st->ext_lock);
+
+    if (out_phys_or_iova) *out_phys_or_iova = e.phys_or_iova;
+    if (out_size)         *out_size         = e.size;
+    if (out_is_gart)      *out_is_gart      = e.is_gart;
+    if (out_slab_id)      *out_slab_id      = e.slab_id;
+    if (out_slab_off)     *out_slab_off     = e.slab_off;
+    if (out_slab_size)    *out_slab_size    = e.slab_size;
+    if (out_shm_fd) {
+        *out_shm_fd = -1;
+        if (e.is_gart) {
+            pthread_mutex_lock(&st->gart_lock);
+            if (e.slab_id < st->num_slabs) *out_shm_fd = st->slabs[e.slab_id].shm_fd;
+            pthread_mutex_unlock(&st->gart_lock);
+        }
+    }
+    return 0;
+}
+
+void nvgpu_vk_broker_release_export(NVGPUContext *ctx, uint64_t export_id) {
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || export_id == 0) return;
+    pthread_mutex_lock(&st->ext_lock);
+    for (uint32_t i = 0; i < NVGPU_VK_MAX_EXPORTS; i++) {
+        if (st->exports[i].in_use && st->exports[i].export_id == export_id) {
+            if (st->exports[i].refcount > 1) st->exports[i].refcount--;
+            else st->exports[i].in_use = false;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&st->ext_lock);
+}
+
+int nvgpu_vk_mem_export_fd(NVGPUContext *ctx, uint64_t phys_or_iova, uint64_t size,
+                           bool is_gart, int *out_fd) {
+    if (!ctx || !out_fd || size == 0) return -1;
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        return nvgpu_vk_remote_mem_export_fd(ctx, phys_or_iova, size, is_gart, out_fd);
+    }
+
+    NVGPUExtMemToken tok;
+    memset(&tok, 0, sizeof(tok));
+    tok.magic        = NVGPU_EXT_MEM_MAGIC;
+    tok.phys_or_iova = phys_or_iova;
+    tok.size         = size;
+    tok.is_gart      = is_gart ? 1U : 0U;
+    tok.owner_pid    = (uint32_t)getpid();
+    if (nvgpu_vk_broker_export_mem(ctx, phys_or_iova, size, is_gart,
+                                   &tok.export_id, &tok.slab_id, &tok.slab_off, &tok.slab_size) != 0)
+        return -1;
+
+    char path[] = "/tmp/nvgpu_ext_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        nvgpu_vk_broker_release_export(ctx, tok.export_id);
+        return -1;
+    }
+    unlink(path);
+    if (write(fd, &tok, sizeof(tok)) != (ssize_t)sizeof(tok)) {
+        close(fd);
+        nvgpu_vk_broker_release_export(ctx, tok.export_id);
+        return -1;
+    }
+    lseek(fd, 0, SEEK_SET);
+    *out_fd = fd;
+    return 0;
+}
+
+int nvgpu_vk_mem_import_fd(NVGPUContext *ctx, int fd, NVGPUVkImportedMem *out_mem) {
+    if (!ctx || fd < 0 || !out_mem) return -1;
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        return nvgpu_vk_remote_mem_import_fd(ctx, fd, out_mem);
+    }
+
+    NVGPUExtMemToken tok;
+    memset(&tok, 0, sizeof(tok));
+    off_t old_pos = lseek(fd, 0, SEEK_CUR);
+    lseek(fd, 0, SEEK_SET);
+    ssize_t nr = read(fd, &tok, sizeof(tok));
+    if (old_pos >= 0) lseek(fd, old_pos, SEEK_SET);
+    if (nr != (ssize_t)sizeof(tok) || tok.magic != NVGPU_EXT_MEM_MAGIC) return -1;
+
+    uint64_t phys = 0, sz = 0, slab_off = 0, slab_size = 0;
+    uint32_t slab_id = 0;
+    bool is_gart = false;
+    if (nvgpu_vk_broker_import_mem(ctx, tok.export_id, &phys, &sz, &is_gart,
+                                   &slab_id, &slab_off, &slab_size, NULL) != 0)
+        return -1;
+
+    void *cpu = NULL;
+    if (is_gart) {
+        NVGPUVkState *st = vk_ensure_state(ctx);
+        pthread_mutex_lock(&st->gart_lock);
+        if (slab_id < st->num_slabs) cpu = st->slabs[slab_id].cpu + slab_off;
+        pthread_mutex_unlock(&st->gart_lock);
+    }
+
+    out_mem->export_id    = tok.export_id;
+    out_mem->phys_or_iova = phys;
+    out_mem->size         = sz;
+    out_mem->cpu_ptr      = cpu;
+    out_mem->is_gart      = is_gart;
+    return 0;
+}
+
+void nvgpu_vk_mem_release_imported(NVGPUContext *ctx, const NVGPUVkImportedMem *mem) {
+    if (!ctx || !mem || mem->export_id == 0) return;
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        nvgpu_vk_remote_mem_release_imported(ctx, mem);
+        return;
+    }
+    nvgpu_vk_broker_release_export(ctx, mem->export_id);
+}
+
+/* =========================================================================
+ * 256 MB Write-Combining BAR1 Direct VRAM Allocator (Self-Verifying!)
+ * ========================================================================= */
+static bool bar1_init_locked(NVGPUVkState *st) {
+    if (st->bar1_probed) return st->bar1_ready;
+    st->bar1_probed = true;
+    st->bar1_ready  = false;
+
+    if (getenv("NVGPU_NO_BAR1") != NULL) return false;
+    NVGPUClient *c   = nvgpu_ctx_get_client(st->ctx);
+    NVGPUGsp    *gsp = nvgpu_ctx_get_gsp(st->ctx);
+    NVGPURm     *rm  = nvgpu_ctx_get_rm(st->ctx);
+    if (!c || !gsp || !rm || !gsp->static_info.bar1_pde_base) return false;
+
+    void *ptr = NULL;
+    size_t bsz = 0;
+    if (nvgpu_map_bar(c, 1, /* write_combine */ true, &ptr, &bsz) != 0 || !ptr || bsz < (256ULL << 20)) {
+        return false;
+    }
+    st->bar1_cpu  = (volatile uint8_t *)ptr;
+    st->bar1_size = bsz;
+
+    /* Walk BAR1's 57-bit MMU v3 page directory down to PD0 (entries for 0..512 MB).
+     * On Blackwell, bar1_pde_base may be PD4 or PD0 depending on GSP config: walk valid
+     * VIDMEM PDEs (IS_PTE=0, APERTURE=1) until we reach the dual-PDE level (PD0)! */
+    uint64_t cur_pa = gsp->static_info.bar1_pde_base;
+    uint64_t pd0_pa = cur_pa;
+    for (int depth = 0; depth < 4; depth++) {
+        uint64_t e[2] = { 0, 0 };
+        nvgpu_vk_vram_read_pramin(st->ctx, e, cur_pa, 16);
+        /* A PD4..PD1 PDE has bit0=0 (IS_PTE=0) and bits[2:1]=1 (APERTURE=VIDMEM) */
+        if ((e[0] & 1ULL) == 0ULL && ((e[0] >> 1) & 3ULL) == 1ULL) {
+            uint64_t next_pa = e[0] & 0x000FFFFFFFFFF000ULL;
+            if (next_pa == 0 || next_pa == cur_pa) break;
+            cur_pa = next_pa;
+            pd0_pa = cur_pa;
+        } else {
+            pd0_pa = cur_pa;
+            break;
+        }
+    }
+
+    /* Hardware round-trip self-test: map 1 scratch 2 MB VRAM page at slot 120 (BAR1 + 240 MB),
+     * write a magic pattern via WC BAR1, read back via BAR0 PRAMIN, then unmap! */
+    const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
+    uint64_t test_vram_pa = 0;
+    if (nvgpu_vram_alloc_phys(rm, page2m, page2m, &test_vram_pa) != 0) return false;
+
+    uint32_t test_slot = 120U; /* 240 MB offset in 256 MB BAR1 */
+    uint64_t dpde_pa = pd0_pa + (uint64_t)test_slot * 16ULL;
+    uint64_t saved_dpde[2] = { 0, 0 };
+    nvgpu_vk_vram_read_pramin(st->ctx, saved_dpde, dpde_pa, 16);
+
+    /* NV_MMU_VER3_PTE: VALID=1, APERTURE=0(VIDMEM), PCF=0x10(CACHED), KIND=0(PITCH) */
+    uint64_t test_dpde[2] = {
+        1ULL | (0x10ULL << 3) | (test_vram_pa & 0x000FFFFFFFFFF000ULL),
+        0ULL
+    };
+    nvgpu_vk_vram_write_pramin(st->ctx, dpde_pa, test_dpde, 16);
+    vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U); /* HubMMU ALL_PDB + ALL_VA TLB invalidate */
+    usleep(50);
+
+    volatile uint32_t *bar1_w = (volatile uint32_t *)(st->bar1_cpu + (uint64_t)test_slot * page2m);
+    const uint32_t magic = 0x5070BA21U;
+    bar1_w[0] = magic;
+    bar1_w[1] = ~magic;
+    __sync_synchronize();
+    (void)vk_bar0_rd32(gsp, 0x00000000U); /* PCIe posted-write flush */
+
+    uint32_t rb[2] = { 0, 0 };
+    nvgpu_vk_vram_read_pramin(st->ctx, rb, test_vram_pa, 8);
+
+    /* Restore test slot & free scratch VRAM */
+    nvgpu_vk_vram_write_pramin(st->ctx, dpde_pa, saved_dpde, 16);
+    vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+    nvgpu_vram_free_phys(rm, test_vram_pa, page2m);
+
+    if (rb[0] == magic && rb[1] == ~magic) {
+        st->bar1_pd0_pa = pd0_pa;
+        st->bar1_ready  = true;
+        printf("[vk-bar1] 256 MB Write-Combining BAR1 VRAM ACTIVE (pd0_pa=0x%llx, %u MB pool, self-test PASS!)\n",
+               (unsigned long long)pd0_pa, (unsigned)(NVGPU_VK_BAR1_SLOTS * 2U));
+    } else {
+        fprintf(stderr, "[vk-bar1] BAR1 WC self-test mismatch (got 0x%08x/0x%08x, pd0=0x%llx) — using 1 GB DART GART\n",
+                rb[0], rb[1], (unsigned long long)pd0_pa);
+    }
+    return st->bar1_ready;
+}
+
+int nvgpu_vk_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                        uint64_t *out_vram_pa, void **out_cpu_ptr) {
+    if (!ctx || nvgpu_vk_is_remote_ptr(ctx) || !out_vram_pa || !out_cpu_ptr || size == 0) return -1;
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return -1;
+
+    const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
+    uint32_t nslots = (uint32_t)((size + page2m - 1ULL) / page2m);
+    if (nslots == 0 || nslots > NVGPU_VK_BAR1_SLOTS) return -1;
+
+    pthread_mutex_lock(&st->bar1_lock);
+    if (!bar1_init_locked(st)) {
+        pthread_mutex_unlock(&st->bar1_lock);
+        return -1;
+    }
+
+    int start = -1;
+    for (uint32_t i = 0; i + nslots <= NVGPU_VK_BAR1_SLOTS; i++) {
+        bool free_run = true;
+        for (uint32_t k = 0; k < nslots; k++) {
+            if (st->bar1_slots[i + k].in_use) { free_run = false; i += k; break; }
+        }
+        if (free_run) { start = (int)i; break; }
+    }
+    if (start < 0) {
+        pthread_mutex_unlock(&st->bar1_lock);
+        return -1;
+    }
+
+    uint64_t vram_sz = (uint64_t)nslots * page2m;
+    uint64_t vram_align = (align > page2m) ? align : page2m;
+    uint64_t vram_pa = 0;
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
+
+    pthread_mutex_lock(&st->rm_lock);
+    int rc = nvgpu_vram_alloc_phys(rm, vram_sz, vram_align, &vram_pa);
+    pthread_mutex_unlock(&st->rm_lock);
+    if (rc != 0) {
+        pthread_mutex_unlock(&st->bar1_lock);
+        return -1;
+    }
+
+    for (uint32_t k = 0; k < nslots; k++) {
+        uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + (uint32_t)start + k;
+        uint64_t dpde[2] = {
+            1ULL | (0x10ULL << 3) | ((vram_pa + (uint64_t)k * page2m) & 0x000FFFFFFFFFF000ULL),
+            0ULL
+        };
+        nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, dpde, 16);
+        st->bar1_slots[(uint32_t)start + k] = (Bar1Slot){
+            .in_use    = true,
+            .vram_pa   = (k == 0) ? vram_pa : 0ULL,
+            .size      = (k == 0) ? vram_sz : 0ULL,
+            .num_slots = (k == 0) ? nslots : 0U,
+        };
+    }
+    vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+    usleep(20);
+
+    *out_vram_pa = vram_pa;
+    *out_cpu_ptr = (void *)(st->bar1_cpu + (uint64_t)(NVGPU_VK_BAR1_BASE_SLOT + (uint32_t)start) * page2m);
+    pthread_mutex_unlock(&st->bar1_lock);
+    return 0;
+}
+
+void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
+    (void)size;
+    if (!ctx || nvgpu_vk_is_remote_ptr(ctx)) return;
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st || !st->bar1_ready) return;
+
+    pthread_mutex_lock(&st->bar1_lock);
+    for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
+        if (st->bar1_slots[i].in_use && st->bar1_slots[i].vram_pa == vram_pa && st->bar1_slots[i].num_slots > 0) {
+            uint32_t nslots = st->bar1_slots[i].num_slots;
+            uint64_t vram_sz = st->bar1_slots[i].size;
+            uint64_t zero_dpde[2] = { 0ULL, 0ULL };
+            for (uint32_t k = 0; k < nslots; k++) {
+                uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + i + k;
+                nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, zero_dpde, 16);
+                memset(&st->bar1_slots[i + k], 0, sizeof(st->bar1_slots[i + k]));
+            }
+            vk_bar0_wr32(nvgpu_ctx_get_gsp(ctx), 0xB830B0U, 0x80000043U);
+            pthread_mutex_lock(&st->rm_lock);
+            nvgpu_vram_free_phys(nvgpu_ctx_get_rm(ctx), vram_pa, vram_sz);
+            pthread_mutex_unlock(&st->rm_lock);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&st->bar1_lock);
+}
+
+/* =========================================================================
+ * Direct NV_DISPLAY (VK_KHR_display) WSI Bridge
+ * ========================================================================= */
+int nvgpu_vk_disp_probe(NVGPUContext *ctx, NVGPUDisplayInfo *out_info) {
+    if (!ctx || !out_info) return -1;
+    memset(out_info, 0, sizeof(*out_info));
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        /* Brokered clients currently report 0 direct outputs (CAMetalLayer WSI active) */
+        return 0;
+    }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return -1;
+
+    pthread_mutex_lock(&st->rm_lock);
+    int rc = 0;
+    if (!st->disp) {
+        rc = nvgpu_disp_init(ctx, &st->disp, out_info);
+    } else {
+        rc = nvgpu_disp_probe(st->disp, out_info);
+    }
+    pthread_mutex_unlock(&st->rm_lock);
+    return rc;
+}
+
+int nvgpu_vk_disp_probe_singleton(NVGPUDisplayInfo *out_info) {
+    if (!out_info) return -1;
+    memset(out_info, 0, sizeof(*out_info));
+
+    /* Reuse active singleton context if already open; otherwise open temporarily */
+    NVGPUContext *ctx = NULL;
+    bool opened_here = false;
+    pthread_mutex_lock(&g_vk_singleton_lock);
+    if (g_vk_singleton_ctx) {
+        ctx = g_vk_singleton_ctx;
+        g_vk_singleton_refs++;
+    }
+    pthread_mutex_unlock(&g_vk_singleton_lock);
+
+    if (!ctx) {
+        if (nvgpu_vk_open(NULL, &ctx) != 0 || !ctx) return -1;
+        opened_here = true;
+    }
+
+    int rc = nvgpu_vk_disp_probe(ctx, out_info);
+
+    if (opened_here) {
+        nvgpu_vk_close(ctx);
+    } else {
+        pthread_mutex_lock(&g_vk_singleton_lock);
+        if (g_vk_singleton_refs > 0) g_vk_singleton_refs--;
+        pthread_mutex_unlock(&g_vk_singleton_lock);
+    }
+    return rc;
+}
+
+int nvgpu_vk_disp_scanout(NVGPUContext *ctx, uint32_t display_id,
+                          uint64_t vram_pa, uint32_t width, uint32_t height,
+                          uint32_t stride_bytes) {
+    if (!ctx || nvgpu_vk_is_remote_ptr(ctx)) return -1;
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return -1;
+
+    pthread_mutex_lock(&st->rm_lock);
+    if (!st->disp) {
+        NVGPUDisplayInfo tmp;
+        if (nvgpu_disp_init(ctx, &st->disp, &tmp) != 0) {
+            pthread_mutex_unlock(&st->rm_lock);
+            return -1;
+        }
+    }
+    int rc = nvgpu_disp_scanout_vram(st->disp, display_id, vram_pa, width, height, stride_bytes);
+    pthread_mutex_unlock(&st->rm_lock);
+    return rc;
+}
