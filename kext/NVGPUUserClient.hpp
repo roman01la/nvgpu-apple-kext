@@ -91,6 +91,8 @@ private:
     bool fAsyncRegistered;
     uint32_t fAsyncVectorMask;
     OSAsyncReference64 fAsyncRef;
+    volatile uint32_t fClientDied;
+    volatile uint32_t fClientClosed;
 };
 
 #endif /* NVGPU_USER_CLIENT_HPP */

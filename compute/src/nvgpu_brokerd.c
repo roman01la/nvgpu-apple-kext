@@ -38,6 +38,7 @@ static pthread_cond_t        g_clients_cond = PTHREAD_COND_INITIALIZER;
 static int                   g_active_clients = 0;
 #define MAX_TRACKED_CLIENTS  128
 static int                   g_client_socks[MAX_TRACKED_CLIENTS];
+static uint32_t              g_va_slot_mask = 0; /* 14 x 64 GB reclaimed GPU VA windows in [64 GB .. 960 GB) */
 
 static void active_client_register(int sock) {
     pthread_mutex_lock(&g_clients_mtx);
@@ -82,7 +83,8 @@ typedef struct TrackedChan  { uint32_t id; NVGPUVkChannel *ptr; } TrackedChan;
 typedef struct ClientState {
     int             sock;
     uint32_t        client_id;
-    bool            sent_slab[64];
+    int             va_slot;
+    uint32_t        sent_slab_gen[128];
 
     TrackedChan    *chans;
     uint32_t        chan_cnt, chan_cap, next_chan_id;
@@ -92,6 +94,9 @@ typedef struct ClientState {
 
     TrackedRange   *garts;
     uint32_t        gart_cnt, gart_cap;
+
+    TrackedRange   *bar1s;
+    uint32_t        bar1_cnt, bar1_cap;
 
     TrackedRange   *vas;
     uint32_t        va_cnt, va_cap;
@@ -196,9 +201,15 @@ static void client_cleanup(ClientState *cs) {
     for (uint32_t i = 0; i < cs->chan_cnt && !g_stop; i++) {
         if (cs->chans[i].ptr) nvgpu_vk_chan_destroy(g_ctx, cs->chans[i].ptr);
     }
-    /* 2. Unmap & free surviving VAs */
+    /* 2. Unmap surviving client VAs (do NOT push client util_vma_heap addresses
+     *    into rm->va_free_list, which is reserved for <16 GB broker channel GPFIFOs!).
+     *    Batch TLB invalidation once at the end instead of per-VA (avoids 20s stalls
+     *    when a UE5 client disconnects with 10,000+ VA mappings). */
     for (uint32_t i = 0; i < cs->va_cnt && !g_stop; i++) {
-        nvgpu_vk_va_free(g_ctx, cs->vas[i].addr, cs->vas[i].size);
+        nvgpu_vk_va_unbind(g_ctx, cs->vas[i].addr, cs->vas[i].size, false, false);
+    }
+    if (cs->va_cnt > 0 && !g_stop) {
+        nvgpu_vk_tlb_invalidate(g_ctx);
     }
     /* 3. Free surviving semaphores, VRAM, GART, and imported external refs */
     for (uint32_t i = 0; i < cs->sem_cnt && !g_stop; i++) {
@@ -210,14 +221,23 @@ static void client_cleanup(ClientState *cs) {
     for (uint32_t i = 0; i < cs->gart_cnt && !g_stop; i++) {
         nvgpu_vk_free_gart(g_ctx, cs->garts[i].addr, cs->garts[i].size);
     }
+    for (uint32_t i = 0; i < cs->bar1_cnt && !g_stop; i++) {
+        nvgpu_vk_free_bar1(g_ctx, cs->bar1s[i].addr, cs->bar1s[i].size);
+    }
     for (uint32_t i = 0; i < cs->ext_cnt && !g_stop; i++) {
         nvgpu_vk_broker_release_export(g_ctx, cs->ext_imports[i]);
     }
 
     int sock_to_unreg = cs->sock;
+    if (cs->va_slot >= 0 && cs->va_slot < 14) {
+        pthread_mutex_lock(&g_clients_mtx);
+        g_va_slot_mask &= ~(1U << cs->va_slot);
+        pthread_mutex_unlock(&g_clients_mtx);
+    }
     free(cs->chans);
     free(cs->vrams);
     free(cs->garts);
+    free(cs->bar1s);
     free(cs->vas);
     free(cs->sems);
     free(cs->ext_imports);
@@ -264,12 +284,23 @@ static void *client_thread_main(void *arg) {
                 NVGPUBrokerHelloResp hr;
                 memset(&hr, 0, sizeof(hr));
                 nvgpu_vk_get_info(g_ctx, &hr.info);
-                /* Partition [16 GB .. 960 GB) (< 1 TB 40-bit GPFIFO limit) into
-                 * 59 isolated 16 GB per-client GPU VA windows so concurrent OS
-                 * processes never collide on shared FERMI_VASPACE_A PTEs. */
-                uint64_t slot = (uint64_t)((cs->client_id - 1U) % 59U);
-                hr.info.client_va_base = (16ULL << 30) + slot * (16ULL << 30);
-                hr.info.client_va_size = (16ULL << 30);
+                /* Partition [64 GB .. 960 GB) (< 1 TB 40-bit GPFIFO limit) into
+                 * 14 isolated 64 GB per-client GPU VA windows (reclaimed on disconnect)
+                 * so UE5/DX12 games get 56+ GB of GPU VA without cross-process collision. */
+                if (cs->va_slot < 0) {
+                    pthread_mutex_lock(&g_clients_mtx);
+                    for (int sl = 0; sl < 14; sl++) {
+                        if (!(g_va_slot_mask & (1U << sl))) {
+                            g_va_slot_mask |= (1U << sl);
+                            cs->va_slot = sl;
+                            break;
+                        }
+                    }
+                    pthread_mutex_unlock(&g_clients_mtx);
+                }
+                uint64_t slot = (uint64_t)((cs->va_slot >= 0) ? cs->va_slot : (int)((cs->client_id - 1U) % 14U));
+                hr.info.client_va_base = (64ULL << 30) + slot * (64ULL << 30);
+                hr.info.client_va_size = (64ULL << 30);
                 int sem_fd = -1;
                 if (nvgpu_vk_broker_get_sem_pool(g_ctx, &sem_fd, &hr.sem_pool_size, &hr.sem_pool_gpu_va) != 0 || sem_fd < 0) {
                     send_reply(cs->sock, hdr.op, -EIO, NULL, 0, -1);
@@ -335,10 +366,11 @@ static void *client_thread_main(void *arg) {
                 }
                 resp.iova = iova;
                 int pass_fd = -1;
-                if (resp.slab_id < 64U && !cs->sent_slab[resp.slab_id]) {
+                uint32_t sgen = nvgpu_vk_broker_get_gart_slab_gen(g_ctx, resp.slab_id);
+                if (resp.slab_id < 128U && cs->sent_slab_gen[resp.slab_id] != sgen) {
                     pass_fd = slab_fd;
                     resp.has_fd = 1U;
-                    cs->sent_slab[resp.slab_id] = true;
+                    cs->sent_slab_gen[resp.slab_id] = sgen;
                 }
                 track_range_add(&cs->garts, &cs->gart_cnt, &cs->gart_cap, iova, req->size);
                 send_reply(cs->sock, hdr.op, 0, &resp, sizeof(resp), pass_fd);
@@ -457,11 +489,13 @@ static void *client_thread_main(void *arg) {
                 send_reply(cs->sock, hdr.op, 0, NULL, 0, -1);
                 break;
             }
-            case NVGPU_BOP_CHAN_SUBMIT: {
+            case NVGPU_BOP_CHAN_SUBMIT:
+            case NVGPU_BOP_CHAN_SUBMIT_ASYNC: {
+                bool send_ack = (hdr.op == NVGPU_BOP_CHAN_SUBMIT);
                 NVGPUBrokerChanSubmitReq *req = (NVGPUBrokerChanSubmitReq *)payload;
                 NVGPUVkChannel *ch = client_find_chan(cs, req->chan_id);
                 if (!ch) {
-                    send_reply(cs->sock, hdr.op, -EINVAL, NULL, 0, -1);
+                    if (send_ack) send_reply(cs->sock, hdr.op, -EINVAL, NULL, 0, -1);
                     break;
                 }
                 const uint8_t *p = payload + sizeof(*req);
@@ -472,7 +506,84 @@ static void *client_thread_main(void *arg) {
                 const NVGPUVkSemOp *signals = req->signal_count ? (const NVGPUVkSemOp *)p : NULL;
                 int rc = nvgpu_vk_chan_submit(g_ctx, ch, waits, req->wait_count,
                                               execs, req->exec_count, signals, req->signal_count);
+                if (send_ack) send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -EIO, NULL, 0, -1);
+                break;
+            }
+            case NVGPU_BOP_BAR1_ALLOC: {
+                static uint32_t s_bar1_log_cnt = 0;
+                NVGPUBrokerAllocReq *req = (NVGPUBrokerAllocReq *)payload;
+                NVGPUBrokerBar1AllocResp resp;
+                memset(&resp, 0, sizeof(resp));
+                uint64_t pa = 0, boff = 0;
+                if (nvgpu_vk_alloc_bar1_ex(g_ctx, req->size, req->align, &pa, &boff, NULL) != 0) {
+                    send_reply(cs->sock, hdr.op, -ENOMEM, NULL, 0, -1);
+                } else {
+                    track_range_add(&cs->bar1s, &cs->bar1_cnt, &cs->bar1_cap, pa, req->size);
+                    uint32_t lc = __atomic_fetch_add(&s_bar1_log_cnt, 1U, __ATOMIC_RELAXED);
+                    if (lc < 5U) {
+                        fprintf(stderr, "[broker] BAR1_ALLOC #%u client=%u size=%llu align=%llu pa=0x%llx off=0x%llx\n",
+                                lc, cs->client_id,
+                                (unsigned long long)req->size, (unsigned long long)req->align,
+                                (unsigned long long)pa, (unsigned long long)boff);
+                    }
+                    resp.vram_pa  = pa;
+                    resp.bar1_off = boff;
+                    resp.size     = req->size;
+                    send_reply(cs->sock, hdr.op, 0, &resp, sizeof(resp), -1);
+                }
+                break;
+            }
+            case NVGPU_BOP_BAR1_FREE: {
+                NVGPUBrokerFreeReq *req = (NVGPUBrokerFreeReq *)payload;
+                track_range_del(cs->bar1s, &cs->bar1_cnt, req->addr);
+                nvgpu_vk_free_bar1(g_ctx, req->addr, req->size);
+                send_reply(cs->sock, hdr.op, 0, NULL, 0, -1);
+                break;
+            }
+            case NVGPU_BOP_DISP_PROBE: {
+                NVGPUDisplayInfo di;
+                memset(&di, 0, sizeof(di));
+                int rc = nvgpu_vk_disp_probe(g_ctx, &di);
+                send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -ENODEV, &di, sizeof(di), -1);
+                break;
+            }
+            case NVGPU_BOP_DISP_SCANOUT: {
+                NVGPUBrokerDispScanoutReq *req = (NVGPUBrokerDispScanoutReq *)payload;
+                int rc = nvgpu_vk_disp_scanout(g_ctx, req->display_id, req->vram_pa,
+                                               req->width, req->height, req->stride_bytes);
                 send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -EIO, NULL, 0, -1);
+                break;
+            }
+            case NVGPU_BOP_DISP_SET_VRR: {
+                NVGPUBrokerDispVrrReq *req = (NVGPUBrokerDispVrrReq *)payload;
+                NVGPUDisplayVrrConfig cfg = {
+                    .display_id     = req->display_id,
+                    .enable         = req->enable != 0,
+                    .min_refresh_hz = req->min_refresh_hz,
+                    .max_refresh_hz = req->max_refresh_hz,
+                };
+                int rc = nvgpu_vk_disp_set_vrr(g_ctx, &cfg);
+                send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -ENODEV, NULL, 0, -1);
+                break;
+            }
+            case NVGPU_BOP_DISP_SET_HDR_METADATA: {
+                NVGPUBrokerDispHdrReq *req = (NVGPUBrokerDispHdrReq *)payload;
+                NVGPUDisplayHdr10Metadata meta;
+                memset(&meta, 0, sizeof(meta));
+                meta.display_id        = req->display_id;
+                meta.enable            = req->enable != 0;
+                meta.eotf              = req->eotf;
+                meta.bt2020            = req->bt2020 != 0;
+                memcpy(meta.primaries_x, req->primaries_x, sizeof(meta.primaries_x));
+                memcpy(meta.primaries_y, req->primaries_y, sizeof(meta.primaries_y));
+                meta.white_x           = req->white_x;
+                meta.white_y           = req->white_y;
+                meta.max_mastering_lum = req->max_mastering_lum;
+                meta.min_mastering_lum = req->min_mastering_lum;
+                meta.max_cll           = req->max_cll;
+                meta.max_fall          = req->max_fall;
+                int rc = nvgpu_vk_disp_set_hdr10_metadata(g_ctx, &meta);
+                send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -ENODEV, NULL, 0, -1);
                 break;
             }
             case NVGPU_BOP_CHAN_SYNC: {
@@ -535,10 +646,11 @@ static void *client_thread_main(void *arg) {
                 resp.export_id = tok.export_id;
                 resp.is_gart   = is_gart ? 1U : 0U;
                 int pass_fd = -1;
-                if (is_gart && resp.slab_id < 64U && !cs->sent_slab[resp.slab_id]) {
+                uint32_t sgen = is_gart ? nvgpu_vk_broker_get_gart_slab_gen(g_ctx, resp.slab_id) : 0U;
+                if (is_gart && resp.slab_id < 128U && cs->sent_slab_gen[resp.slab_id] != sgen) {
                     pass_fd = slab_fd;
                     resp.has_fd = 1U;
-                    cs->sent_slab[resp.slab_id] = true;
+                    cs->sent_slab_gen[resp.slab_id] = sgen;
                 }
                 track_u64_add(&cs->ext_imports, &cs->ext_cnt, &cs->ext_cap, tok.export_id);
                 send_reply(cs->sock, hdr.op, 0, &resp, sizeof(resp), pass_fd);
@@ -642,6 +754,7 @@ int main(int argc, char **argv) {
         if (!cs) { close(cfd); continue; }
         cs->sock      = cfd;
         cs->client_id = next_client_id++;
+        cs->va_slot   = -1;
         active_client_register(cfd);
         pthread_t th;
         if (pthread_create(&th, NULL, client_thread_main, cs) == 0) {
@@ -663,8 +776,16 @@ int main(int argc, char **argv) {
         if (g_client_socks[i] > 0)
             shutdown(g_client_socks[i], SHUT_RDWR);
     }
-    while (g_active_clients > 0)
-        pthread_cond_wait(&g_clients_cond, &g_clients_mtx);
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec += 3;
+    while (g_active_clients > 0) {
+        if (pthread_cond_timedwait(&g_clients_cond, &g_clients_mtx, &dl) == ETIMEDOUT) {
+            fprintf(stderr, "[broker] Warning: %d client thread(s) still blocked after 3s — proceeding with DART-safe GSP halt\n",
+                    g_active_clients);
+            break;
+        }
+    }
     pthread_mutex_unlock(&g_clients_mtx);
 
     printf("[broker] All client threads exited — performing DART-safe GSP halt...\n");

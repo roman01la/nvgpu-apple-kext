@@ -24,6 +24,8 @@ const NVGPUDeviceProps *nvgpu_ctx_get_props_ptr(const NVGPUContext *ctx);
 uint64_t          nvgpu_ctx_read_ptimer_ns(NVGPUContext *ctx);
 int               nvgpu_ctx_promote_gr_channel(NVGPURm *rm, NVGPUChannel *ch, NVGPUContext *ctx);
 int               nvgpu_ctx_create_nvdec_channel(NVGPUContext *ctx, NVGPUChannel *out_ch, uint32_t *out_cls_eng_id);
+int               nvgpu_ctx_create_nvenc_channel(NVGPUContext *ctx, NVGPUChannel *out_ch, uint32_t *out_cls_eng_id);
+int               nvgpu_ctx_create_ofa_channel(NVGPUContext *ctx, NVGPUChannel *out_ch, uint32_t *out_cls_eng_id);
 NVGPUVkState    **nvgpu_ctx_vk_state_slot(NVGPUContext *ctx);
 
 /* Broker-server internal helpers exported by nvgpu_vk.c to nvgpu_brokerd.c */
@@ -31,6 +33,7 @@ int nvgpu_vk_broker_get_sem_pool(NVGPUContext *ctx, int *out_fd, uint64_t *out_s
 int nvgpu_vk_broker_get_gart_slab(NVGPUContext *ctx, uint64_t iova, uint64_t size,
                                   uint32_t *out_slab_id, uint64_t *out_slab_off,
                                   uint64_t *out_slab_size, int *out_shm_fd);
+uint32_t nvgpu_vk_broker_get_gart_slab_gen(NVGPUContext *ctx, uint32_t slab_id);
 int nvgpu_vk_broker_export_mem(NVGPUContext *ctx, uint64_t phys_or_iova, uint64_t size,
                                bool is_gart, uint64_t *out_export_id,
                                uint32_t *out_slab_id, uint64_t *out_slab_off, uint64_t *out_slab_size);

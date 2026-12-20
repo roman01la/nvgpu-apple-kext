@@ -34,11 +34,41 @@ typedef struct NVGPUDisplayOutput {
     bool     connected;
     bool     edid_valid;
     uint32_t edid_size;
-    uint8_t  edid[256];
+    uint8_t  edid[512];
     uint32_t pref_width;
     uint32_t pref_height;
     uint32_t pref_refresh_hz;
+    /* Parsed EDID VRR / Adaptive-Sync capabilities */
+    bool     vrr_capable;
+    uint32_t vrr_min_hz;
+    uint32_t vrr_max_hz;
+    /* Parsed CTA-861.3 HDR10 Static Metadata capabilities */
+    bool     hdr10_supported;
+    uint32_t hdr_max_lum_nits;
+    uint32_t hdr_min_lum_nits;
 } NVGPUDisplayOutput;
+
+typedef struct NVGPUDisplayVrrConfig {
+    uint32_t display_id;
+    bool     enable;
+    uint32_t min_refresh_hz;
+    uint32_t max_refresh_hz;
+} NVGPUDisplayVrrConfig;
+
+typedef struct NVGPUDisplayHdr10Metadata {
+    uint32_t display_id;
+    bool     enable;
+    uint32_t eotf;              /* 0=SDR, 2=ST2084 PQ, 3=HLG */
+    float    primaries_x[3];    /* R, G, B CIE 1931 x */
+    float    primaries_y[3];    /* R, G, B CIE 1931 y */
+    float    white_x;
+    float    white_y;
+    float    max_mastering_lum; /* nits */
+    float    min_mastering_lum; /* nits */
+    uint16_t max_cll;           /* nits */
+    uint16_t max_fall;          /* nits */
+    bool     bt2020;
+} NVGPUDisplayHdr10Metadata;
 
 typedef struct NVGPUDisplayInfo {
     uint32_t disp_class;          /* e.g. 0xC970 / 0xCC70 / 0xCE70 */
@@ -65,6 +95,12 @@ int  nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info);
 int  nvgpu_disp_scanout_vram(NVGPUDisplay *disp, uint32_t display_id,
                              uint64_t vram_pa, uint32_t width, uint32_t height,
                              uint32_t stride_bytes);
+
+/* Configure VRR / G-Sync / Adaptive-Sync dynamic refresh on a connected display. */
+int  nvgpu_disp_set_vrr(NVGPUDisplay *disp, const NVGPUDisplayVrrConfig *cfg);
+
+/* Send CTA-861.3 HDR10 Static Metadata InfoFrame + BT.2020 colorimetry packet. */
+int  nvgpu_disp_set_hdr10_metadata(NVGPUDisplay *disp, const NVGPUDisplayHdr10Metadata *meta);
 
 #ifdef __cplusplus
 }

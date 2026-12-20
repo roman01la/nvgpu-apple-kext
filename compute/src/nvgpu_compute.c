@@ -2749,6 +2749,81 @@ int nvgpu_ctx_create_nvdec_channel(NVGPUContext *ctx, NVGPUChannel *out_ch, uint
     return 0;
 }
 
+int nvgpu_ctx_create_nvenc_channel(NVGPUContext *ctx, NVGPUChannel *out_ch, uint32_t *out_cls_eng_id) {
+    if (!ctx || !ctx->rm_ready || !out_ch) return -1;
+    uint32_t st = 0;
+    uint64_t nvenc_ctx_sz = 65536ULL;
+    NvGetConstructedFalconInfoParams *fi = (NvGetConstructedFalconInfoParams *)calloc(1, sizeof(*fi));
+    if (fi) {
+        if (nvgpu_rm_ctrl(&ctx->rm, ctx->rm.h_subdevice, 0x208001B0U, fi, sizeof(*fi), &st) == 0) {
+            for (uint32_t i = 0; i < fi->numConstructedFalcons && i < 64U; i++) {
+                uint32_t rb = fi->table[i].registerBase;
+                if (rb == 0x1c8000U || rb == 0x1c0000U || rb == 0x1c4000U || rb == 0x1cc000U) {
+                    if (fi->table[i].ctxBufferSize) nvenc_ctx_sz = fi->table[i].ctxBufferSize;
+                    break;
+                }
+            }
+        }
+        free(fi);
+    }
+
+    NvVideoAllocParamsLocal vpar = { (uint32_t)sizeof(NvVideoAllocParamsLocal), 0U, 0U };
+    if (nvgpu_channel_create_ex(&ctx->rm, out_ch,
+                                NV2080_ENGINE_TYPE_NVENC0, NVCFB7_VIDEO_ENCODER,
+                                0U, &vpar, sizeof(vpar),
+                                video_channel_promote_hook, &nvenc_ctx_sz) != 0) {
+        return -1;
+    }
+    if (out_cls_eng_id) {
+        typedef struct { uint32_t hObject, classEngineID, classID, engineID; } GetClsEngIdParams;
+        GetClsEngIdParams ce = { out_ch->h_engine, 0, 0, 0 };
+        *out_cls_eng_id = (nvgpu_rm_ctrl(&ctx->rm, out_ch->h_channel, 0x906F0101U, &ce, sizeof(ce), &st) == 0 && ce.classEngineID)
+                          ? ce.classEngineID : (0x001F0000U | NVCFB7_VIDEO_ENCODER);
+    }
+    return 0;
+}
+
+int nvgpu_ctx_create_ofa_channel(NVGPUContext *ctx, NVGPUChannel *out_ch, uint32_t *out_cls_eng_id) {
+    if (!ctx || !ctx->rm_ready || !out_ch) return -1;
+    uint32_t st = 0;
+    uint64_t ofa_ctx_sz = 65536ULL;
+    NvGetConstructedFalconInfoParams *fi = (NvGetConstructedFalconInfoParams *)calloc(1, sizeof(*fi));
+    if (fi) {
+        if (nvgpu_rm_ctrl(&ctx->rm, ctx->rm.h_subdevice, 0x208001B0U, fi, sizeof(*fi), &st) == 0) {
+            for (uint32_t i = 0; i < fi->numConstructedFalcons && i < 64U; i++) {
+                uint32_t rb = fi->table[i].registerBase;
+                if (rb == 0x1b0000U || rb == 0x1b8000U || rb == 0x800000U) {
+                    if (fi->table[i].ctxBufferSize) ofa_ctx_sz = fi->table[i].ctxBufferSize;
+                    break;
+                }
+            }
+        }
+        free(fi);
+    }
+
+    NvVideoAllocParamsLocal vpar = { (uint32_t)sizeof(NvVideoAllocParamsLocal), 0U, 0U };
+    uint32_t ofa_cls = NVCFFA_VIDEO_OFA;
+    int rc = nvgpu_channel_create_ex(&ctx->rm, out_ch,
+                                     NV2080_ENGINE_TYPE_OFA0, ofa_cls,
+                                     0U, &vpar, sizeof(vpar),
+                                     video_channel_promote_hook, &ofa_ctx_sz);
+    if (rc != 0) {
+        ofa_cls = NVD1FA_VIDEO_OFA;
+        rc = nvgpu_channel_create_ex(&ctx->rm, out_ch,
+                                     NV2080_ENGINE_TYPE_OFA0, ofa_cls,
+                                     0U, &vpar, sizeof(vpar),
+                                     video_channel_promote_hook, &ofa_ctx_sz);
+    }
+    if (rc != 0) return -1;
+    if (out_cls_eng_id) {
+        typedef struct { uint32_t hObject, classEngineID, classID, engineID; } GetClsEngIdParams;
+        GetClsEngIdParams ce = { out_ch->h_engine, 0, 0, 0 };
+        *out_cls_eng_id = (nvgpu_rm_ctrl(&ctx->rm, out_ch->h_channel, 0x906F0101U, &ce, sizeof(ce), &st) == 0 && ce.classEngineID)
+                          ? ce.classEngineID : (0x001F0000U | ofa_cls);
+    }
+    return 0;
+}
+
 NVGPUVkState **nvgpu_ctx_vk_state_slot(NVGPUContext *ctx) {
     return ctx ? &ctx->vk_state : NULL;
 }

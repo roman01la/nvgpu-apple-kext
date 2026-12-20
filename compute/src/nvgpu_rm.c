@@ -498,9 +498,16 @@ static inline uint64_t mmu_make_pde_vidmem(uint64_t next_pa) {
 
 static inline uint64_t mmu_make_pte_ex(uint64_t phys_addr, uint32_t aperture, uint8_t pte_kind) {
     /* VALID=1, APERTURE (0=VIDMEM, 2=SYS_COH), KIND=pte_kind[3:0] in bits 11:8
-     * VIDMEM: PCF=0x10 (REGULAR_RW_ATOMIC_CACHED_ACD -> cached in GPU L2!)
-     * SYSMEM: PCF=0x19 (REGULAR_RW_NO_ATOMIC_UNCACHED_ACD -> bypass GPU L2 so CPU writes are always visible!) */
-    uint64_t pcf = (aperture == NVGPU_MMU_APERTURE_VIDMEM) ? 0x10ULL : 0x19ULL;
+     * VIDMEM:        PCF=0x10 (REGULAR_RW_ATOMIC_CACHED_ACD -> cached in GPU L2!)
+     * SYSMEM_CACHED: PCF=0x18 (REGULAR_RW_NO_ATOMIC_CACHED_ACD -> 48 MB GPU L2 cached, flushed per submit!)
+     * SYSMEM_COH:    PCF=0x19 (REGULAR_RW_NO_ATOMIC_UNCACHED_ACD -> uncached for GPFIFO/semaphores) */
+    uint64_t pcf;
+    if (aperture == NVGPU_MMU_APERTURE_VIDMEM)
+        pcf = 0x10ULL;
+    else if (aperture == NVGPU_MMU_APERTURE_SYSMEM_CACHED)
+        pcf = 0x18ULL;
+    else
+        pcf = 0x19ULL;
     return 1ULL |
            (((uint64_t)(aperture & 3U)) << 1) |
            ((pcf & 0x1FULL) << 3) |
@@ -1155,7 +1162,7 @@ int nvgpu_channel_create_ex(NVGPURm *rm, NVGPUChannel *ch,
 
     ch_p.gpFifoOffset  = ch->gpfifo_gpu_va;
     ch_p.gpFifoEntries = NVGPU_GPFIFO_ENTRIES;
-    ch_p.flags         = (engine_type == NV2080_ENGINE_TYPE_GRAPHICS) ? 0U : (1U << 21);
+    ch_p.flags         = 0U; /* USERD_INDEX_PAGE_FIXED=FALSE: allow multiple COPY5/NVDEC0/GR0 channels */
     ch_p.hContextShare = ch->h_ctxshare;
     ch_p.hVASpace      = 0U; /* TSG channel uses hContextShare */
     ch_p.engineType    = (engine_type == NV2080_ENGINE_TYPE_GRAPHICS) ? 0U : engine_type;
@@ -1873,6 +1880,65 @@ int nvgpu_rm_init(NVGPURm *rm, NVGPUGsp *gsp) {
         goto fail;
     }
     rm->ce_ready = true;
+
+    /* 9. Query hardware ZCULL geometry for Mesa NVK Early-Z / Hi-Z occlusion culling */
+    {
+        struct {
+            uint32_t widthAlignPixels;
+            uint32_t heightAlignPixels;
+            uint32_t pixelSquaresByAliquots;
+            uint32_t aliquotTotal;
+            uint32_t zcullRegionByteMultiplier;
+            uint32_t zcullRegionHeaderSize;
+            uint32_t zcullSubregionHeaderSize;
+            uint32_t subregionCount;
+            uint32_t subregionWidthAlignPixels;
+            uint32_t subregionHeightAlignPixels;
+        } zc;
+        memset(&zc, 0, sizeof(zc));
+        uint32_t zst = 0;
+        int zrc = nvgpu_rm_ctrl(rm, rm->h_subdevice, 0x20801206U /* NV2080_CTRL_CMD_GR_GET_ZCULL_INFO */,
+                                &zc, sizeof(zc), &zst);
+        if (zrc != 0 || zc.aliquotTotal == 0) {
+            /* Fallback: NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_ZCULL_INFO (8 engines) */
+            struct {
+                uint32_t vals[8][10];
+            } kzc;
+            memset(&kzc, 0, sizeof(kzc));
+            if (nvgpu_rm_ctrl(rm, rm->h_subdevice, 0x20800a2cU, &kzc, sizeof(kzc), &zst) == 0 &&
+                kzc.vals[0][3] > 0) {
+                memcpy(&zc, &kzc.vals[0][0], sizeof(zc));
+                zrc = 0;
+            }
+        }
+        if (zrc == 0 && zc.aliquotTotal > 0 && zc.pixelSquaresByAliquots > 0 &&
+            zc.subregionCount > 0 && zc.subregionCount <= 16U &&
+            zc.subregionWidthAlignPixels > 0 && zc.subregionHeightAlignPixels > 0) {
+            rm->zcull_info.width_align_pixels            = zc.widthAlignPixels;
+            rm->zcull_info.height_align_pixels           = zc.heightAlignPixels;
+            rm->zcull_info.pixel_squares_by_aliquots     = zc.pixelSquaresByAliquots;
+            rm->zcull_info.aliquot_total                 = zc.aliquotTotal;
+            rm->zcull_info.zcull_region_byte_multiplier  = zc.zcullRegionByteMultiplier;
+            rm->zcull_info.zcull_region_header_size      = zc.zcullRegionHeaderSize;
+            rm->zcull_info.zcull_subregion_header_size   = zc.zcullSubregionHeaderSize;
+            rm->zcull_info.subregion_count               = zc.subregionCount;
+            rm->zcull_info.subregion_width_align_pixels  = zc.subregionWidthAlignPixels;
+            rm->zcull_info.subregion_height_align_pixels = zc.subregionHeightAlignPixels;
+            rm->zcull_info.ctxsw_size = zc.aliquotTotal * zc.zcullRegionByteMultiplier +
+                                        zc.zcullRegionHeaderSize + zc.zcullSubregionHeaderSize;
+            rm->zcull_info.ctxsw_align = 4096U;
+            rm->has_zcull_info = true;
+            printf("[rm] ZCULL enabled: align=%ux%u px_per_aliq=%u aliq_total=%u subregions=%u (%ux%u) mult=%u hdr=%u/%u\n",
+                   zc.widthAlignPixels, zc.heightAlignPixels, zc.pixelSquaresByAliquots,
+                   zc.aliquotTotal, zc.subregionCount,
+                   zc.subregionWidthAlignPixels, zc.subregionHeightAlignPixels,
+                   zc.zcullRegionByteMultiplier, zc.zcullRegionHeaderSize, zc.zcullSubregionHeaderSize);
+        } else {
+            fprintf(stderr, "[rm] ZCULL query unavailable (rc=%d st=0x%x aliq=%u)\n",
+                    zrc, zst, zc.aliquotTotal);
+        }
+    }
+
     (void)alt_ce_cands; (void)alt_ce_cnt;
     return 0;
 

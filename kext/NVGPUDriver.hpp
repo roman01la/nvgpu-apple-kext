@@ -15,6 +15,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/pwr_mgt/IOPM.h>
 
 #include "../include/nvgpu_shared.h"
 
@@ -36,6 +37,8 @@ public:
     virtual void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
     virtual bool willTerminate(IOService *provider, IOOptionBits options) APPLE_KEXT_OVERRIDE;
     virtual void free(void) APPLE_KEXT_OVERRIDE;
+    virtual IOReturn setPowerState(unsigned long powerStateOrdinal,
+                                   IOService *whatDevice) APPLE_KEXT_OVERRIDE;
 
     /* Accessors for NVGPUUserClient */
     IOPCIDevice *getPCIDevice(void) const { return fPCIDevice; }
@@ -53,6 +56,10 @@ public:
     IOReturn configureIRQ(const NVGPUIRQConfig *cfg);
     IOReturn resetDevice(uint32_t resetType);
     IOReturn setBusControl(bool memEnable, bool busLeadEnable);
+    IOReturn quiesceDevice(bool forceReset);
+
+    void clientDidOpen(NVGPUUserClient *client);
+    void clientDidClose(NVGPUUserClient *client, bool dirtyClose);
 
     void registerNotificationClient(NVGPUUserClient *client);
     void unregisterNotificationClient(NVGPUUserClient *client);
@@ -71,6 +78,7 @@ private:
     IOWorkLoop *fWorkLoop;
     IOLock *fClientLock;
     IOLock *fMMIOLock;
+    IOLock *fResetLock;
 
     IOMemoryMap *fBarMaps[NVGPU_MAX_BARS];
     uint32_t fNumBars;
@@ -86,7 +94,10 @@ private:
     uint32_t fMSIXTableSize;
 
     NVGPUUserClient *fNotifyClient;
+    uint32_t fActiveClientCount;
+    volatile uint32_t fBusLeadEnabled;
     volatile uint32_t fTerminated;
+    bool fPMInited;
     uint64_t fDartPageSize;
 };
 

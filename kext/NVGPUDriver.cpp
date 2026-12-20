@@ -23,6 +23,18 @@ OSDefineMetaClassAndStructors(NVGPUDriver, IOService)
 
 static const char *kLogPrefix = "NVGPUDirect";
 
+enum {
+    kNVGPUPowerStateOff   = 0,
+    kNVGPUPowerStateOn    = 1,
+    kNVGPUPowerStateCount = 2
+};
+
+static IOPMPowerState gNVGPUPowerStates[kNVGPUPowerStateCount] = {
+    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn,
+      0, 0, 0, 0, 0, 0, 0, 0 }
+};
+
 static inline uint32_t pcieSizeCodeToBytes(uint32_t code) {
     if (code > 5) {
         return 128;
@@ -52,6 +64,7 @@ bool NVGPUDriver::init(OSDictionary *dictionary) {
     fWorkLoop = nullptr;
     fClientLock = nullptr;
     fMMIOLock = nullptr;
+    fResetLock = nullptr;
     fNumBars = 0;
     fSharedIRQMem = nullptr;
     fSharedIRQPage = nullptr;
@@ -59,7 +72,10 @@ bool NVGPUDriver::init(OSDictionary *dictionary) {
     fIRQType = 0;
     fMSIXTableSize = 0;
     fNotifyClient = nullptr;
+    fActiveClientCount = 0;
+    fBusLeadEnabled = 0;
     fTerminated = 0;
+    fPMInited = false;
     fDartPageSize = PAGE_SIZE;
 
     for (uint32_t i = 0; i < NVGPU_MAX_BARS; i++) {
@@ -113,16 +129,25 @@ bool NVGPUDriver::start(IOService *provider) {
 
     fClientLock = IOLockAlloc();
     fMMIOLock = IOLockAlloc();
+    fResetLock = IOLockAlloc();
     fWorkLoop = IOWorkLoop::workLoop();
-    if (!fClientLock || !fMMIOLock || !fWorkLoop) {
+    if (!fClientLock || !fMMIOLock || !fResetLock || !fWorkLoop) {
         IOLog("%s: failed to allocate locks/workloop\n", kLogPrefix);
         stop(provider);
         return false;
     }
 
-    /* Enable PCIe Memory Space and Bus Leading (DMA) */
+    /*
+     * DART SAFETY: Explicitly keep PCIe Bus Master (DMA) DISABLED at boot/probe/hotplug!
+     * An externally-powered eGPU can retain live GSP RISC-V state across a macOS reboot
+     * or sleep/wake; enabling Bus Master before userspace resets the GPU and maps DART
+     * buffers causes an immediate AppleT8110DART panic. Userspace explicitly calls
+     * setBusControl(true, true) only after DART mappings are ready.
+     */
+    fPCIDevice->setBusLeadEnable(false);
     fPCIDevice->setMemoryEnable(true);
-    fPCIDevice->setBusLeadEnable(true);
+    (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+    __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
 
     /*
      * Tune PCIe MPS (to safe minimum supported across root -> USB4 bridges -> GPU)
@@ -202,6 +227,12 @@ bool NVGPUDriver::start(IOService *provider) {
           kLogPrefix, vendor, device,
           fPCIDevice->getBusNumber(), fPCIDevice->getDeviceNumber(), fPCIDevice->getFunctionNumber(),
           speed, width, fNumBars, fNumIRQVectors, fIRQType, fMSIXTableSize);
+
+    /* Register with IOKit Power Management so sleep/wake safely quiesces Bus Master DMA */
+    PMinit();
+    provider->joinPMtree(this);
+    registerPowerDriver(this, gNVGPUPowerStates, kNVGPUPowerStateCount);
+    fPMInited = true;
 
     registerService();
     return true;
@@ -592,11 +623,31 @@ bool NVGPUDriver::willTerminate(IOService *provider, IOOptionBits options) {
         }
     }
 
+    /* Immediately block upstream PCIe DMA if the device is still on the bus */
+    if (fPCIDevice && fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU) {
+        fPCIDevice->setBusLeadEnable(false);
+        (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+    }
+    __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+
     return super::willTerminate(provider, options);
 }
 
 void NVGPUDriver::stop(IOService *provider) {
     __atomic_store_n(&fTerminated, 1, __ATOMIC_RELEASE);
+
+    if (fPCIDevice && fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU) {
+        fPCIDevice->setBusLeadEnable(false);
+        (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+        IOSleep(2);
+    }
+    __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+
+    if (fPMInited) {
+        PMstop();
+        fPMInited = false;
+    }
+
     teardownInterrupts();
 
     for (uint32_t i = 0; i < NVGPU_MAX_BARS; i++) {
@@ -627,6 +678,11 @@ void NVGPUDriver::stop(IOService *provider) {
     if (fWorkLoop) {
         fWorkLoop->release();
         fWorkLoop = nullptr;
+    }
+
+    if (fResetLock) {
+        IOLockFree(fResetLock);
+        fResetLock = nullptr;
     }
 
     if (fMMIOLock) {
@@ -811,17 +867,140 @@ IOReturn NVGPUDriver::configureIRQ(const NVGPUIRQConfig *cfg) {
     return kIOReturnSuccess;
 }
 
-IOReturn NVGPUDriver::resetDevice(uint32_t resetType) {
-    if (!fPCIDevice || isTerminated()) {
+IOReturn NVGPUDriver::quiesceDevice(bool forceReset) {
+    if (!fPCIDevice || !fResetLock) {
         return kIOReturnNotReady;
     }
 
-    /* Disable interrupts across reset */
+    IOLockLock(fResetLock);
+
+    /* 1. Disable all IRQ sources first so no MSI/MSI-X races with teardown */
     for (uint32_t i = 0; i < fNumIRQVectors; i++) {
         if (fIRQSources[i]) {
             fIRQSources[i]->disable();
         }
     }
+
+    bool present = (fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU);
+    if (!present) {
+        __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+        IOLockUnlock(fResetLock);
+        return kIOReturnNotAttached;
+    }
+
+    /*
+     * 2. Disable PCIe Bus Master IMMEDIATELY and flush posted config write so the
+     *    endpoint cannot emit any upstream DMA TLPs toward AppleT8110DART.
+     */
+    fPCIDevice->setBusLeadEnable(false);
+    (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+    __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+
+    /* 3. Allow any in-flight USB4/PCIe upstream TLPs to drain before FLR or DART unmap */
+    IOSleep(5);
+
+    IOReturn ret = kIOReturnSuccess;
+    if (forceReset && !isTerminated()) {
+        IOLog("%s: quiescing active/dirty GPU via PCIe FLR before DART unmap/sleep\n", kLogPrefix);
+        ret = fPCIDevice->reset(kIOPCIDeviceResetTypeFunctionReset, kIOPCIDeviceResetOptionNone);
+        /* Restore MMIO access & safe link tuning, but keep Bus Master STRICTLY OFF */
+        fPCIDevice->setBusLeadEnable(false);
+        fPCIDevice->setMemoryEnable(true);
+        (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+        __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+        if (ret == kIOReturnSuccess) {
+            tunePCIeLink(/* reqMPS */ 0xFFFFFFFFU, /* reqMRRS */ 4096, nullptr);
+        }
+        IOSleep(10);
+        IOLog("%s: quiesce FLR completed (ret=0x%x, BME=0)\n", kLogPrefix, ret);
+    }
+
+    IOLockUnlock(fResetLock);
+    return ret;
+}
+
+IOReturn NVGPUDriver::setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) {
+    (void)whatDevice;
+    if (isTerminated() || !fPCIDevice) {
+        return kIOPMAckImplied;
+    }
+
+    if (powerStateOrdinal == kNVGPUPowerStateOff) {
+        bool wasActive = (__atomic_load_n(&fBusLeadEnabled, __ATOMIC_ACQUIRE) != 0);
+        IOLog("%s: entering sleep (wasActive=%u) — disabling PCIe Bus Master%s\n",
+              kLogPrefix, wasActive ? 1 : 0, wasActive ? " + FLR" : "");
+        quiesceDevice(/* forceReset */ wasActive);
+    } else if (powerStateOrdinal == kNVGPUPowerStateOn) {
+        if (fResetLock) {
+            IOLockLock(fResetLock);
+        }
+        if (fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU) {
+            /* Never auto-enable Bus Master on wake; keep BME=0 until userspace re-initializes */
+            fPCIDevice->setBusLeadEnable(false);
+            fPCIDevice->setMemoryEnable(true);
+            (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+            __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+            tunePCIeLink(/* reqMPS */ 0xFFFFFFFFU, /* reqMRRS */ 4096, nullptr);
+        }
+        if (fResetLock) {
+            IOLockUnlock(fResetLock);
+        }
+        IOLog("%s: woke from sleep (MMIO=1, BME=0)\n", kLogPrefix);
+    }
+
+    return kIOPMAckImplied;
+}
+
+void NVGPUDriver::clientDidOpen(NVGPUUserClient *client) {
+    (void)client;
+    if (!fClientLock) return;
+    IOLockLock(fClientLock);
+    fActiveClientCount++;
+    IOLockUnlock(fClientLock);
+}
+
+void NVGPUDriver::clientDidClose(NVGPUUserClient *client, bool dirtyClose) {
+    (void)client;
+    uint32_t remaining = 0;
+    if (fClientLock) {
+        IOLockLock(fClientLock);
+        if (fActiveClientCount > 0) {
+            fActiveClientCount--;
+        }
+        remaining = fActiveClientCount;
+        IOLockUnlock(fClientLock);
+    }
+
+    if (dirtyClose) {
+        /*
+         * Client crashed (SIGKILL/fault) or closed while DMA buffers were still mapped!
+         * Halt all GPU DMA & issue FLR BEFORE NVGPUUserClient::releaseAllDMABuffers()
+         * unmaps DART PTEs so AppleT8110DART can never panic.
+         */
+        quiesceDevice(/* forceReset */ true);
+    } else if (remaining == 0) {
+        /* Last client closed cleanly: disable Bus Master & IRQs while idle */
+        quiesceDevice(/* forceReset */ false);
+    }
+}
+
+IOReturn NVGPUDriver::resetDevice(uint32_t resetType) {
+    if (!fPCIDevice || !fResetLock || isTerminated()) {
+        return kIOReturnNotReady;
+    }
+
+    IOLockLock(fResetLock);
+
+    /* Disable interrupts and Bus Master across reset so no DMA races with FLR */
+    for (uint32_t i = 0; i < fNumIRQVectors; i++) {
+        if (fIRQSources[i]) {
+            fIRQSources[i]->disable();
+        }
+    }
+    fPCIDevice->setBusLeadEnable(false);
+    (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+    __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+    IOSleep(2);
 
     tIOPCIDeviceResetTypes pciReset =
         (resetType == NVGPU_RESET_HOT) ? kIOPCIDeviceResetTypeHotReset
@@ -830,12 +1009,16 @@ IOReturn NVGPUDriver::resetDevice(uint32_t resetType) {
     IOLog("%s: initiating PCIe reset (type=%u)\n", kLogPrefix, resetType);
     IOReturn ret = fPCIDevice->reset(pciReset, kIOPCIDeviceResetOptionNone);
     if (ret == kIOReturnSuccess) {
+        /* Keep Bus Master OFF after reset; userspace enables it once DART buffers are ready */
+        fPCIDevice->setBusLeadEnable(false);
         fPCIDevice->setMemoryEnable(true);
-        fPCIDevice->setBusLeadEnable(true);
+        (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+        __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
         /* Re-apply safe MPS/MRRS tuning after PCIe reset */
         tunePCIeLink(/* reqMPS */ 0xFFFFFFFFU, /* reqMRRS */ 4096, nullptr);
     }
-    IOLog("%s: PCIe reset completed (ret=0x%x)\n", kLogPrefix, ret);
+    IOLog("%s: PCIe reset completed (ret=0x%x, BME=0)\n", kLogPrefix, ret);
+    IOLockUnlock(fResetLock);
     return ret;
 }
 
@@ -843,8 +1026,25 @@ IOReturn NVGPUDriver::setBusControl(bool memEnable, bool busLeadEnable) {
     if (!fPCIDevice || isTerminated()) {
         return kIOReturnNotReady;
     }
-    fPCIDevice->setMemoryEnable(memEnable);
-    fPCIDevice->setBusLeadEnable(busLeadEnable);
+    if (fResetLock) {
+        IOLockLock(fResetLock);
+    }
+    if (!busLeadEnable) {
+        fPCIDevice->setBusLeadEnable(false);
+        fPCIDevice->setMemoryEnable(memEnable);
+        (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+        __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+        /* Drain any in-flight PCIe DMA TLPs before userspace unmaps DART buffers */
+        IOSleep(2);
+    } else {
+        fPCIDevice->setMemoryEnable(memEnable);
+        fPCIDevice->setBusLeadEnable(true);
+        (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+        __atomic_store_n(&fBusLeadEnabled, 1, __ATOMIC_RELEASE);
+    }
+    if (fResetLock) {
+        IOLockUnlock(fResetLock);
+    }
     return kIOReturnSuccess;
 }
 

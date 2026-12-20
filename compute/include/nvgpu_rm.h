@@ -44,8 +44,9 @@ extern "C" {
 #define NV2080_ENGINE_TYPE_COPY2      0x0000000BU
 
 /* MMU v3 Page Aperture */
-#define NVGPU_MMU_APERTURE_VIDMEM     0U /* GDDR7 VRAM */
-#define NVGPU_MMU_APERTURE_SYSMEM_COH 2U /* Coherent DART sysmem */
+#define NVGPU_MMU_APERTURE_VIDMEM        0U /* GDDR7 VRAM (PCF=0x10 L2-cached) */
+#define NVGPU_MMU_APERTURE_SYSMEM_COH    2U /* Coherent DART sysmem (PCF=0x19 uncached, for GPFIFO/semaphores) */
+#define NVGPU_MMU_APERTURE_SYSMEM_CACHED 6U /* Coherent DART sysmem (hw_ap=2, PCF=0x18 48MB L2-cached!) */
 
 /* =========================================================================
  * 57-bit Blackwell MMU v3 Page Table Pool (lives in GDDR7 VRAM, lazily zeroed)
@@ -133,6 +134,22 @@ typedef struct NVGPUVramAlloc {
     bool     in_use;
 } NVGPUVramAlloc;
 
+/* Hardware ZCULL geometry (matches NV2080_CTRL_GR_GET_ZCULL_INFO_PARAMS & Mesa nv_zcull_device_info) */
+typedef struct NVGPUZcullInfo {
+    uint32_t width_align_pixels;
+    uint32_t height_align_pixels;
+    uint32_t pixel_squares_by_aliquots;
+    uint32_t aliquot_total;
+    uint32_t zcull_region_byte_multiplier;
+    uint32_t zcull_region_header_size;
+    uint32_t zcull_subregion_header_size;
+    uint32_t subregion_count;
+    uint32_t subregion_width_align_pixels;
+    uint32_t subregion_height_align_pixels;
+    uint32_t ctxsw_size;
+    uint32_t ctxsw_align;
+} NVGPUZcullInfo;
+
 /* =========================================================================
  * Main RM / Device Context (owns Client, Device, Subdevice, VASpace, MMU, VRAM)
  * ========================================================================= */
@@ -175,6 +192,10 @@ typedef struct NVGPURm {
     NVGPUChannel ce2_chan;
     bool         ce2_ready;
     uint32_t     ce2_engine_type;
+
+    /* Hardware ZCULL geometry queried via NV2080_CTRL_CMD_GR_GET_ZCULL_INFO */
+    bool           has_zcull_info;
+    NVGPUZcullInfo zcull_info;
 } NVGPURm;
 
 /* =========================================================================

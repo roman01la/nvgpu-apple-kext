@@ -26,8 +26,10 @@
 
 #define NVGPU_BROKER_DEFAULT_SOCK  "/tmp/nvgpu_rtx5070.sock"
 #define NVGPU_BROKER_MAGIC         0x4E56424BU /* "NVBK" */
-#define NVGPU_BROKER_PROTO_VER     1U
+#define NVGPU_BROKER_PROTO_VER     2U
 #define NVGPU_EXT_MEM_MAGIC        0x4E56454D58543031ULL /* "NVEMXT01" */
+/* Last 64 bytes of the 1 MB shared semaphore pool hold the cross-process MSI-X futex epoch */
+#define NVGPU_VK_IRQ_EPOCH_OFFSET  (1048576U - 64U)
 
 enum NVGPUBrokerOp {
     NVGPU_BOP_HELLO           = 1,
@@ -55,6 +57,13 @@ enum NVGPUBrokerOp {
     NVGPU_BOP_MEM_IMPORT       = 23,
     NVGPU_BOP_MEM_RELEASE_EXT  = 24,
     NVGPU_BOP_PING             = 25,
+    NVGPU_BOP_CHAN_SUBMIT_ASYNC = 26,
+    NVGPU_BOP_BAR1_ALLOC       = 27,
+    NVGPU_BOP_BAR1_FREE        = 28,
+    NVGPU_BOP_DISP_PROBE       = 29,
+    NVGPU_BOP_DISP_SCANOUT     = 30,
+    NVGPU_BOP_DISP_SET_VRR     = 31,
+    NVGPU_BOP_DISP_SET_HDR_METADATA = 32,
 };
 
 typedef struct NVGPUBrokerHdr {
@@ -85,6 +94,42 @@ typedef struct NVGPUBrokerAllocGartResp {
     uint32_t slab_id;
     uint32_t has_fd; /* 1 if shm_fd attached via SCM_RIGHTS */
 } NVGPUBrokerAllocGartResp;
+
+typedef struct NVGPUBrokerBar1AllocResp {
+    uint64_t vram_pa;
+    uint64_t bar1_off;
+    uint64_t size;
+} NVGPUBrokerBar1AllocResp;
+
+typedef struct NVGPUBrokerDispScanoutReq {
+    uint64_t vram_pa;
+    uint32_t display_id;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+} NVGPUBrokerDispScanoutReq;
+
+typedef struct NVGPUBrokerDispVrrReq {
+    uint32_t display_id;
+    uint32_t enable;
+    uint32_t min_refresh_hz;
+    uint32_t max_refresh_hz;
+} NVGPUBrokerDispVrrReq;
+
+typedef struct NVGPUBrokerDispHdrReq {
+    uint32_t display_id;
+    uint32_t enable;
+    uint32_t eotf;
+    uint32_t bt2020;
+    float    primaries_x[3];
+    float    primaries_y[3];
+    float    white_x;
+    float    white_y;
+    float    max_mastering_lum;
+    float    min_mastering_lum;
+    uint16_t max_cll;
+    uint16_t max_fall;
+} NVGPUBrokerDispHdrReq;
 
 typedef struct NVGPUBrokerFreeReq {
     uint64_t addr;

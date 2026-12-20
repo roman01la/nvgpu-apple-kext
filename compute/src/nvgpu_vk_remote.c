@@ -12,6 +12,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <os/os_sync_wait_on_address.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +23,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define REMOTE_MAX_SLABS 64U
+#define REMOTE_MAX_SLABS 128U
 #define REMOTE_MAX_SEMS  65536U
 #define REMOTE_SEM_STRIDE 16U
 
@@ -48,6 +49,25 @@ struct NVGPUVkRemoteCtx {
     /* Zero-copy mmap'd 16 MB DART-pinned GART slabs (received lazily via SCM_RIGHTS) */
     pthread_mutex_t   slab_lock;
     RemoteSlabMap     slabs[REMOTE_MAX_SLABS];
+
+    /* 100 ms lock-free cache for NVGPU_BOP_GET_VRAM_USED (avoids RHISubmissionThread
+     * hammering r->rpc_lock on every UE5 QueryVideoMemoryInfo / vkGetPhysicalDeviceMemoryProperties2) */
+    uint64_t          cached_vram_used;
+    uint64_t          cached_vram_used_ns;
+
+    /* 100 ms lock-free calibrated PTIMER offset (gpu_ns = host_mono_ns + offset) */
+    int64_t           cached_ptimer_offset_ns;
+    uint64_t          cached_ptimer_cal_ns;
+
+    /* Lazy read/write Write-Combining BAR1 aperture mapping (direct zero-copy GDDR7 access,
+     * zero DMA buffers / zero IRQ registration on this lightweight IOKit user client). */
+    bool              bar1_tried;
+    bool              bar1_mapped;
+    NVGPUClient       bar1_client;
+    volatile uint8_t *bar1_cpu;
+    size_t            bar1_size;
+    uint32_t          bar1_active_allocs;
+    uint64_t          bar1_flush_off;
 };
 
 static pthread_mutex_t   g_rem_singleton_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -152,6 +172,15 @@ static void *remote_map_slab(NVGPUVkRemoteCtx *r, uint32_t slab_id, uint64_t sla
         return NULL;
     }
     pthread_mutex_lock(&r->slab_lock);
+    if (recv_fd >= 0 && r->slabs[slab_id].mapped) {
+        /* Broker reclaimed and reallocated this slab slot with a new generation FD */
+        munmap(r->slabs[slab_id].cpu, (size_t)r->slabs[slab_id].size);
+        close(r->slabs[slab_id].fd);
+        r->slabs[slab_id].mapped = false;
+        r->slabs[slab_id].cpu    = NULL;
+        r->slabs[slab_id].fd     = -1;
+        r->slabs[slab_id].size   = 0;
+    }
     if (!r->slabs[slab_id].mapped) {
         if (recv_fd < 0) {
             pthread_mutex_unlock(&r->slab_lock);
@@ -183,6 +212,12 @@ static void remote_destroy_now(NVGPUVkRemoteCtx *r) {
             close(r->slabs[i].fd);
             r->slabs[i].mapped = false;
         }
+    }
+    if (r->bar1_mapped) {
+        nvgpu_unmap_bar(&r->bar1_client, 1);
+        nvgpu_close(&r->bar1_client);
+        r->bar1_mapped = false;
+        r->bar1_cpu = NULL;
     }
     if (r->sem_cpu && r->sem_size) munmap(r->sem_cpu, (size_t)r->sem_size);
     if (r->sem_fd >= 0) close(r->sem_fd);
@@ -312,9 +347,16 @@ int nvgpu_vk_remote_get_info(NVGPUContext *ctx, NVGPUVkDeviceInfo *out_info) {
 
 uint64_t nvgpu_vk_remote_get_vram_used(NVGPUContext *ctx) {
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    uint64_t now = rem_now_ns();
+    uint64_t ts  = __atomic_load_n(&r->cached_vram_used_ns, __ATOMIC_ACQUIRE);
+    if (ts != 0 && now >= ts && (now - ts) < 100000000ULL)
+        return __atomic_load_n(&r->cached_vram_used, __ATOMIC_RELAXED);
+
     uint64_t v = 0;
     if (remote_rpc(r, NVGPU_BOP_GET_VRAM_USED, NULL, 0, -1, &v, sizeof(v), NULL, NULL) != 0)
-        return 0;
+        return __atomic_load_n(&r->cached_vram_used, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->cached_vram_used, v, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->cached_vram_used_ns, rem_now_ns(), __ATOMIC_RELEASE);
     return v;
 }
 
@@ -327,9 +369,21 @@ uint64_t nvgpu_vk_remote_get_vram_used_active(void) {
 
 uint64_t nvgpu_vk_remote_get_gpu_timestamp(NVGPUContext *ctx) {
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    uint64_t now = rem_now_ns();
+    uint64_t cal = __atomic_load_n(&r->cached_ptimer_cal_ns, __ATOMIC_ACQUIRE);
+    if (cal != 0 && now >= cal && (now - cal) < 100000000ULL) {
+        int64_t off = __atomic_load_n(&r->cached_ptimer_offset_ns, __ATOMIC_RELAXED);
+        return (uint64_t)((int64_t)now + off);
+    }
+
+    uint64_t t0 = rem_now_ns();
     uint64_t v = 0;
     if (remote_rpc(r, NVGPU_BOP_GET_TIMESTAMP, NULL, 0, -1, &v, sizeof(v), NULL, NULL) != 0)
-        return 0;
+        return (cal != 0) ? (uint64_t)((int64_t)now + __atomic_load_n(&r->cached_ptimer_offset_ns, __ATOMIC_RELAXED)) : 0ULL;
+    uint64_t t1 = rem_now_ns();
+    uint64_t mid = t0 + ((t1 - t0) >> 1);
+    __atomic_store_n(&r->cached_ptimer_offset_ns, (int64_t)v - (int64_t)mid, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->cached_ptimer_cal_ns, t1, __ATOMIC_RELEASE);
     return v;
 }
 
@@ -347,6 +401,7 @@ int nvgpu_vk_remote_alloc_vram(NVGPUContext *ctx, uint64_t size, uint64_t align,
     uint64_t phys = 0;
     if (remote_rpc(r, NVGPU_BOP_ALLOC_VRAM, &req, sizeof(req), -1, &phys, sizeof(phys), NULL, NULL) != 0)
         return -1;
+    __atomic_store_n(&r->cached_vram_used_ns, 0ULL, __ATOMIC_RELEASE);
     if (out_phys) *out_phys = phys;
     return 0;
 }
@@ -355,6 +410,7 @@ void nvgpu_vk_remote_free_vram(NVGPUContext *ctx, uint64_t phys, uint64_t size) 
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
     NVGPUBrokerFreeReq req = { .addr = phys, .size = size };
     remote_rpc(r, NVGPU_BOP_FREE_VRAM, &req, sizeof(req), -1, NULL, 0, NULL, NULL);
+    __atomic_store_n(&r->cached_vram_used_ns, 0ULL, __ATOMIC_RELEASE);
 }
 
 int nvgpu_vk_remote_alloc_gart(NVGPUContext *ctx, uint64_t size, uint64_t align,
@@ -485,13 +541,16 @@ int nvgpu_vk_remote_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
     if (!r || count == 0) return 0;
 
-    /* Zero-syscall fast check + 50 us adaptive spin on shared hardware memory */
+    /* 100% LOCK-FREE wait straight on the zero-copy shared hardware semaphore
+     * pool (r->sem_cpu). NEVER acquires r->rpc_lock and NEVER blocks the broker
+     * socket, so dxvk-submit / vkd3d-proton / alloc threads run concurrently
+     * with full CPU/GPU pipelining and zero 5 ms mutex stalls! */
     if (rem_sems_satisfied(r, sem_ids, values, count, wait_any)) return 0;
     if (timeout_ns == 0) return ETIMEDOUT;
 
     uint64_t start = rem_now_ns();
     uint64_t dl    = (timeout_ns > UINT64_MAX - start) ? UINT64_MAX : (start + timeout_ns);
-    uint64_t spin  = start + 50000ULL;
+    uint64_t spin  = start + 100000ULL; /* 100 us low-latency spin */
     if (spin > dl) spin = dl;
     while (rem_now_ns() < spin) {
         if (rem_sems_satisfied(r, sem_ids, values, count, wait_any)) return 0;
@@ -502,32 +561,31 @@ int nvgpu_vk_remote_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
 #endif
     }
 
-    /* Fall back to broker MSI-X condvar wait (slice <= 5 ms so rpc_lock stays responsive) */
+    /* Event-driven cross-process futex wait on the shared MSI-X epoch in sem_pool
+     * (woken directly by nvgpu-brokerd's MSI-X non-stall interrupt callback!).
+     * 2 ms safety-net chunk handles any rare missed edge without busy polling. */
+    uint32_t *irq_epoch = (r->sem_cpu && r->sem_size >= NVGPU_VK_IRQ_EPOCH_OFFSET + sizeof(uint32_t))
+                          ? (uint32_t *)(r->sem_cpu + NVGPU_VK_IRQ_EPOCH_OFFSET)
+                          : NULL;
+    uint32_t sleep_us = 50;
     while (true) {
+        uint32_t ep = irq_epoch ? __atomic_load_n(irq_epoch, __ATOMIC_ACQUIRE) : 0U;
         if (rem_sems_satisfied(r, sem_ids, values, count, wait_any)) return 0;
         uint64_t now = rem_now_ns();
         if (now >= dl) return ETIMEDOUT;
-        uint64_t slice = dl - now;
-        if (slice > 5000000ULL) slice = 5000000ULL;
-
-        size_t req_sz = sizeof(NVGPUBrokerSemWaitReq) + count * (sizeof(uint32_t) + sizeof(uint64_t));
-        uint8_t stack_buf[512];
-        uint8_t *buf = (req_sz <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(req_sz);
-        if (!buf) return -1;
-
-        NVGPUBrokerSemWaitReq *req = (NVGPUBrokerSemWaitReq *)buf;
-        req->timeout_ns = slice;
-        req->count      = count;
-        req->wait_any   = wait_any ? 1U : 0U;
-        uint32_t *id_dst = (uint32_t *)(buf + sizeof(*req));
-        uint64_t *vl_dst = (uint64_t *)(id_dst + count);
-        memcpy(id_dst, sem_ids, count * sizeof(uint32_t));
-        memcpy(vl_dst, values,  count * sizeof(uint64_t));
-
-        int st = remote_rpc(r, NVGPU_BOP_SEM_WAIT, buf, (uint32_t)req_sz, -1, NULL, 0, NULL, NULL);
-        if (buf != stack_buf) free(buf);
-        if (st == 0) return 0;
-        if (st != ETIMEDOUT && st != -ETIMEDOUT) return -1;
+        uint64_t rem_ns = dl - now;
+        if (irq_epoch) {
+            uint64_t wait_ns = (rem_ns < 2000000ULL) ? rem_ns : 2000000ULL;
+            os_sync_wait_on_address_with_timeout(
+                irq_epoch, ep, sizeof(uint32_t),
+                OS_SYNC_WAIT_ON_ADDRESS_SHARED,
+                OS_CLOCK_MACH_ABSOLUTE_TIME, wait_ns);
+        } else {
+            uint64_t rem_us = (rem_ns + 999ULL) / 1000ULL;
+            uint32_t us = (rem_us < sleep_us) ? (uint32_t)rem_us : sleep_us;
+            usleep(us);
+            if (sleep_us < 400) sleep_us <<= 1;
+        }
     }
 }
 
@@ -573,7 +631,38 @@ int nvgpu_vk_remote_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
     if (exec_count)   { memcpy(p, execs,   exec_count   * sizeof(NVGPUGpfifoEntry)); p += exec_count   * sizeof(NVGPUGpfifoEntry); }
     if (signal_count) { memcpy(p, signals, signal_count * sizeof(NVGPUVkSemOp));     p += signal_count * sizeof(NVGPUVkSemOp); }
 
-    int st = remote_rpc(r, NVGPU_BOP_CHAN_SUBMIT, buf, (uint32_t)req_sz, -1, NULL, 0, NULL, NULL);
+    /* If this client has live WC BAR1 allocations, flush Apple Silicon's write-combining
+     * buffers and drain the USB4/PCIe posted-write queue via a BAR1 readback BEFORE the
+     * broker rings the GPU doorbell (prevents GPU reading stale data from BAR1 VRAM). */
+    if (r->bar1_mapped && __atomic_load_n(&r->bar1_active_allocs, __ATOMIC_ACQUIRE) > 0) {
+        __sync_synchronize();
+        uint64_t foff = __atomic_load_n(&r->bar1_flush_off, __ATOMIC_RELAXED);
+        if (foff + 4ULL <= r->bar1_size) {
+            (void)*(volatile const uint32_t *)(r->bar1_cpu + foff);
+            __sync_synchronize();
+        }
+    }
+
+    static int s_sync_submit = -1;
+    if (s_sync_submit < 0) s_sync_submit = (getenv("NVGPU_SYNC_SUBMIT") != NULL) ? 1 : 0;
+
+    int st = 0;
+    if (!s_sync_submit) {
+        /* Pipelined fire-and-forget submit on strictly-ordered AF_UNIX SOCK_STREAM:
+         * eliminates ~40 us per-submit RPC round-trip stall while preserving strict FIFO
+         * ordering relative to all subsequent synchronous RPCs (ALLOC/VA_BIND/SYNC). */
+        pthread_mutex_lock(&r->rpc_lock);
+        NVGPUBrokerHdr sh = {
+            .magic       = NVGPU_BROKER_MAGIC,
+            .op          = NVGPU_BOP_CHAN_SUBMIT_ASYNC,
+            .payload_len = (uint32_t)req_sz,
+            .status      = 0,
+        };
+        st = (broker_send_msg(r->sock, &sh, buf, -1) == 0) ? 0 : -EIO;
+        pthread_mutex_unlock(&r->rpc_lock);
+    } else {
+        st = remote_rpc(r, NVGPU_BOP_CHAN_SUBMIT, buf, (uint32_t)req_sz, -1, NULL, 0, NULL, NULL);
+    }
     if (buf != stack_buf) free(buf);
     return (st == 0) ? 0 : -1;
 }
@@ -634,4 +723,127 @@ void nvgpu_vk_remote_mem_release_imported(NVGPUContext *ctx, const NVGPUVkImport
     if (!r || !mem || mem->export_id == 0) return;
     uint64_t eid = mem->export_id;
     remote_rpc(r, NVGPU_BOP_MEM_RELEASE_EXT, &eid, sizeof(eid), -1, NULL, 0, NULL, NULL);
+}
+
+static bool remote_ensure_bar1_mapped(NVGPUVkRemoteCtx *r) {
+    pthread_mutex_lock(&r->slab_lock);
+    if (r->bar1_tried) {
+        bool ok = r->bar1_mapped;
+        pthread_mutex_unlock(&r->slab_lock);
+        return ok;
+    }
+    r->bar1_tried = true;
+    const char *nb = getenv("NVGPU_NO_BAR1");
+    bool bar1_disabled = (nb && nb[0] != '\0' && nb[0] != '0');
+    if (!bar1_disabled && nvgpu_open(&r->bar1_client, 0) == 0) {
+        void *ptr = NULL;
+        size_t sz = 0;
+        if (nvgpu_map_bar(&r->bar1_client, 1, /* write_combine */ true, &ptr, &sz) == 0 &&
+            ptr && sz >= (256ULL << 20)) {
+            r->bar1_cpu    = (volatile uint8_t *)ptr;
+            r->bar1_size   = sz;
+            r->bar1_mapped = true;
+        } else {
+            nvgpu_close(&r->bar1_client);
+        }
+    }
+    bool ok = r->bar1_mapped;
+    pthread_mutex_unlock(&r->slab_lock);
+    return ok;
+}
+
+int nvgpu_vk_remote_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                               uint64_t *out_vram_pa, void **out_cpu_ptr) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || !out_vram_pa || !out_cpu_ptr || size == 0) return -1;
+    if (!remote_ensure_bar1_mapped(r)) return -1;
+
+    NVGPUBrokerAllocReq req = { .size = size, .align = align };
+    NVGPUBrokerBar1AllocResp resp;
+    if (remote_rpc(r, NVGPU_BOP_BAR1_ALLOC, &req, sizeof(req), -1,
+                   &resp, sizeof(resp), NULL, NULL) != 0) {
+        return -1;
+    }
+    if (resp.bar1_off + resp.size > r->bar1_size) {
+        nvgpu_vk_remote_free_bar1(ctx, resp.vram_pa, resp.size);
+        return -1;
+    }
+    __atomic_store_n(&r->cached_vram_used_ns, 0ULL, __ATOMIC_RELEASE);
+    __atomic_store_n(&r->bar1_flush_off, resp.bar1_off, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&r->bar1_active_allocs, 1U, __ATOMIC_RELEASE);
+    *out_vram_pa = resp.vram_pa;
+    *out_cpu_ptr = (void *)(r->bar1_cpu + resp.bar1_off);
+    return 0;
+}
+
+void nvgpu_vk_remote_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || vram_pa == 0) return;
+    uint32_t prev = __atomic_load_n(&r->bar1_active_allocs, __ATOMIC_RELAXED);
+    while (prev > 0 && !__atomic_compare_exchange_n(&r->bar1_active_allocs, &prev, prev - 1U,
+                                                    false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+    /* Fall back to permanently-mapped slot 0 so submit flush never reads a freed slot */
+    __atomic_store_n(&r->bar1_flush_off, 0ULL, __ATOMIC_RELEASE);
+    NVGPUBrokerFreeReq req = { .addr = vram_pa, .size = size };
+    remote_rpc(r, NVGPU_BOP_BAR1_FREE, &req, sizeof(req), -1, NULL, 0, NULL, NULL);
+    __atomic_store_n(&r->cached_vram_used_ns, 0ULL, __ATOMIC_RELEASE);
+}
+
+int nvgpu_vk_remote_disp_probe(NVGPUContext *ctx, NVGPUDisplayInfo *out_info) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || !out_info) return -1;
+    memset(out_info, 0, sizeof(*out_info));
+    return remote_rpc(r, NVGPU_BOP_DISP_PROBE, NULL, 0, -1,
+                      out_info, sizeof(*out_info), NULL, NULL) == 0 ? 0 : -1;
+}
+
+int nvgpu_vk_remote_disp_scanout(NVGPUContext *ctx, uint32_t display_id,
+                                 uint64_t vram_pa, uint32_t width, uint32_t height,
+                                 uint32_t stride_bytes) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r) return -1;
+    NVGPUBrokerDispScanoutReq req = {
+        .vram_pa      = vram_pa,
+        .display_id   = display_id,
+        .width        = width,
+        .height       = height,
+        .stride_bytes = stride_bytes,
+    };
+    return remote_rpc(r, NVGPU_BOP_DISP_SCANOUT, &req, sizeof(req), -1,
+                      NULL, 0, NULL, NULL) == 0 ? 0 : -1;
+}
+
+int nvgpu_vk_remote_disp_set_vrr(NVGPUContext *ctx, const NVGPUDisplayVrrConfig *cfg) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || !cfg) return -1;
+    NVGPUBrokerDispVrrReq req = {
+        .display_id     = cfg->display_id,
+        .enable         = cfg->enable ? 1U : 0U,
+        .min_refresh_hz = cfg->min_refresh_hz,
+        .max_refresh_hz = cfg->max_refresh_hz,
+    };
+    return remote_rpc(r, NVGPU_BOP_DISP_SET_VRR, &req, sizeof(req), -1,
+                      NULL, 0, NULL, NULL) == 0 ? 0 : -1;
+}
+
+int nvgpu_vk_remote_disp_set_hdr10_metadata(NVGPUContext *ctx, const NVGPUDisplayHdr10Metadata *meta) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || !meta) return -1;
+    NVGPUBrokerDispHdrReq req;
+    memset(&req, 0, sizeof(req));
+    req.display_id        = meta->display_id;
+    req.enable            = meta->enable ? 1U : 0U;
+    req.eotf              = meta->eotf;
+    req.bt2020            = meta->bt2020 ? 1U : 0U;
+    memcpy(req.primaries_x, meta->primaries_x, sizeof(req.primaries_x));
+    memcpy(req.primaries_y, meta->primaries_y, sizeof(req.primaries_y));
+    req.white_x           = meta->white_x;
+    req.white_y           = meta->white_y;
+    req.max_mastering_lum = meta->max_mastering_lum;
+    req.min_mastering_lum = meta->min_mastering_lum;
+    req.max_cll           = meta->max_cll;
+    req.max_fall          = meta->max_fall;
+    return remote_rpc(r, NVGPU_BOP_DISP_SET_HDR_METADATA, &req, sizeof(req), -1,
+                      NULL, 0, NULL, NULL) == 0 ? 0 : -1;
 }

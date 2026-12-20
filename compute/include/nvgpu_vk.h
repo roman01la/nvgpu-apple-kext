@@ -36,6 +36,8 @@ extern "C" {
 #define NVGPU_VK_ENG_M2MF     (1U << 3)
 #define NVGPU_VK_ENG_COMPUTE  (1U << 4)
 #define NVGPU_VK_ENG_VDEC     (1U << 5)
+#define NVGPU_VK_ENG_VENC     (1U << 6)
+#define NVGPU_VK_ENG_OFA      (1U << 7)
 
 /* Hardware device info for populating Mesa `struct nv_device_info` */
 typedef struct NVGPUVkDeviceInfo {
@@ -68,8 +70,15 @@ typedef struct NVGPUVkDeviceInfo {
     bool     msix_enabled;
     char     device_name[64];
     /* Non-zero when connected to nvgpu-brokerd: isolated per-process GPU VA window */
-    uint64_t client_va_base;
-    uint64_t client_va_size;
+    uint64_t       client_va_base;
+    uint64_t       client_va_size;
+    /* Hardware ZCULL geometry (Early-Z / Hi-Z occlusion culling) */
+    bool           has_zcull_info;
+    NVGPUZcullInfo zcull_info;
+    /* Hardware media / optical flow class IDs */
+    uint32_t       cls_vdec;       /* 0xCFB0 */
+    uint32_t       cls_venc;       /* 0xCFB7 */
+    uint32_t       cls_ofa;        /* 0xCFFA / 0xD1FA */
 } NVGPUVkDeviceInfo;
 
 typedef struct NVGPUVkSem {
@@ -164,6 +173,8 @@ void nvgpu_vk_mem_release_imported(NVGPUContext *ctx, const NVGPUVkImportedMem *
 /* 256 MB Write-Combining BAR1 direct VRAM mapping (DEVICE_LOCAL | HOST_VISIBLE). */
 int  nvgpu_vk_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
                          uint64_t *out_vram_pa, void **out_cpu_ptr);
+int  nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                            uint64_t *out_vram_pa, uint64_t *out_bar1_off, void **out_cpu_ptr);
 void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size);
 
 /* Direct CPU-to-VRAM / VRAM-to-CPU fallback helpers (via PRAMIN) for BAR1-less VRAM map if needed */
@@ -176,6 +187,8 @@ int nvgpu_vk_disp_probe_singleton(NVGPUDisplayInfo *out_info);
 int nvgpu_vk_disp_scanout(NVGPUContext *ctx, uint32_t display_id,
                           uint64_t vram_pa, uint32_t width, uint32_t height,
                           uint32_t stride_bytes);
+int nvgpu_vk_disp_set_vrr(NVGPUContext *ctx, const NVGPUDisplayVrrConfig *cfg);
+int nvgpu_vk_disp_set_hdr10_metadata(NVGPUContext *ctx, const NVGPUDisplayHdr10Metadata *meta);
 
 #ifdef __cplusplus
 }

@@ -68,4 +68,15 @@ int  nvgpu_vk_remote_mem_export_fd(NVGPUContext *ctx, uint64_t phys_or_iova, uin
 int  nvgpu_vk_remote_mem_import_fd(NVGPUContext *ctx, int fd, NVGPUVkImportedMem *out_mem);
 void nvgpu_vk_remote_mem_release_imported(NVGPUContext *ctx, const NVGPUVkImportedMem *mem);
 
+int  nvgpu_vk_remote_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
+                                uint64_t *out_vram_pa, void **out_cpu_ptr);
+void nvgpu_vk_remote_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size);
+
+int  nvgpu_vk_remote_disp_probe(NVGPUContext *ctx, NVGPUDisplayInfo *out_info);
+int  nvgpu_vk_remote_disp_scanout(NVGPUContext *ctx, uint32_t display_id,
+                                  uint64_t vram_pa, uint32_t width, uint32_t height,
+                                  uint32_t stride_bytes);
+int  nvgpu_vk_remote_disp_set_vrr(NVGPUContext *ctx, const NVGPUDisplayVrrConfig *cfg);
+int  nvgpu_vk_remote_disp_set_hdr10_metadata(NVGPUContext *ctx, const NVGPUDisplayHdr10Metadata *meta);
+
 #endif /* NVGPU_VK_REMOTE_H */

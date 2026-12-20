@@ -38,6 +38,8 @@ bool NVGPUUserClient::initWithTask(task_t owningTask, void *securityToken,
     fActiveDMACount = 0;
     fAsyncRegistered = false;
     fAsyncVectorMask = 0;
+    fClientDied = 0;
+    fClientClosed = 0;
     bzero(fAsyncRef, sizeof(fAsyncRef));
     bzero(fDMATable, sizeof(fDMATable));
 
@@ -60,6 +62,7 @@ bool NVGPUUserClient::start(IOService *provider) {
         return false;
     }
 
+    fDriver->clientDidOpen(this);
     return true;
 }
 
@@ -75,6 +78,25 @@ IOReturn NVGPUUserClient::clientClose(void) {
         IOLockUnlock(fAsyncLock);
     }
 
+    /*
+     * CRITICAL DART SAFETY:
+     * Check whether this client still owns live DMA buffers or died abnormally
+     * (e.g. SIGKILL/crash). If so, MUST quiesce Bus Master + PCIe FLR on the GPU
+     * BEFORE releaseAllDMABuffers() unmaps a single DART PTE!
+     */
+    if (__atomic_exchange_n(&fClientClosed, 1, __ATOMIC_ACQ_REL) == 0) {
+        bool hasActiveDMA = false;
+        if (fDMALock) {
+            IOLockLock(fDMALock);
+            hasActiveDMA = (fActiveDMACount > 0);
+            IOLockUnlock(fDMALock);
+        }
+        bool died = (__atomic_load_n(&fClientDied, __ATOMIC_ACQUIRE) != 0);
+        if (fDriver) {
+            fDriver->clientDidClose(this, hasActiveDMA || died);
+        }
+    }
+
     releaseAllDMABuffers();
 
     if (!isInactive()) {
@@ -84,13 +106,26 @@ IOReturn NVGPUUserClient::clientClose(void) {
 }
 
 IOReturn NVGPUUserClient::clientDied(void) {
-    IOLog("%s: client process died — cleaning up DMA mappings & IRQ notifications\n", kUCLogPrefix);
+    IOLog("%s: client process died — quiescing GPU DMA before unmapping DART\n", kUCLogPrefix);
+    __atomic_store_n(&fClientDied, 1, __ATOMIC_RELEASE);
     return clientClose();
 }
 
 void NVGPUUserClient::stop(IOService *provider) {
     if (fDriver) {
         fDriver->unregisterNotificationClient(this);
+    }
+    if (__atomic_exchange_n(&fClientClosed, 1, __ATOMIC_ACQ_REL) == 0) {
+        bool hasActiveDMA = false;
+        if (fDMALock) {
+            IOLockLock(fDMALock);
+            hasActiveDMA = (fActiveDMACount > 0);
+            IOLockUnlock(fDMALock);
+        }
+        bool died = (__atomic_load_n(&fClientDied, __ATOMIC_ACQUIRE) != 0);
+        if (fDriver) {
+            fDriver->clientDidClose(this, hasActiveDMA || died);
+        }
     }
     releaseAllDMABuffers();
     super::stop(provider);
