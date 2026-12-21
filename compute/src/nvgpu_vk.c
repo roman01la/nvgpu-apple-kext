@@ -143,6 +143,7 @@ struct NVGPUVkChannel {
     bool                   borrows_rm_ce;
     bool                   rm_alive;
     bool                   in_use;
+    bool                   skip_l2_coh;
     _Atomic(struct ProfileQueue *) profile;
     struct NVGPUVkChannel *next;
 };
@@ -1761,12 +1762,15 @@ static int vk_gr_post_engine_cb(NVGPURm *rm, NVGPUChannel *ch, void *user_ctx) {
 int nvgpu_vk_chan_create(NVGPUContext *ctx, uint32_t engines_mask, NVGPUVkChannel **out_chan) {
     if (nvgpu_vk_is_remote_ptr(ctx)) return nvgpu_vk_remote_chan_create(ctx, engines_mask, out_chan);
     NVGPUVkState *st = vk_ensure_state(ctx);
+    const bool skip_l2_coh = (engines_mask & NVGPU_VK_CHAN_FLAG_NO_L2_COH) != 0;
+    engines_mask &= ~NVGPU_VK_CHAN_FLAG_NO_L2_COH;
     if (!st || !out_chan || engines_mask == 0) return -1;
     *out_chan = NULL;
 
     NVGPUVkChannel *vkch = (NVGPUVkChannel *)calloc(1, sizeof(*vkch));
     if (!vkch) return -1;
     vkch->engines_mask = engines_mask;
+    vkch->skip_l2_coh = skip_l2_coh;
     pthread_mutex_init(&vkch->lock, NULL);
     pthread_mutex_init(&vkch->sync_lock, NULL);
 
@@ -1904,7 +1908,7 @@ int nvgpu_vk_chan_create(NVGPUContext *ctx, uint32_t engines_mask, NVGPUVkChanne
         }
     }
 
-    printf("[vk] Created channel chid=%u (mask=0x%x, %s, extra_engines=%u) — subchannels bound!\n",
+    printf("[vk] Created channel chid=%u (mask=0x%x, %s, extra_engines=%u, no_l2_coh=%u) — subchannels bound!\n",
            vkch->ch_ptr->chid, engines_mask,
            needs_vdec ? "NVDEC0/0xCFB0"
                       : (needs_venc ? "NVENC0/0xCFB7"
@@ -1912,7 +1916,8 @@ int nvgpu_vk_chan_create(NVGPUContext *ctx, uint32_t engines_mask, NVGPUVkChanne
                                                  : (needs_gr ? "GR0"
                                                              : ((vkch->ch_ptr->engine_type == 14U)
                                                                 ? "COPY5/PCE2+3" : "COPY0/PCE0+1")))),
-           vkch->ch_ptr->num_extra_engines);
+           vkch->ch_ptr->num_extra_engines,
+           vkch->skip_l2_coh ? 1U : 0U);
     *out_chan = vkch;
     return 0;
 }
@@ -1996,8 +2001,16 @@ int nvgpu_vk_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
     /* 2. When any GART mapping is L2-cached (PCF=0x18), invalidate clean GPU L2
      * sysmem lines (0x0E) before exec so CPU writes are visible, and flush dirty
      * L2 lines (WFI + 0x10) on ALL signaling channels (including GR0 and chan_sync)
-     * so GPU writes are visible in host RAM before semaphore release. */
-    const bool need_l2_coh = atomic_load_explicit(&st->has_cached_gart, memory_order_acquire);
+     * so GPU writes are visible in host RAM before semaphore release.
+     * Channels created with NVGPU_VK_CHAN_FLAG_NO_L2_COH only touch uncached-coherent
+     * GART (PCF=0x11/0x19) and/or VRAM, so they skip both operations. */
+    static int s_skip_l2_flush_dirty = -1;
+    if (s_skip_l2_flush_dirty < 0) {
+        const char *e = getenv("NVGPU_SKIP_L2_FLUSH_DIRTY");
+        s_skip_l2_flush_dirty = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
+    }
+    const bool need_l2_coh = !chan->skip_l2_coh &&
+                             atomic_load_explicit(&st->has_cached_gart, memory_order_acquire);
     if (rc == 0 && need_l2_coh && exec_count > 0 && execs) {
         uint32_t inv_pb[5] = {
             vk_pb_hdr_incr(0, 0x0028U /* NVC86F_MEM_OP_A */, 4),
@@ -2009,7 +2022,7 @@ int nvgpu_vk_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
     if (rc == 0 && exec_count > 0 && execs)
         rc = nvgpu_channel_push_gpfifo(rm, hwch, execs, exec_count, false);
 
-    if (rc == 0 && need_l2_coh && signal_count > 0) {
+    if (rc == 0 && need_l2_coh && signal_count > 0 && !s_skip_l2_flush_dirty) {
         uint32_t fl_pb[7] = {
             vk_pb_hdr_incr(0, 0x0078U /* NVC86F_WFI */, 1),
             0U,

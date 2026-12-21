@@ -39,6 +39,11 @@ extern "C" {
 #define NVGPU_VK_ENG_VENC     (1U << 6)
 #define NVGPU_VK_ENG_OFA      (1U << 7)
 
+/* Optional flag OR'd into engines_mask for nvgpu_vk_chan_create():
+ * Channel only touches uncached-coherent GART (PCF=0x11/0x19) and/or VRAM,
+ * so skip per-submit L2_SYSMEM_INVALIDATE (0x0E) and WFI+L2_FLUSH_DIRTY (0x10). */
+#define NVGPU_VK_CHAN_FLAG_NO_L2_COH  (1U << 31)
+
 /* Hardware device info for populating Mesa `struct nv_device_info` */
 typedef struct NVGPUVkDeviceInfo {
     uint16_t pci_vendor_id;
