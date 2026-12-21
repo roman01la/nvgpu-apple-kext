@@ -624,7 +624,8 @@ bool NVGPUDriver::willTerminate(IOService *provider, IOOptionBits options) {
     }
 
     /* Immediately block upstream PCIe DMA if the device is still on the bus */
-    if (fPCIDevice && fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU) {
+    if (fPCIDevice && fPCIDevice->isOpen(this) &&
+        fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU) {
         fPCIDevice->setBusLeadEnable(false);
         (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
     }
@@ -633,10 +634,24 @@ bool NVGPUDriver::willTerminate(IOService *provider, IOOptionBits options) {
     return super::willTerminate(provider, options);
 }
 
+bool NVGPUDriver::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
+    /*
+     * Close our IOPCIDevice provider during termination so XNU Phase 3
+     * termination can schedule stop(). Keeping the provider open until stop()
+     * causes a deadlock that hits the 60s watchdog busy timeout on eGPU
+     * hot-unplug / power-off.
+     */
+    if (provider && provider->isOpen(this)) {
+        provider->close(this);
+    }
+    return super::didTerminate(provider, options, defer);
+}
+
 void NVGPUDriver::stop(IOService *provider) {
     __atomic_store_n(&fTerminated, 1, __ATOMIC_RELEASE);
 
-    if (fPCIDevice && fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU) {
+    if (fPCIDevice && fPCIDevice->isOpen(this) &&
+        fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU) {
         fPCIDevice->setBusLeadEnable(false);
         (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
         IOSleep(2);
@@ -879,6 +894,12 @@ IOReturn NVGPUDriver::quiesceDevice(bool forceReset) {
         if (fIRQSources[i]) {
             fIRQSources[i]->disable();
         }
+    }
+
+    if (isTerminated() || !fPCIDevice->isOpen(this)) {
+        __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+        IOLockUnlock(fResetLock);
+        return kIOReturnNotAttached;
     }
 
     bool present = (fPCIDevice->configRead16(kIOPCIConfigVendorID) != 0xFFFFU);
