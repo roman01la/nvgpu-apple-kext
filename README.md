@@ -6,7 +6,7 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `0x10de:0x2f04`, 12
 
 This repository is the **main entry point** for the three-repo stack:
 
-* **`nvgpu-apple-kext`** *(this repo)* — `NVGPUDirect.kext` v1.2.2, GSP-RM firmware loader, compute/RT/media/display runtime (`libnvgpu_compute.dylib`), and multi-process broker (`nvgpu-brokerd`).
+* **`nvgpu-apple-kext`** *(this repo)* — `NVGPUDirect.kext` v1.2.3 (`didTerminate` PCI provider close fix for hot-unplug watchdog timeout), GSP-RM firmware loader, compute/RT/media/display runtime (`libnvgpu_compute.dylib`), and multi-process broker (`nvgpu-brokerd`).
 * **[`mesa-nvk-macos`](https://github.com/roman01la/mesa-nvk-macos)** — macOS port of Mesa NVK + NAK producing Universal (`arm64` + `x86_64`) `libvulkan_nouveau.dylib`.
 * **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, DXVK/VKD3D-Proton/NVAPI layout, and Wine 11 builtin PE `nvcuda.dll` + `x86_64-unix/nvcuda.so` CUDA shim.
 
@@ -36,7 +36,7 @@ flowchart TB
     NVK_DYLIB --> BROKER
     CUDA_PE -->|"libnvgpu_compute.dylib (0xCAB5 CE DMA)"| BROKER
 
-    KEXT["NVGPUDirect.kext v1.2.2 (arm64e)<br/>BAR0/BAR1/BAR3, DART DMA, primary ISR, FLR"]
+    KEXT["NVGPUDirect.kext v1.2.3 (arm64e)<br/>BAR0/BAR1/BAR3, DART DMA, primary ISR, FLR"]
     BROKER --> KEXT
 
     HW["USB4 / TB4 PCIe Gen4 x4 (e.g. ADT-Link UT4G)<br/>→ RTX 5070 (Blackwell GB205, 12 GB GDDR7)"]
@@ -138,7 +138,7 @@ git clone https://github.com/roman01la/mesa-nvk-macos.git
 git clone https://github.com/roman01la/win-stack.git
 ```
 
-#### Step B: Build & Install `NVGPUDirect.kext` v1.2.2
+#### Step B: Build & Install `NVGPUDirect.kext` v1.2.3
 ```bash
 cd "$HOME/egpu/nvgpu-apple-kext"
 make clean && make && make verify
@@ -201,7 +201,7 @@ meson setup build-macos \
   -Dglx=disabled -Degl=disabled -Dopengl=false \
   -Dvideo-codecs=all \
   -Dbuildtype=release
-ninja -C build-macos src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/nouveau/vulkan/libvulkan_nouveau.dylib
+ninja -C build-macos src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 src/nouveau/vulkan/libvulkan_nouveau.dylib src/nouveau/vulkan/nvk-shaderd
 
 # 2. Cross-compiled x86_64 build (for Rosetta 2 Wine / DXVK / VKD3D-Proton)
 meson setup build-macos-x86_64 \
@@ -217,13 +217,13 @@ meson setup build-macos-x86_64 \
 sed -i '' 's|/usr/bin/bison|/opt/homebrew/opt/bison/bin/bison|g' build-macos-x86_64/build.ninja
 ninja -C build-macos-x86_64 src/nouveau/vulkan/libvulkan_nouveau.dylib
 
-# 3. Combine into a Universal dylib and ad-hoc sign
+# 3. Combine into a Universal dylib and ad-hoc sign (with native arm64 nvk-shaderd offload daemon)
 cp build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib build-macos/src/nouveau/vulkan/libvulkan_nouveau.arm64.dylib
 lipo -create \
   build-macos/src/nouveau/vulkan/libvulkan_nouveau.arm64.dylib \
   build-macos-x86_64/src/nouveau/vulkan/libvulkan_nouveau.dylib \
   -output build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib
-codesign --force --sign - --timestamp=none build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib
+codesign --force --sign - --timestamp=none build-macos/src/nouveau/vulkan/libvulkan_nouveau.dylib build-macos/src/nouveau/vulkan/nvk-shaderd
 ```
 
 Verify Mesa NVK against a running `nvgpu-brokerd` (always stop with `SIGTERM`, never `kill -9`):
@@ -304,13 +304,13 @@ python3 tests/run_dx.py nvapi --launcher sikarugir-rtx5070
 | `WINEPREFIX` | `$SIKARUGIR_APP/Contents/SharedSupport/prefix` | Wine prefix directory |
 | `DLL_ROOT` | `./sikarugir-rtx5070-dlls` | Directory holding `x86_64-windows`, `x86_64-unix`, and `i386-windows` overrides |
 | `NVGPU_NO_BAR1` | unset | Disable WC BAR1 with `1`. Explicit BAR1 requests no longer switch to GART on failure. |
-| `NVGPU_REMOTE_BAR1` | unset | Opt in with `1` to the 176 MiB pool. An auxiliary IOKit client crash can reset the shared GPU. |
+| `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote 176 MiB WC BAR1 pool is enabled by default; set `0` (or `NVGPU_NO_BAR1=1`) to disable. An auxiliary IOKit client crash can reset the shared GPU. |
 | `NVGPU_DUAL_CE` | unset | Set on broker startup to `1` to lend the secondary COPY0 channel when free. Assignment alone cannot prove overlap. |
 | `NVK_EXPERIMENTAL` | `dlss,dlss_backwards_compat` | Comma-separated experimental NVK feature flags |
 | `DXVK_NVAPI_GPU_ARCH` | `GB200` | Architecture reported by DXVK-NVAPI |
 | `DXVK_NVAPI_DRIVER_VERSION` | `57283` | Driver version reported by DXVK-NVAPI |
 
-*(Note: `VK_NV_optical_flow` runs on Blackwell compute; the hardware `OFA0` (`0xCFFA`) engine is exposed as a broker channel. Real DLSS titles require user-supplied proprietary `nvngx.dll` / `_nvngx.dll` / `nvngx_dlss*.dll`.)*
+*(For NVK runtime toggles such as `NVK_GB205_TTU=0`, `NVK_VRAM_SHADOW_GART=0`, `NVK_VRAM_DESC_COALESCE=0`, and `NVK_UPLOAD_NO_PIPELINE=1`, see [`mesa-nvk-macos/README-macos.md`](https://github.com/roman01la/mesa-nvk-macos/blob/main/README-macos.md). `VK_NV_optical_flow` runs on Blackwell compute; the hardware `OFA0` (`0xCFFA`) engine is exposed as a broker channel. Real DLSS titles require user-supplied proprietary `nvngx.dll` / `_nvngx.dll` / `nvngx_dlss*.dll`.)*
 
 ---
 
