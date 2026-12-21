@@ -371,6 +371,8 @@ static void *submit_ring_thread_main(void *arg) {
         while (rp != wp && !__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
             uint32_t avail = wp - rp;
             if (avail > data_size || avail < sizeof(NVGPUSubmitRingRec)) {
+                fprintf(stderr, "[broker] Client #%u submit ring EPROTO (reason=1 rp=%u wp=%u off=%u tail=%u avail=%u rec_bytes=%u)\n",
+                        cs->client_id, rp, wp, rp & mask, data_size - (rp & mask), avail, 0U);
                 __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
                 __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
                 rp = wp;
@@ -380,6 +382,8 @@ static void *submit_ring_thread_main(void *arg) {
             uint32_t off = rp & mask;
             uint32_t tail_room = data_size - off;
             if (tail_room < sizeof(NVGPUSubmitRingRec)) {
+                fprintf(stderr, "[broker] Client #%u submit ring EPROTO (reason=2 rp=%u wp=%u off=%u tail=%u avail=%u rec_bytes=%u)\n",
+                        cs->client_id, rp, wp, off, tail_room, avail, 0U);
                 __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
                 __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
                 rp = wp;
@@ -392,6 +396,8 @@ static void *submit_ring_thread_main(void *arg) {
                 (rec.rec_bytes & 7U) != 0U ||
                 rec.rec_bytes > tail_room ||
                 rec.rec_bytes > avail) {
+                fprintf(stderr, "[broker] Client #%u submit ring EPROTO (reason=3 rp=%u wp=%u off=%u tail=%u avail=%u rec_bytes=%u)\n",
+                        cs->client_id, rp, wp, off, tail_room, avail, rec.rec_bytes);
                 __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
                 __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
                 rp = wp;
@@ -405,6 +411,8 @@ static void *submit_ring_thread_main(void *arg) {
                 uint64_t pay_b  = wait_b + exec_b + sig_b;
                 if (rec.wait_count > 65536U || rec.exec_count > 65536U || rec.signal_count > 65536U ||
                     sizeof(NVGPUSubmitRingRec) + pay_b > rec.rec_bytes) {
+                    fprintf(stderr, "[broker] Client #%u submit ring EPROTO (reason=4 rp=%u wp=%u off=%u tail=%u avail=%u rec_bytes=%u)\n",
+                            cs->client_id, rp, wp, off, tail_room, avail, rec.rec_bytes);
                     __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
                     __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
                 } else {
@@ -798,6 +806,21 @@ static void *client_thread_main(void *arg) {
                 uint64_t iova = 0;
                 void *cpu = NULL;
                 if (nvgpu_vk_alloc_gart(g_ctx, req->size, req->align, &iova, &cpu) != 0) {
+                    uint64_t tot = 0, max_sz = 0;
+                    uint32_t c_lt1 = 0, c_1_8 = 0, c_8_32 = 0, c_gt32 = 0;
+                    for (uint32_t i = 0; i < cs->gart_cnt; i++) {
+                        uint64_t s = cs->garts[i].size;
+                        tot += s;
+                        if (s > max_sz) max_sz = s;
+                        if (s < (1ULL << 20)) c_lt1++;
+                        else if (s < (8ULL << 20)) c_1_8++;
+                        else if (s <= (32ULL << 20)) c_8_32++;
+                        else c_gt32++;
+                    }
+                    fprintf(stderr, "[broker] Client #%u GART OOM req=%llu KB (live=%u, %.1f MB: <1M=%u 1-8M=%u 8-32M=%u >32M=%u max=%.1f MB)\n",
+                            cs->client_id, (unsigned long long)(req->size >> 10),
+                            cs->gart_cnt, (double)tot / (1024.0 * 1024.0),
+                            c_lt1, c_1_8, c_8_32, c_gt32, (double)max_sz / (1024.0 * 1024.0));
                     send_reply(cs->sock, hdr.op, -ENOMEM, NULL, 0, -1);
                     break;
                 }

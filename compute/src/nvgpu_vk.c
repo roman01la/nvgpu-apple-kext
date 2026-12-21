@@ -51,10 +51,11 @@
 #define SEM_EXEC_RELEASE_WFI_EN              (1U << 20)
 #define SEM_EXEC_PAYLOAD_64BIT               (1U << 24)
 
-/* Pinned GART budget is shared by all clients */
+/* Pinned GART budget is shared by all clients (~1,974 MB free in 2 GB DART window after GSP) */
 #define NVGPU_VK_GART_SLAB_DEFAULT_BYTES     (32ULL * 1024ULL * 1024ULL)
+#define NVGPU_VK_GART_SMALL_THRESHOLD_BYTES  (1ULL * 1024ULL * 1024ULL)
 #define NVGPU_VK_GART_MAX_SLABS              64U
-#define NVGPU_VK_GART_BUDGET_BYTES           (1856ULL * 1024ULL * 1024ULL)
+#define NVGPU_VK_GART_BUDGET_BYTES           (1920ULL * 1024ULL * 1024ULL)
 #define NVGPU_VK_GART_MIN_ALIGN_BYTES        16384ULL /* Apple Silicon 16 KB VM page size */
 
 /* Persistent 64-bit Hardware Timeline Semaphore Pool (1 MB DART slab = 65,536 semaphores) */
@@ -90,6 +91,7 @@ typedef struct GartSlab {
     uint64_t       size;
     int            shm_fd;      /* POSIX shm FD for zero-copy multi-process sharing (-1 if kernel DMA) */
     bool           is_pinned_shm;
+    bool           is_small_slab; /* Segregate <1 MB allocs so small buffers never pin 32 MB large slabs */
     uint32_t       gen;         /* Generation counter incremented on idle reclaim/reuse */
 } GartSlab;
 
@@ -446,11 +448,27 @@ static void gart_freelist_insert(NVGPUVkState *st, uint64_t iova, uint64_t size)
     st->gart_free_count++;
 }
 
-static bool gart_freelist_alloc(NVGPUVkState *st, uint64_t size, uint64_t align, uint64_t *out_iova) {
+static inline int gart_slab_idx_from_iova(const NVGPUVkState *st, uint64_t iova) {
+    uint32_t idx = (uint32_t)((iova & 0x0FFFFFFFFFFFFFFFULL) >> 32);
+    if (idx < st->num_slabs && st->slabs[idx].size > 0 &&
+        iova >= st->slabs[idx].iova &&
+        iova < st->slabs[idx].iova + st->slabs[idx].size) {
+        return (int)idx;
+    }
+    return -1;
+}
+
+static bool gart_freelist_alloc_class(NVGPUVkState *st, uint64_t size, uint64_t align,
+                                      bool filter_class, bool want_small, uint64_t *out_iova) {
     int best = -1;
     uint64_t best_waste = ~0ULL;
     uint64_t best_start = 0;
     for (uint32_t i = 0; i < st->gart_free_count; i++) {
+        if (filter_class) {
+            int si = gart_slab_idx_from_iova(st, st->gart_free[i].iova);
+            if (si >= 0 && st->slabs[si].is_small_slab != want_small)
+                continue;
+        }
         uint64_t start = vk_align_up(st->gart_free[i].iova, align);
         uint64_t end   = st->gart_free[i].iova + st->gart_free[i].size;
         if (start >= st->gart_free[i].iova && start + size <= end && start + size >= start) {
@@ -711,8 +729,20 @@ static uint64_t gart_reclaim_idle_slabs_locked(NVGPUVkState *st, uint64_t need_b
     return reclaimed;
 }
 
-static int gart_add_slab_locked(NVGPUVkState *st, uint64_t min_bytes) {
+static int gart_add_slab_locked(NVGPUVkState *st, uint64_t min_bytes, bool is_small) {
     if (!min_bytes || min_bytes > NVGPU_VK_GART_BUDGET_BYTES) return -1;
+
+    /* Zero-cost relabel: if an existing opposite-class slab is 100% free and
+     * large enough, repurpose it in place without unpinning/repinning DART. */
+    for (uint32_t i = 1; i < st->num_slabs; i++) {
+        GartSlab *s = &st->slabs[i];
+        if (s->size >= min_bytes && s->is_small_slab != is_small &&
+            gart_find_full_free_entry_locked(st, s->iova, s->size) >= 0) {
+            s->is_small_slab = is_small;
+            return 0;
+        }
+    }
+
     uint64_t slab_sz = NVGPU_VK_GART_SLAB_DEFAULT_BYTES;
     if (min_bytes > slab_sz) slab_sz = vk_align_up(min_bytes, NVGPU_VK_GART_MIN_ALIGN_BYTES);
 
@@ -722,10 +752,26 @@ static int gart_add_slab_locked(NVGPUVkState *st, uint64_t min_bytes) {
         else gart_reclaim_idle_slabs_locked(st, slab_sz - remaining);
     }
     if (st->gart_allocated_bytes + slab_sz > NVGPU_VK_GART_BUDGET_BYTES) {
-        fprintf(stderr, "[vk-gart] DART budget exceeded (cur=%llu MB + req=%llu MB > %llu MB)\n",
+        uint64_t free_bytes = 0, largest_free = 0;
+        for (uint32_t f = 0; f < st->gart_free_count; f++) {
+            free_bytes += st->gart_free[f].size;
+            if (st->gart_free[f].size > largest_free) largest_free = st->gart_free[f].size;
+        }
+        uint32_t n_small = 0, n_large = 0;
+        for (uint32_t i = 0; i < st->num_slabs; i++) {
+            if (st->slabs[i].size == 0) continue;
+            if (st->slabs[i].is_small_slab) n_small++; else n_large++;
+        }
+        fprintf(stderr, "[vk-gart] DART budget exceeded (cur=%llu MB + req=%llu MB > %llu MB; "
+                "need=%llu KB class=%s free=%llu MB largest=%llu MB slabs=%uS/%uL)\n",
                 (unsigned long long)(st->gart_allocated_bytes >> 20),
                 (unsigned long long)(slab_sz >> 20),
-                (unsigned long long)(NVGPU_VK_GART_BUDGET_BYTES >> 20));
+                (unsigned long long)(NVGPU_VK_GART_BUDGET_BYTES >> 20),
+                (unsigned long long)(min_bytes >> 10),
+                is_small ? "small" : "large",
+                (unsigned long long)(free_bytes >> 20),
+                (unsigned long long)(largest_free >> 20),
+                n_small, n_large);
         return -1;
     }
 
@@ -758,13 +804,15 @@ static int gart_add_slab_locked(NVGPUVkState *st, uint64_t min_bytes) {
     }
     /* Always use a synthetic slab key (4 GB stride per slab_idx) so gart_freelist_insert()
      * NEVER merges free ranges across distinct shm/DART slabs! */
-    s->iova = 0xF000000000000000ULL | ((uint64_t)slab_idx << 32);
-    s->cpu  = cpu;
-    s->size = s->dma.info.size;
+    s->iova          = 0xF000000000000000ULL | ((uint64_t)slab_idx << 32);
+    s->cpu           = cpu;
+    s->size          = s->dma.info.size;
+    s->is_small_slab = is_small;
     if (appending) st->num_slabs++;
     st->gart_allocated_bytes += s->size;
-    fprintf(stderr, "[vk-gart] slab #%u: +%llu MB (total=%llu / %llu MB, segs=%u, gen=%u)\n",
-            slab_idx, (unsigned long long)(s->size >> 20),
+    fprintf(stderr, "[vk-gart] slab #%u (%s): +%llu MB (total=%llu / %llu MB, segs=%u, gen=%u)\n",
+            slab_idx, is_small ? "small" : "large",
+            (unsigned long long)(s->size >> 20),
             (unsigned long long)(st->gart_allocated_bytes >> 20),
             (unsigned long long)(NVGPU_VK_GART_BUDGET_BYTES >> 20),
             s->dma.info.num_segments, s->gen);
@@ -836,9 +884,9 @@ static NVGPUVkState *vk_ensure_state(NVGPUContext *ctx) {
         return NULL;
     }
 
-    /* Pre-allocate 1st 16 MB DART GART slab */
-    if (gart_add_slab_locked(st, NVGPU_VK_GART_SLAB_DEFAULT_BYTES) != 0) {
-        fprintf(stderr, "[vk] warning: initial 16 MB GART slab alloc failed\n");
+    /* Pre-allocate 1st 32 MB DART GART slab (small-object class for <1 MB allocs) */
+    if (gart_add_slab_locked(st, NVGPU_VK_GART_SLAB_DEFAULT_BYTES, true) != 0) {
+        fprintf(stderr, "[vk] warning: initial 32 MB GART slab alloc failed\n");
     }
     vk_publish_gart_stats_locked(st);
 
@@ -1292,12 +1340,18 @@ int nvgpu_vk_alloc_gart(NVGPUContext *ctx, uint64_t size, uint64_t align,
 
     pthread_mutex_lock(&st->gart_lock);
     uint64_t iova = 0;
-    bool ok = gart_freelist_alloc(st, sz, align, &iova);
+    bool want_small = (sz < NVGPU_VK_GART_SMALL_THRESHOLD_BYTES);
+    bool ok = gart_freelist_alloc_class(st, sz, align, true, want_small, &iova);
     if (!ok) {
         /* Every synthetic slab base is already 4 GiB aligned. Adding an
          * entire alignment quantum here needlessly consumes DART space. */
-        if (gart_add_slab_locked(st, sz) == 0) {
-            ok = gart_freelist_alloc(st, sz, align, &iova);
+        if (gart_add_slab_locked(st, sz, want_small) == 0) {
+            ok = gart_freelist_alloc_class(st, sz, align, true, want_small, &iova);
+        }
+        /* Last resort at the DART ceiling: spill into opposite-class free space
+         * before failing with OOM. */
+        if (!ok) {
+            ok = gart_freelist_alloc_class(st, sz, align, false, want_small, &iova);
         }
     }
     void *cpu = ok ? gart_iova_to_cpu(st, iova, sz) : NULL;

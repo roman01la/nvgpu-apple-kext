@@ -497,7 +497,10 @@ uint64_t nvgpu_vk_remote_get_bar1_used_active(void) {
         return (uint64_t)blocks64k << 16;
     }
     pthread_mutex_unlock(&g_rem_singleton_lock);
-    return UINT64_MAX;
+    /* Before vkCreateDevice connects to the broker (e.g. DXGI adapter
+     * enumeration), match nvgpu_vk_remote_get_vram_used_active() and return 0
+     * instead of UINT64_MAX so BAR1 heapBudget isn't clamped to 0. */
+    return 0ULL;
 }
 
 uint64_t nvgpu_vk_remote_get_gpu_timestamp(NVGPUContext *ctx) {
@@ -782,7 +785,7 @@ static int remote_submit_via_ring(NVGPUVkRemoteCtx *r, uint32_t chan_id,
     uint64_t rec_b64 = (sizeof(NVGPUSubmitRingRec) + pay_b + 7ULL) & ~7ULL;
     if (rec_b64 > (uint64_t)(data_size >> 1))
         return 1; /* Fall back to socket for oversized >128 KB submit */
-    const uint32_t rec_bytes = (uint32_t)rec_b64;
+    uint32_t rec_bytes = (uint32_t)rec_b64;
 
     pthread_mutex_lock(&r->submit_ring_lock);
     if (__atomic_load_n(&hdr->consumer_closed, __ATOMIC_ACQUIRE) || submit_failed(r)) {
@@ -794,6 +797,17 @@ static int remote_submit_via_ring(NVGPUVkRemoteCtx *r, uint32_t chan_id,
     uint32_t off = wp & mask;
     uint32_t tail_room = data_size - off;
     uint32_t pad_bytes = (tail_room < rec_bytes) ? tail_room : 0U;
+    if (pad_bytes > 0U && pad_bytes < sizeof(NVGPUSubmitRingRec)) {
+        /* Defensive guard: should never happen once invariant holds. */
+        pthread_mutex_unlock(&r->submit_ring_lock);
+        return 1;
+    }
+    uint32_t post_tail = (pad_bytes > 0U) ? data_size : tail_room;
+    uint32_t rem = post_tail - rec_bytes;
+    if (rem > 0U && rem < sizeof(NVGPUSubmitRingRec)) {
+        /* Absorb 8 or 16 trailing bytes so wp never leaves tail_room < 24. */
+        rec_bytes += rem;
+    }
     uint32_t need = pad_bytes + rec_bytes;
 
     /* Wait for ring space if backpressured (rare with 256 KB ring) */
