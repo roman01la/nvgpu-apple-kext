@@ -20,6 +20,7 @@
 typedef struct NVGPUVkRemoteCtx NVGPUVkRemoteCtx;
 
 bool nvgpu_vk_is_remote_ptr(const void *ctx);
+bool nvgpu_vk_remote_device_lost(NVGPUContext *ctx);
 
 /* Only an absent or explicitly disabled broker permits direct IOKit fallback.
  * A refused lease, ABI mismatch or broken transport must never start another owner. */
@@ -52,9 +53,13 @@ int  nvgpu_vk_remote_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_o
 int  nvgpu_vk_remote_va_bind_ex(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
                                 uint64_t size, bool is_gart, bool gart_cached,
                                 uint8_t pte_kind, bool invalidate_tlb);
+int  nvgpu_vk_remote_va_bind_mode(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                                  uint64_t size, bool is_gart, uint8_t gart_cache_mode,
+                                  uint8_t pte_kind, bool invalidate_tlb);
 int  nvgpu_vk_remote_va_unbind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size,
                                bool sparse, bool invalidate_tlb);
 int  nvgpu_vk_remote_tlb_invalidate(NVGPUContext *ctx);
+int  nvgpu_vk_remote_flush_binds(NVGPUContext *ctx);
 
 int      nvgpu_vk_remote_sem_alloc(NVGPUContext *ctx, uint64_t initial_val, NVGPUVkSem *out_sem);
 void     nvgpu_vk_remote_sem_free(NVGPUContext *ctx, uint32_t sem_id);
@@ -77,11 +82,24 @@ int  nvgpu_vk_remote_mem_export_fd(NVGPUContext *ctx, uint64_t phys_or_iova, uin
 int  nvgpu_vk_remote_mem_import_fd(NVGPUContext *ctx, int fd, NVGPUVkImportedMem *out_mem);
 void nvgpu_vk_remote_mem_release_imported(NVGPUContext *ctx, const NVGPUVkImportedMem *mem);
 
+int  nvgpu_vk_remote_export_gart_shm(NVGPUContext *ctx, uint64_t iova,
+                                     uint32_t *out_slab_id, uint64_t *out_slab_off,
+                                     uint64_t *out_slab_size, int *out_dup_fd);
+int  nvgpu_vk_remote_get_bar1_offset(NVGPUContext *ctx, const void *bar1_cpu_ptr,
+                                     uint64_t *out_bar1_off);
+int  nvgpu_vk_remote_dup_sem_pool_fd(NVGPUContext *ctx, uint64_t *out_sem_size);
+
 int  nvgpu_vk_remote_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
                                 uint64_t *out_vram_pa, void **out_cpu_ptr);
 void nvgpu_vk_remote_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size);
 
 int  nvgpu_vk_remote_disp_probe(NVGPUContext *ctx, NVGPUDisplayInfo *out_info);
+int  nvgpu_vk_remote_disp_modeset(NVGPUContext *ctx, uint32_t display_id, uint32_t mode_index);
+int  nvgpu_vk_remote_disp_flip(NVGPUContext *ctx, const NVGPUDisplayFlipParams *flip,
+                               uint32_t wait_sem_id, uint64_t wait_sem_val,
+                               uint64_t *out_flip_seq);
+int  nvgpu_vk_remote_disp_wait_flip(NVGPUContext *ctx, uint32_t display_id,
+                                    uint64_t flip_seq, uint64_t timeout_ns);
 int  nvgpu_vk_remote_disp_scanout(NVGPUContext *ctx, uint32_t display_id,
                                   uint64_t vram_pa, uint32_t width, uint32_t height,
                                   uint32_t stride_bytes);

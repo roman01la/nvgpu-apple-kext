@@ -32,6 +32,14 @@ static int fake_channel(NVGPUContext *ctx, uint32_t mask, NVGPUVkChannel **ch) {
 static _Atomic bool allow_submit;
 static _Atomic uint32_t ok_submit_count;
 static _Atomic uint64_t ok_submit_last_exec_addr;
+static _Atomic uint32_t mock_va_bind_count;
+static _Atomic uint32_t mock_va_unbind_count;
+static _Atomic uint32_t mock_tlb_inv_count;
+static _Atomic uint32_t mock_free_vram_count;
+static _Atomic uint32_t mock_free_gart_count;
+static _Atomic uint32_t mock_free_bar1_count;
+static _Atomic bool mock_signal_sems_on_submit;
+static uint8_t *mock_sem_cpu_ptr;
 static int fail_submit(NVGPUContext *ctx, NVGPUVkChannel *ch,
                        const NVGPUVkSemOp *waits, uint32_t nw,
                        const NVGPUGpfifoEntry *execs, uint32_t ne,
@@ -40,9 +48,61 @@ static int fail_submit(NVGPUContext *ctx, NVGPUVkChannel *ch,
         if (ne > 0 && execs)
             ok_submit_last_exec_addr = execs[ne - 1].addr;
         ++ok_submit_count;
+        if (mock_signal_sems_on_submit && ns > 0 && signals) {
+            for (uint32_t i = 0; i < ns; i++) {
+                uint64_t *p = (uint64_t *)(mock_sem_cpu_ptr + (size_t)signals[i].sem_id * 16U);
+                __atomic_store_n(p, signals[i].value, __ATOMIC_RELEASE);
+            }
+            uint32_t *ep = (uint32_t *)(mock_sem_cpu_ptr + NVGPU_VK_IRQ_EPOCH_OFFSET);
+            __atomic_add_fetch(ep, 1U, __ATOMIC_RELEASE);
+            os_sync_wake_by_address_all(ep, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+        }
         return 0;
     }
     return -1;
+}
+
+static int mock_va_bind_mode(NVGPUContext *ctx, uint64_t va, uint64_t pa, uint64_t sz,
+                             bool gart, uint8_t mode, uint8_t kind, bool inv) {
+    (void)ctx; (void)va; (void)pa; (void)sz; (void)gart; (void)mode; (void)kind; (void)inv;
+    ++mock_va_bind_count;
+    return 0;
+}
+static int mock_va_unbind(NVGPUContext *ctx, uint64_t va, uint64_t sz, bool sparse, bool inv) {
+    (void)ctx; (void)va; (void)sz; (void)sparse; (void)inv;
+    ++mock_va_unbind_count;
+    return 0;
+}
+static int mock_tlb_inv(NVGPUContext *ctx) {
+    (void)ctx;
+    ++mock_tlb_inv_count;
+    return 0;
+}
+static void mock_broker_free_vram(NVGPUContext *ctx, uint64_t phys, uint64_t size) {
+    (void)ctx; (void)phys; (void)size;
+    ++mock_free_vram_count;
+}
+static void mock_broker_free_gart(NVGPUContext *ctx, uint64_t iova, uint64_t size) {
+    (void)ctx; (void)iova; (void)size;
+    ++mock_free_gart_count;
+}
+static void mock_broker_free_bar1(NVGPUContext *ctx, uint64_t pa, uint64_t size) {
+    (void)ctx; (void)pa; (void)size;
+    ++mock_free_bar1_count;
+}
+static int mock_sem_alloc(NVGPUContext *ctx, uint64_t init, NVGPUVkSem *out) {
+    (void)ctx;
+    static uint32_t s_id = 10;
+    uint32_t id = __atomic_fetch_add(&s_id, 1U, __ATOMIC_RELAXED);
+    uint64_t *p = (uint64_t *)(mock_sem_cpu_ptr + (size_t)id * 16U);
+    __atomic_store_n(p, init, __ATOMIC_RELEASE);
+    out->id = id;
+    out->gpu_va = 0x10000ULL + (uint64_t)id * 16ULL;
+    out->cpu_ptr = p;
+    return 0;
+}
+static void mock_sem_free(NVGPUContext *ctx, uint32_t id) {
+    (void)ctx; (void)id;
 }
 
 /* Use the actual wire protocol, dispatcher, client wait path and shutdown
@@ -54,9 +114,25 @@ static int fail_submit(NVGPUContext *ctx, NVGPUVkChannel *ch,
 static _Atomic bool timeout_sync;
 #define nvgpu_vk_chan_sync(ctx, ch, ms) ((ms) > 10000U || timeout_sync ? -1 : 0)
 #define nvgpu_vk_device_lost(ctx) (++health_checks == 2)
+#define nvgpu_vk_va_bind_mode mock_va_bind_mode
+#define nvgpu_vk_va_unbind mock_va_unbind
+#define nvgpu_vk_tlb_invalidate mock_tlb_inv
+#define nvgpu_vk_free_vram mock_broker_free_vram
+#define nvgpu_vk_free_gart mock_broker_free_gart
+#define nvgpu_vk_free_bar1 mock_broker_free_bar1
+#define nvgpu_vk_sem_alloc mock_sem_alloc
+#define nvgpu_vk_sem_free mock_sem_free
 #define main unused_daemon_entrypoint
 #include "nvgpu_brokerd.c"
 #undef main
+#undef nvgpu_vk_va_bind_mode
+#undef nvgpu_vk_va_unbind
+#undef nvgpu_vk_tlb_invalidate
+#undef nvgpu_vk_free_vram
+#undef nvgpu_vk_free_gart
+#undef nvgpu_vk_free_bar1
+#undef nvgpu_vk_sem_alloc
+#undef nvgpu_vk_sem_free
 #include "nvgpu_vk_remote.c"
 
 typedef struct Peer {
@@ -72,6 +148,7 @@ static void start_peer(Peer *p, unsigned id) {
     cs->sock = s[1];
     cs->client_id = id;
     cs->va_slot = -1;
+    p->client.magic = NVGPU_VK_REMOTE_MAGIC;
     p->client.sock = s[0];
     p->client.ring_fd = -1;
     assert(pthread_mutex_init(&p->client.rpc_lock, NULL) == 0);
@@ -88,6 +165,8 @@ static void stop_peer(Peer *p) {
         close(p->client.ring_fd);
     if (p->client.submit_ring_lock_init)
         assert(pthread_mutex_destroy(&p->client.submit_ring_lock) == 0);
+    if (p->client.chan_sync_lock_init)
+        assert(pthread_mutex_destroy(&p->client.chan_sync_lock) == 0);
     if (p->client.sem_cpu)
         assert(munmap(p->client.sem_cpu, p->client.sem_size) == 0);
     assert(pthread_mutex_destroy(&p->client.rpc_lock) == 0);
@@ -253,6 +332,110 @@ static void check_submit_ring(void) {
     stop_peer(&p);
 }
 
+static void *delayed_signal_thread(void *arg) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)arg;
+    usleep(5000);
+    nvgpu_vk_remote_sem_signal_cpu((NVGPUContext *)r, 7, 42);
+    return NULL;
+}
+
+static void check_ring_ctrl_and_zero_rpc(void) {
+    Peer p = {0};
+    start_peer(&p, 201);
+    assert(pthread_mutex_init(&p.client.chan_sync_lock, NULL) == 0);
+    p.client.chan_sync_lock_init = true;
+    lease(&p, 0);
+    assert((p.client.broker_caps & NVGPU_BROKER_CAP_RING_CTRL) != 0U);
+    NVGPUContext *ctx = (NVGPUContext *)&p.client;
+    assert(remote_setup_submit_ring(&p.client) == 0);
+
+    NVGPUVkChannel *ch = NULL;
+    assert(nvgpu_vk_remote_chan_create(ctx, 1, &ch) == 0 && ch);
+
+    /* 1. Shared-memory telemetry reads (0 RPCs) */
+    __atomic_store_n((uint64_t *)(g_sem_cpu + NVGPU_VK_SHARED_IRQ_COUNT_OFFSET),
+                     NVGPU_VK_TELEM_VALID_BIT | 1234ULL, __ATOMIC_RELEASE);
+    __atomic_store_n((uint64_t *)(g_sem_cpu + NVGPU_VK_SHARED_VRAM_USED_OFFSET),
+                     NVGPU_VK_TELEM_VALID_BIT | 987654321ULL, __ATOMIC_RELEASE);
+    assert(nvgpu_vk_remote_get_irq_count(ctx) == 1234ULL);
+    assert(nvgpu_vk_remote_get_vram_used(ctx) == 987654321ULL);
+
+    /* 2. Zero-RPC ring-pipelined control ops */
+    mock_va_bind_count = mock_va_unbind_count = mock_tlb_inv_count = 0;
+    mock_free_vram_count = mock_free_gart_count = mock_free_bar1_count = 0;
+    uint64_t base = p.client.info.client_va_base;
+    assert(nvgpu_vk_remote_va_bind_mode(ctx, base + 0x10000ULL, 0x200000ULL, 0x10000ULL,
+                                        true, NVGPU_VK_GART_CACHED_RO, 0, false) == 0);
+    assert(nvgpu_vk_remote_va_unbind(ctx, base + 0x10000ULL, 0x10000ULL, false, false) == 0);
+    assert(nvgpu_vk_remote_tlb_invalidate(ctx) == 0);
+    nvgpu_vk_remote_free_vram(ctx, 0x300000ULL, 0x10000ULL);
+    nvgpu_vk_remote_free_gart(ctx, 0x400000ULL, 0x10000ULL);
+    nvgpu_vk_remote_free_bar1(ctx, 0x500000ULL, 0x10000ULL);
+    assert(nvgpu_vk_remote_flush_binds(ctx) == 0);
+    assert(mock_va_bind_count == 1 && mock_va_unbind_count == 1 && mock_tlb_inv_count == 1);
+    assert(mock_free_vram_count == 1 && mock_free_gart_count == 1 && mock_free_bar1_count == 1);
+    NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)p.client.ring_cpu;
+    assert(__atomic_load_n(&hdr->total_ctrl_ops, __ATOMIC_ACQUIRE) == 6ULL);
+
+    /* Out-of-window VA bind falls back synchronously and fails cleanly */
+    assert(nvgpu_vk_remote_va_bind_mode(ctx, base - 0x1000ULL, 0x200000ULL, 0x1000ULL,
+                                        false, NVGPU_VK_GART_UNCACHED, 0, true) == -1);
+
+    /* 3. Zero-RPC sem_signal_cpu + cross-thread sem_wait */
+    *(uint64_t *)(g_sem_cpu + 7U * 16U) = 0ULL;
+    pthread_t sig_th;
+    assert(pthread_create(&sig_th, NULL, delayed_signal_thread, &p.client) == 0);
+    uint32_t sid = 7;
+    uint64_t sval = 42;
+    assert(nvgpu_vk_remote_sem_wait(ctx, &sid, &sval, 1, false, 1000000000ULL) == 0);
+    assert(pthread_join(sig_th, NULL) == 0);
+
+    /* 4. Zero-RPC ring chan_sync (0-exec signal + shared-memory sem_wait) */
+    allow_submit = true;
+    mock_signal_sems_on_submit = true;
+    ok_submit_count = 0;
+    assert(nvgpu_vk_remote_chan_sync(ctx, ch, 1000) == 0);
+    assert(nvgpu_vk_remote_chan_sync(ctx, ch, 1000) == 0);
+    assert(ok_submit_count == 2U);
+    mock_signal_sems_on_submit = false;
+    allow_submit = false;
+
+    nvgpu_vk_remote_chan_destroy(ctx, ch);
+    stop_peer(&p);
+}
+
+static void check_standalone_shm_and_direct_env(void) {
+    static NVGPUVkState state;
+    memset(&state, 0, sizeof(state));
+    state.sem_pool_fd = g_sem_fd;
+    state.num_slabs = 1;
+    state.slabs[0].iova = 0xF000000000000000ULL;
+    state.slabs[0].size = g_sem_size;
+    state.slabs[0].shm_fd = g_sem_fd;
+    state.slabs[0].is_pinned_shm = true;
+    test_state = &state;
+
+    uint64_t sem_sz = 0;
+    int sfd = nvgpu_vk_dup_sem_pool_fd((NVGPUContext *)&state, &sem_sz);
+    assert(sfd >= 0 && sem_sz == NVGPU_VK_SEM_POOL_BYTES);
+    assert((fcntl(sfd, F_GETFD) & FD_CLOEXEC) != 0);
+    close(sfd);
+
+    uint32_t sid = 99;
+    uint64_t soff = 0, ssz = 0;
+    int gfd = -1;
+    assert(nvgpu_vk_export_gart_shm((NVGPUContext *)&state, 0xF000000000001000ULL,
+                                    &sid, &soff, &ssz, &gfd) == 0);
+    assert(sid == 0 && soff == 0x1000ULL && ssz == g_sem_size && gfd >= 0);
+    assert((fcntl(gfd, F_GETFD) & FD_CLOEXEC) != 0);
+    close(gfd);
+    test_state = NULL;
+
+    setenv("NVGPU_DIRECT", "1", 1);
+    assert(connect_broker_sock() == NVGPU_REMOTE_ABSENT);
+    unsetenv("NVGPU_DIRECT");
+}
+
 static void check_submission(Peer *p, bool sync) {
     NVGPUContext *ctx = (NVGPUContext *)&p->client;
     NVGPUVkChannel *ch = NULL;
@@ -269,6 +452,52 @@ static void check_submission(Peer *p, bool sync) {
     uint64_t value = 1;
     assert(nvgpu_vk_remote_sem_wait(ctx, &id, &value, 1, false, UINT64_MAX) == -EIO);
     nvgpu_vk_remote_chan_destroy(ctx, ch);
+}
+
+static void check_gart_reclaim_policy(void) {
+    static NVGPUVkState state;
+    memset(&state, 0, sizeof(state));
+    test_state = &state;
+    assert(!pthread_mutex_init(&state.rm_lock, NULL));
+    assert(!pthread_mutex_init(&state.gart_lock, NULL));
+    assert(!pthread_mutex_init(&state.ext_lock, NULL));
+    assert(!pthread_mutex_init(&state.irq_lock, NULL));
+
+    state.ctx = (NVGPUContext *)&state;
+    state.num_slabs = 2;
+    state.slabs[1].iova = 0xF000000100000000ULL;
+    state.slabs[1].size = 16384;
+    state.gart_allocated_bytes = 16384;
+    gart_freelist_insert(&state, state.slabs[1].iova, state.slabs[1].size);
+
+    /* Default (NVGPU_GART_RECLAIM unset): never unpin idle GART slabs mid-session. */
+    unsetenv("NVGPU_GART_RECLAIM");
+    assert(gart_reclaim_idle_slabs_locked(&state, 4096) == 0ULL);
+    assert(state.slabs[1].size == 16384 && state.gart_allocated_bytes == 16384);
+
+    /* Even with opt-in NVGPU_GART_RECLAIM=1, never unpin after device_lost. */
+    setenv("NVGPU_GART_RECLAIM", "1", 1);
+    state.device_lost = true;
+    assert(gart_reclaim_idle_slabs_locked(&state, 4096) == 0ULL);
+    assert(state.slabs[1].size == 16384 && state.gart_allocated_bytes == 16384);
+    unsetenv("NVGPU_GART_RECLAIM");
+
+    free(state.gart_free);
+    pthread_mutex_destroy(&state.irq_lock);
+    pthread_mutex_destroy(&state.ext_lock);
+    pthread_mutex_destroy(&state.gart_lock);
+    pthread_mutex_destroy(&state.rm_lock);
+    test_state = NULL;
+}
+
+static void *trigger_device_lost_thread(void *arg) {
+    (void)arg;
+    usleep(5000);
+    nvgpu_vk_shared_device_lost_store(g_sem_cpu, g_sem_size, 1U);
+    uint32_t *epoch = (uint32_t *)(void *)(g_sem_cpu + NVGPU_VK_IRQ_EPOCH_OFFSET);
+    __atomic_add_fetch(epoch, 1U, __ATOMIC_RELEASE);
+    os_sync_wake_by_address_all(epoch, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    return NULL;
 }
 
 static void *slow_cleanup(void *arg) {
@@ -335,6 +564,7 @@ int main(void) {
     assert(ftruncate(g_sem_fd, g_sem_size) == 0);
     g_sem_cpu = mmap(NULL, g_sem_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_sem_fd, 0);
     assert(g_sem_cpu != MAP_FAILED);
+    mock_sem_cpu_ptr = g_sem_cpu;
     *(uint64_t *)(g_sem_cpu + NVGPU_VK_GART_USED_OFFSET) = 500;
     *(uint64_t *)(g_sem_cpu + NVGPU_VK_GART_AVAILABLE_OFFSET) = 256;
     static NVGPURm rm;
@@ -347,9 +577,12 @@ int main(void) {
     rm.va_free_count = 1;
     assert(broker_va_candidate(&rm, 8192, 65536) == 65536);
     check_exports();
+    check_gart_reclaim_policy();
     check_protocol();
     check_slab_mapping();
     check_submit_ring();
+    check_ring_ctrl_and_zero_rpc();
+    check_standalone_shm_and_direct_env();
 
     Peer peers[NVGPU_BROKER_VA_SLOTS + 1] = {0};
     for (unsigned i = 0; i < NVGPU_BROKER_VA_SLOTS; i++) {
@@ -391,6 +624,21 @@ int main(void) {
     close(idle[0]);
     close(idle[1]);
 
+    /* Verify broker published shared device_lost flag and wakes waiting clients with -EIO. */
+    assert(nvgpu_vk_shared_device_lost_load(g_sem_cpu, g_sem_size));
+    assert(nvgpu_vk_remote_device_lost((NVGPUContext *)&extra->client));
+    nvgpu_vk_shared_device_lost_store(g_sem_cpu, g_sem_size, 0U);
+    *(uint64_t *)(g_sem_cpu + 1U * 16U) = 0ULL;
+    {
+        pthread_t lost_th;
+        assert(pthread_create(&lost_th, NULL, trigger_device_lost_thread, NULL) == 0);
+        uint32_t lid = 1;
+        uint64_t lval = 1;
+        assert(nvgpu_vk_remote_sem_wait((NVGPUContext *)&extra->client, &lid, &lval, 1,
+                                        false, 1000000000ULL) == -EIO);
+        assert(pthread_join(lost_th, NULL) == 0);
+    }
+
     assert(socketpair(AF_UNIX, SOCK_STREAM, 0, slow) == 0);
     assert(active_client_register(slow[0]));
     pthread_t cleanup;
@@ -400,6 +648,9 @@ int main(void) {
     assert(g_active_clients == 0 && g_va_slot_mask == 0);
     assert(pthread_join(cleanup, NULL) == 0);
     close(slow[1]);
+
+    /* Clear shared device_lost so the orphaned-socket POLLHUP wait path is still exercised. */
+    nvgpu_vk_shared_device_lost_store(g_sem_cpu, g_sem_size, 0U);
 
     /* The pool still maps valid memory after the broker has gone away. */
     uint32_t id = 1;

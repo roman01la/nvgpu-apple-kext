@@ -131,6 +131,8 @@ typedef struct ClientState {
 
     pthread_mutex_t chan_mtx;
     bool            chan_mtx_init;
+    pthread_mutex_t res_mtx;
+    bool            res_mtx_init;
 
     /* Optional lock-free shared-memory submit ring (NVGPU_BOP_SUBMIT_RING_SETUP) */
     int             ring_fd;
@@ -322,6 +324,109 @@ static void client_stop_submit_ring(ClientState *cs) {
     }
 }
 
+static inline void cs_res_lock(ClientState *cs) {
+    if (cs->res_mtx_init) pthread_mutex_lock(&cs->res_mtx);
+}
+
+static inline void cs_res_unlock(ClientState *cs) {
+    if (cs->res_mtx_init) pthread_mutex_unlock(&cs->res_mtx);
+}
+
+static void client_apply_ring_ctrl(ClientState *cs, const NVGPUSubmitRingRec *rec,
+                                   const uint8_t *pay, uint32_t pay_len,
+                                   NVGPUSubmitRingHdr *hdr) {
+    int rc = 0;
+    uint16_t err = 0;
+    switch (rec->pad) {
+    case NVGPU_RING_OP_VA_BIND: {
+        if (pay_len != sizeof(NVGPUBrokerVaBindReq)) { err = EPROTO; rc = -1; break; }
+        NVGPUBrokerVaBindReq req;
+        memcpy(&req, pay, sizeof(req));
+        cs_res_lock(cs);
+        bool ok = va_prepare(cs, req.gpu_va, req.size);
+        cs_res_unlock(cs);
+        if (!ok) { err = EINVAL; rc = -1; break; }
+        rc = nvgpu_vk_va_bind_mode(g_ctx, req.gpu_va, req.phys_or_iova, req.size,
+                                   req.is_gart != 0, req.gart_cached,
+                                   req.pte_kind, req.invalidate_tlb != 0);
+        if (rc == 0) {
+            cs_res_lock(cs);
+            va_update(cs, req.gpu_va, req.size, true);
+            cs_res_unlock(cs);
+        } else {
+            err = EIO;
+        }
+        break;
+    }
+    case NVGPU_RING_OP_VA_UNBIND: {
+        if (pay_len != sizeof(NVGPUBrokerFreeReq)) { err = EPROTO; rc = -1; break; }
+        NVGPUBrokerFreeReq req;
+        memcpy(&req, pay, sizeof(req));
+        cs_res_lock(cs);
+        bool ok = va_prepare(cs, req.addr, req.size);
+        cs_res_unlock(cs);
+        if (!ok) { err = EINVAL; rc = -1; break; }
+        rc = nvgpu_vk_va_unbind(g_ctx, req.addr, req.size,
+                                (req.flags & 1U) != 0, (req.flags & 2U) != 0);
+        if (rc == 0) {
+            cs_res_lock(cs);
+            va_update(cs, req.addr, req.size, (req.flags & 1U) != 0);
+            cs_res_unlock(cs);
+        } else {
+            err = EIO;
+        }
+        break;
+    }
+    case NVGPU_RING_OP_TLB_INV:
+        if (pay_len != 0U) { err = EPROTO; rc = -1; break; }
+        rc = nvgpu_vk_tlb_invalidate(g_ctx);
+        if (rc != 0) err = EIO;
+        break;
+    case NVGPU_RING_OP_FREE_VRAM: {
+        if (pay_len != sizeof(NVGPUBrokerFreeReq)) { err = EPROTO; rc = -1; break; }
+        NVGPUBrokerFreeReq req;
+        memcpy(&req, pay, sizeof(req));
+        nvgpu_vk_free_vram(g_ctx, req.addr, req.size);
+        cs_res_lock(cs);
+        track_range_del(cs->vrams, &cs->vram_cnt, req.addr);
+        cs_res_unlock(cs);
+        break;
+    }
+    case NVGPU_RING_OP_FREE_GART: {
+        if (pay_len != sizeof(NVGPUBrokerFreeReq)) { err = EPROTO; rc = -1; break; }
+        NVGPUBrokerFreeReq req;
+        memcpy(&req, pay, sizeof(req));
+        nvgpu_vk_free_gart(g_ctx, req.addr, req.size);
+        cs_res_lock(cs);
+        track_range_del(cs->garts, &cs->gart_cnt, req.addr);
+        cs_res_unlock(cs);
+        break;
+    }
+    case NVGPU_RING_OP_BAR1_FREE: {
+        if (pay_len != sizeof(NVGPUBrokerFreeReq)) { err = EPROTO; rc = -1; break; }
+        NVGPUBrokerFreeReq req;
+        memcpy(&req, pay, sizeof(req));
+        cs_res_lock(cs);
+        track_range_del(cs->bar1s, &cs->bar1_cnt, req.addr);
+        cs_res_unlock(cs);
+        nvgpu_vk_free_bar1(g_ctx, req.addr, req.size);
+        break;
+    }
+    default:
+        err = EPROTO;
+        rc = -1;
+        break;
+    }
+    if (rc != 0) {
+        __atomic_store_n(&cs->submit_errno, err ? err : EIO, __ATOMIC_RELEASE);
+        __atomic_store_n(submit_status(cs->va_slot), err ? err : EIO, __ATOMIC_RELEASE);
+        fprintf(stderr, "[broker] Client #%u ring ctrl op %u failed (%u), lease lost\n",
+                cs->client_id, rec->pad, err ? err : EIO);
+    } else {
+        __atomic_fetch_add(&hdr->total_ctrl_ops, 1ULL, __ATOMIC_RELAXED);
+    }
+}
+
 static void *submit_ring_thread_main(void *arg) {
     ClientState *cs = (ClientState *)arg;
     NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)cs->ring_cpu;
@@ -404,7 +509,16 @@ static void *submit_ring_thread_main(void *arg) {
                 break;
             }
 
-            if (rec.chan_id != 0U && __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE) == 0U) {
+            if (rec.chan_id == 0U && rec.pad != NVGPU_RING_OP_PAD &&
+                __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE) == 0U) {
+                uint32_t pay_len = rec.wait_count;
+                if (sizeof(NVGPUSubmitRingRec) + pay_len > rec.rec_bytes) {
+                    __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
+                    __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
+                } else {
+                    client_apply_ring_ctrl(cs, &rec, ring_data + off + sizeof(NVGPUSubmitRingRec), pay_len, hdr);
+                }
+            } else if (rec.chan_id != 0U && __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE) == 0U) {
                 uint64_t wait_b = (uint64_t)rec.wait_count * sizeof(NVGPUVkSemOp);
                 uint64_t exec_b = (uint64_t)rec.exec_count * sizeof(NVGPUGpfifoEntry);
                 uint64_t sig_b  = (uint64_t)rec.signal_count * sizeof(NVGPUVkSemOp);
@@ -455,7 +569,7 @@ static void *submit_ring_thread_main(void *arg) {
             rp += rec.rec_bytes;
             __atomic_store_n(&hdr->read_pos, rp, __ATOMIC_SEQ_CST);
             if (__atomic_load_n(&hdr->producer_waiting, __ATOMIC_ACQUIRE)) {
-                os_sync_wake_by_address_any(&hdr->read_pos, sizeof(uint32_t),
+                os_sync_wake_by_address_all(&hdr->read_pos, sizeof(uint32_t),
                                             OS_SYNC_WAKE_BY_ADDRESS_SHARED);
             }
             wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
@@ -554,6 +668,10 @@ static void client_cleanup(ClientState *cs) {
     if (cs->chan_mtx_init) {
         pthread_mutex_destroy(&cs->chan_mtx);
         cs->chan_mtx_init = false;
+    }
+    if (cs->res_mtx_init) {
+        pthread_mutex_destroy(&cs->res_mtx);
+        cs->res_mtx_init = false;
     }
     if (cs->chan_cnt || cs->vram_cnt || cs->gart_cnt || cs->va_cnt || cs->sem_cnt || cs->ext_cnt) {
         fprintf(stderr, "[broker] Client #%u disconnected with live resources "
@@ -686,6 +804,9 @@ static bool valid_payload(const NVGPUBrokerHdr *hdr, const uint8_t *data) {
     case NVGPU_BOP_CHAN_SYNC: return len == sizeof(NVGPUBrokerChanSyncReq);
     case NVGPU_BOP_MEM_EXPORT: return len == sizeof(NVGPUBrokerMemExportReq);
     case NVGPU_BOP_DISP_SCANOUT: return len == sizeof(NVGPUBrokerDispScanoutReq);
+    case NVGPU_BOP_DISP_MODESET: return len == sizeof(NVGPUBrokerDispModesetReq);
+    case NVGPU_BOP_DISP_FLIP: return len == sizeof(NVGPUBrokerDispFlipReq);
+    case NVGPU_BOP_DISP_WAIT_FLIP: return len == sizeof(NVGPUBrokerDispWaitFlipReq);
     case NVGPU_BOP_DISP_SET_VRR: return len == sizeof(NVGPUBrokerDispVrrReq);
     case NVGPU_BOP_DISP_SET_HDR_METADATA: return len == sizeof(NVGPUBrokerDispHdrReq);
     case NVGPU_BOP_CHAN_SUBMIT:
@@ -707,6 +828,8 @@ static void *client_thread_main(void *arg) {
     cs->ring_fd = -1;
     if (pthread_mutex_init(&cs->chan_mtx, NULL) == 0)
         cs->chan_mtx_init = true;
+    if (pthread_mutex_init(&cs->res_mtx, NULL) == 0)
+        cs->res_mtx_init = true;
 
     uint8_t *payload = NULL;
     size_t   payload_cap = 0;
@@ -742,13 +865,20 @@ static void *client_thread_main(void *arg) {
         }
 
         /* Preserve strict FIFO ordering between lock-free shm submit ring and
-         * subsequent control-plane RPCs (SYNC, DESTROY, FREE, UNBIND, PING, etc.). */
+         * subsequent control-plane RPCs (SYNC, DESTROY, FREE, UNBIND, PING, etc.).
+         * Allocation & telemetry RPCs skip the drain for full pipelining (and
+         * retry once after draining on OOM so queued ring frees take effect). */
         if (cs->submit_thread_started &&
             hdr.op != NVGPU_BOP_HELLO &&
             hdr.op != NVGPU_BOP_SUBMIT_RING_SETUP &&
             hdr.op != NVGPU_BOP_GET_VRAM_USED &&
             hdr.op != NVGPU_BOP_GET_TIMESTAMP &&
-            hdr.op != NVGPU_BOP_GET_IRQ_COUNT) {
+            hdr.op != NVGPU_BOP_GET_IRQ_COUNT &&
+            hdr.op != NVGPU_BOP_SEM_ALLOC &&
+            hdr.op != NVGPU_BOP_VA_ALLOC &&
+            hdr.op != NVGPU_BOP_ALLOC_VRAM &&
+            hdr.op != NVGPU_BOP_ALLOC_GART &&
+            hdr.op != NVGPU_BOP_BAR1_ALLOC) {
             client_drain_submit_ring(cs);
         }
 
@@ -785,8 +915,14 @@ static void *client_thread_main(void *arg) {
                 NVGPUBrokerAllocReq *req = (NVGPUBrokerAllocReq *)payload;
                 uint64_t phys = 0;
                 int rc = nvgpu_vk_alloc_vram(g_ctx, req->size, req->align, &phys);
+                if (rc != 0 && cs->submit_thread_started) {
+                    client_drain_submit_ring(cs);
+                    rc = nvgpu_vk_alloc_vram(g_ctx, req->size, req->align, &phys);
+                }
                 if (rc == 0) {
+                    cs_res_lock(cs);
                     track_range_add(&cs->vrams, &cs->vram_cnt, &cs->vram_cap, phys, req->size);
+                    cs_res_unlock(cs);
                     send_reply(cs->sock, hdr.op, 0, &phys, sizeof(phys), -1);
                 } else {
                     send_reply(cs->sock, hdr.op, -ENOMEM, NULL, 0, -1);
@@ -796,7 +932,9 @@ static void *client_thread_main(void *arg) {
             case NVGPU_BOP_FREE_VRAM: {
                 NVGPUBrokerFreeReq *req = (NVGPUBrokerFreeReq *)payload;
                 nvgpu_vk_free_vram(g_ctx, req->addr, req->size);
+                cs_res_lock(cs);
                 track_range_del(cs->vrams, &cs->vram_cnt, req->addr);
+                cs_res_unlock(cs);
                 send_reply(cs->sock, hdr.op, 0, NULL, 0, -1);
                 break;
             }
@@ -805,9 +943,15 @@ static void *client_thread_main(void *arg) {
                 NVGPUBrokerAllocReq *req = (NVGPUBrokerAllocReq *)payload;
                 uint64_t iova = 0;
                 void *cpu = NULL;
-                if (nvgpu_vk_alloc_gart(g_ctx, req->size, req->align, &iova, &cpu) != 0) {
+                int grc = nvgpu_vk_alloc_gart(g_ctx, req->size, req->align, &iova, &cpu);
+                if (grc != 0 && cs->submit_thread_started) {
+                    client_drain_submit_ring(cs);
+                    grc = nvgpu_vk_alloc_gart(g_ctx, req->size, req->align, &iova, &cpu);
+                }
+                if (grc != 0) {
                     uint64_t tot = 0, max_sz = 0;
                     uint32_t c_lt1 = 0, c_1_8 = 0, c_8_32 = 0, c_gt32 = 0;
+                    cs_res_lock(cs);
                     for (uint32_t i = 0; i < cs->gart_cnt; i++) {
                         uint64_t s = cs->garts[i].size;
                         tot += s;
@@ -817,9 +961,11 @@ static void *client_thread_main(void *arg) {
                         else if (s <= (32ULL << 20)) c_8_32++;
                         else c_gt32++;
                     }
+                    uint32_t live_cnt = cs->gart_cnt;
+                    cs_res_unlock(cs);
                     fprintf(stderr, "[broker] Client #%u GART OOM req=%llu KB (live=%u, %.1f MB: <1M=%u 1-8M=%u 8-32M=%u >32M=%u max=%.1f MB)\n",
                             cs->client_id, (unsigned long long)(req->size >> 10),
-                            cs->gart_cnt, (double)tot / (1024.0 * 1024.0),
+                            live_cnt, (double)tot / (1024.0 * 1024.0),
                             c_lt1, c_1_8, c_8_32, c_gt32, (double)max_sz / (1024.0 * 1024.0));
                     send_reply(cs->sock, hdr.op, -ENOMEM, NULL, 0, -1);
                     break;
@@ -842,14 +988,18 @@ static void *client_thread_main(void *arg) {
                     resp.has_fd = 1U;
                     cs->sent_slab_gen[resp.slab_id] = sgen;
                 }
+                cs_res_lock(cs);
                 track_range_add(&cs->garts, &cs->gart_cnt, &cs->gart_cap, iova, req->size);
+                cs_res_unlock(cs);
                 send_reply(cs->sock, hdr.op, 0, &resp, sizeof(resp), pass_fd);
                 break;
             }
             case NVGPU_BOP_FREE_GART: {
                 NVGPUBrokerFreeReq *req = (NVGPUBrokerFreeReq *)payload;
                 nvgpu_vk_free_gart(g_ctx, req->addr, req->size);
+                cs_res_lock(cs);
                 track_range_del(cs->garts, &cs->gart_cnt, req->addr);
+                cs_res_unlock(cs);
                 send_reply(cs->sock, hdr.op, 0, NULL, 0, -1);
                 break;
             }
@@ -864,9 +1014,12 @@ static void *client_thread_main(void *arg) {
                     break;
                 }
                 if (nvgpu_vk_broker_va_alloc(g_ctx, req->size, req->align, req->fixed_va, (req->flags & 1U) != 0, &va) == 0) {
+                    cs_res_lock(cs);
                     uint32_t prev = cs->alloc_cnt;
                     track_range_add(&cs->allocs, &cs->alloc_cnt, &cs->alloc_cap, va, req->size);
-                    if (prev == cs->alloc_cnt) {
+                    bool added = (prev != cs->alloc_cnt);
+                    cs_res_unlock(cs);
+                    if (!added) {
                         nvgpu_vk_va_free(g_ctx, va, req->size);
                         send_reply(cs->sock, hdr.op, -ENOMEM, NULL, 0, -1);
                         break;
@@ -879,41 +1032,60 @@ static void *client_thread_main(void *arg) {
             }
             case NVGPU_BOP_VA_FREE: {
                 NVGPUBrokerFreeReq *req = (NVGPUBrokerFreeReq *)payload;
+                cs_res_lock(cs);
                 uint32_t i = 0;
                 while (i < cs->alloc_cnt && cs->allocs[i].addr != req->addr) ++i;
-                if (i == cs->alloc_cnt || cs->allocs[i].size != req->size ||
-                    !va_prepare(cs, req->addr, req->size)) {
+                bool ok = (i < cs->alloc_cnt && cs->allocs[i].size == req->size &&
+                           va_prepare(cs, req->addr, req->size));
+                cs_res_unlock(cs);
+                if (!ok) {
                     send_reply(cs->sock, hdr.op, -EINVAL, NULL, 0, -1);
                     break;
                 }
                 nvgpu_vk_va_free(g_ctx, req->addr, req->size);
+                cs_res_lock(cs);
                 va_update(cs, req->addr, req->size, false);
                 track_range_del(cs->allocs, &cs->alloc_cnt, req->addr);
+                cs_res_unlock(cs);
                 send_reply(cs->sock, hdr.op, 0, NULL, 0, -1);
                 break;
             }
             case NVGPU_BOP_VA_BIND: {
                 NVGPUBrokerVaBindReq *req = (NVGPUBrokerVaBindReq *)payload;
-                if (!va_prepare(cs, req->gpu_va, req->size)) {
+                cs_res_lock(cs);
+                bool ok = va_prepare(cs, req->gpu_va, req->size);
+                cs_res_unlock(cs);
+                if (!ok) {
                     send_reply(cs->sock, hdr.op, -EINVAL, NULL, 0, -1);
                     break;
                 }
-                int rc = nvgpu_vk_va_bind_ex(g_ctx, req->gpu_va, req->phys_or_iova, req->size,
-                                             req->is_gart != 0, req->gart_cached != 0,
-                                             req->pte_kind, req->invalidate_tlb != 0);
-                if (rc == 0) va_update(cs, req->gpu_va, req->size, true);
+                int rc = nvgpu_vk_va_bind_mode(g_ctx, req->gpu_va, req->phys_or_iova, req->size,
+                                               req->is_gart != 0, req->gart_cached,
+                                               req->pte_kind, req->invalidate_tlb != 0);
+                if (rc == 0) {
+                    cs_res_lock(cs);
+                    va_update(cs, req->gpu_va, req->size, true);
+                    cs_res_unlock(cs);
+                }
                 send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -EIO, NULL, 0, -1);
                 break;
             }
             case NVGPU_BOP_VA_UNBIND: {
                 NVGPUBrokerFreeReq *req = (NVGPUBrokerFreeReq *)payload;
-                if (!va_prepare(cs, req->addr, req->size)) {
+                cs_res_lock(cs);
+                bool ok = va_prepare(cs, req->addr, req->size);
+                cs_res_unlock(cs);
+                if (!ok) {
                     send_reply(cs->sock, hdr.op, -EINVAL, NULL, 0, -1);
                     break;
                 }
                 int rc = nvgpu_vk_va_unbind(g_ctx, req->addr, req->size,
                                             (req->flags & 1U) != 0, (req->flags & 2U) != 0);
-                if (rc == 0) va_update(cs, req->addr, req->size, (req->flags & 1U) != 0);
+                if (rc == 0) {
+                    cs_res_lock(cs);
+                    va_update(cs, req->addr, req->size, (req->flags & 1U) != 0);
+                    cs_res_unlock(cs);
+                }
                 send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -EIO, NULL, 0, -1);
                 break;
             }
@@ -1031,10 +1203,17 @@ static void *client_thread_main(void *arg) {
                 NVGPUBrokerBar1AllocResp resp;
                 memset(&resp, 0, sizeof(resp));
                 uint64_t pa = 0, boff = 0;
-                if (nvgpu_vk_alloc_bar1_ex(g_ctx, req->size, req->align, &pa, &boff, NULL) != 0) {
+                int brc = nvgpu_vk_alloc_bar1_ex(g_ctx, req->size, req->align, &pa, &boff, NULL);
+                if (brc != 0 && cs->submit_thread_started) {
+                    client_drain_submit_ring(cs);
+                    brc = nvgpu_vk_alloc_bar1_ex(g_ctx, req->size, req->align, &pa, &boff, NULL);
+                }
+                if (brc != 0) {
                     send_reply(cs->sock, hdr.op, -ENOMEM, NULL, 0, -1);
                 } else {
+                    cs_res_lock(cs);
                     track_range_add(&cs->bar1s, &cs->bar1_cnt, &cs->bar1_cap, pa, req->size);
+                    cs_res_unlock(cs);
                     uint32_t lc = __atomic_fetch_add(&s_bar1_log_cnt, 1U, __ATOMIC_RELAXED);
                     if (lc < 5U) {
                         fprintf(stderr, "[broker] BAR1_ALLOC #%u client=%u size=%llu align=%llu pa=0x%llx off=0x%llx\n",
@@ -1051,7 +1230,9 @@ static void *client_thread_main(void *arg) {
             }
             case NVGPU_BOP_BAR1_FREE: {
                 NVGPUBrokerFreeReq *req = (NVGPUBrokerFreeReq *)payload;
+                cs_res_lock(cs);
                 track_range_del(cs->bar1s, &cs->bar1_cnt, req->addr);
+                cs_res_unlock(cs);
                 nvgpu_vk_free_bar1(g_ctx, req->addr, req->size);
                 send_reply(cs->sock, hdr.op, 0, NULL, 0, -1);
                 break;
@@ -1068,6 +1249,28 @@ static void *client_thread_main(void *arg) {
                 int rc = nvgpu_vk_disp_scanout(g_ctx, req->display_id, req->vram_pa,
                                                req->width, req->height, req->stride_bytes);
                 send_reply(cs->sock, hdr.op, rc == 0 ? 0 : -EIO, NULL, 0, -1);
+                break;
+            }
+            case NVGPU_BOP_DISP_MODESET: {
+                NVGPUBrokerDispModesetReq *req = (NVGPUBrokerDispModesetReq *)payload;
+                int rc = nvgpu_vk_disp_modeset(g_ctx, req->display_id, req->mode_index);
+                send_reply(cs->sock, hdr.op, rc == 0 ? 0 : rc, NULL, 0, -1);
+                break;
+            }
+            case NVGPU_BOP_DISP_FLIP: {
+                NVGPUBrokerDispFlipReq *req = (NVGPUBrokerDispFlipReq *)payload;
+                NVGPUBrokerDispFlipResp resp = { .flip_seq = 0ULL };
+                int rc = nvgpu_vk_disp_flip(g_ctx, &req->flip, req->wait_sem_id,
+                                            req->wait_sem_val, &resp.flip_seq);
+                send_reply(cs->sock, hdr.op, rc == 0 ? 0 : rc,
+                           &resp, sizeof(resp), -1);
+                break;
+            }
+            case NVGPU_BOP_DISP_WAIT_FLIP: {
+                NVGPUBrokerDispWaitFlipReq *req = (NVGPUBrokerDispWaitFlipReq *)payload;
+                int rc = nvgpu_vk_disp_wait_flip(g_ctx, req->display_id,
+                                                 req->flip_seq, req->timeout_ns);
+                send_reply(cs->sock, hdr.op, rc == 0 ? 0 : rc, NULL, 0, -1);
                 break;
             }
             case NVGPU_BOP_DISP_SET_VRR: {
@@ -1217,6 +1420,12 @@ static int serve_clients(void) {
         uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         if (now >= next_check) {
             if (nvgpu_vk_device_lost(g_ctx)) {
+                if (g_sem_cpu && g_sem_size >= NVGPU_VK_SHARED_DEVICE_LOST_OFFSET + sizeof(uint32_t)) {
+                    nvgpu_vk_shared_device_lost_store(g_sem_cpu, g_sem_size, 1U);
+                    uint32_t *epoch = (uint32_t *)(void *)(g_sem_cpu + NVGPU_VK_IRQ_EPOCH_OFFSET);
+                    __atomic_add_fetch(epoch, 1U, __ATOMIC_RELEASE);
+                    os_sync_wake_by_address_all(epoch, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+                }
                 fprintf(stderr, "[broker] GPU lost, stopping all client sessions\n");
                 return 1;
             }
@@ -1307,6 +1516,7 @@ int main(int argc, char **argv) {
         perror("[broker] Cannot acquire hardware ownership");
         return 1;
     }
+    setenv("NVGPU_BROKER_INTERNAL", "1", 1);
     if (profile_open()) {
         perror("[broker] Cannot create private profile");
         return 1;

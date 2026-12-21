@@ -16,6 +16,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -32,9 +33,16 @@
 #define NVGPU_BROKER_CAP_GART        (1U << 0)
 #define NVGPU_BROKER_CAP_SUBMIT_ERROR (1U << 1)
 #define NVGPU_BROKER_CAP_SUBMIT_RING (1U << 2)
-#define NVGPU_BROKER_CAPS (NVGPU_BROKER_CAP_GART | NVGPU_BROKER_CAP_SUBMIT_ERROR | NVGPU_BROKER_CAP_SUBMIT_RING)
+#define NVGPU_BROKER_CAP_RING_CTRL   (1U << 3)
+#define NVGPU_BROKER_REQUIRED_CAPS (NVGPU_BROKER_CAP_GART | NVGPU_BROKER_CAP_SUBMIT_ERROR | NVGPU_BROKER_CAP_SUBMIT_RING)
+#define NVGPU_BROKER_CAPS (NVGPU_BROKER_REQUIRED_CAPS | NVGPU_BROKER_CAP_RING_CTRL)
 #define NVGPU_EXT_MEM_MAGIC        0x4E56454D58543031ULL /* "NVEMXT01" */
-/* Last 64 bytes of the 1 MB shared semaphore pool hold cross-process MSI-X epoch + live BAR1/GART telemetry */
+/* Shared telemetry slots in the 1 MB semaphore pool:
+ *   [1048576 - 80 .. 1048576 - 65]: IRQ count & VRAM used (tagged with TELEM_VALID_BIT)
+ *   [1048576 - 64 .. 1048576 -  1]: cross-process MSI-X epoch + live BAR1/GART telemetry */
+#define NVGPU_VK_TELEM_VALID_BIT       (1ULL << 63)
+#define NVGPU_VK_SHARED_IRQ_COUNT_OFFSET (1048576U - 80U)
+#define NVGPU_VK_SHARED_VRAM_USED_OFFSET (1048576U - 72U)
 #define NVGPU_VK_IRQ_EPOCH_OFFSET      (1048576U - 64U)
 #define NVGPU_VK_BAR1_USED_64K_OFFSET  (NVGPU_VK_IRQ_EPOCH_OFFSET + 4U)
 #define NVGPU_VK_GART_USED_OFFSET      (NVGPU_VK_IRQ_EPOCH_OFFSET + 8U)
@@ -43,8 +51,33 @@
 #define NVGPU_VK_GART_AVAILABLE_OFFSET (NVGPU_VK_IRQ_EPOCH_OFFSET + 24U)
 /* Sticky positive errno per active lease. Never recycled until its worker drains. */
 #define NVGPU_VK_SUBMIT_ERROR_OFFSET(i) (NVGPU_VK_IRQ_EPOCH_OFFSET + 32U + 2U * (i))
-_Static_assert(NVGPU_VK_SUBMIT_ERROR_OFFSET(NVGPU_BROKER_VA_SLOTS) <= 1048576U,
+/* Cross-process sticky GPU link-loss / device-lost flag (4-byte aligned at +60). */
+#define NVGPU_VK_SHARED_DEVICE_LOST_OFFSET (NVGPU_VK_IRQ_EPOCH_OFFSET + 60U)
+_Static_assert(NVGPU_VK_SUBMIT_ERROR_OFFSET(NVGPU_BROKER_VA_SLOTS) <= NVGPU_VK_SHARED_DEVICE_LOST_OFFSET &&
+               NVGPU_VK_SHARED_DEVICE_LOST_OFFSET + sizeof(uint32_t) <= 1048576U,
                "shared telemetry must fit the reserved tail");
+
+static inline bool nvgpu_vk_shared_device_lost_load(const uint8_t *sem_cpu, uint64_t sem_size) {
+    if (!sem_cpu || sem_size < NVGPU_VK_SHARED_DEVICE_LOST_OFFSET + sizeof(uint32_t))
+        return false;
+    const uint32_t *flag = (const uint32_t *)(const void *)(sem_cpu + NVGPU_VK_SHARED_DEVICE_LOST_OFFSET);
+    return __atomic_load_n(flag, __ATOMIC_ACQUIRE) != 0U;
+}
+
+static inline void nvgpu_vk_shared_device_lost_store(uint8_t *sem_cpu, uint64_t sem_size, uint32_t val) {
+    if (!sem_cpu || sem_size < NVGPU_VK_SHARED_DEVICE_LOST_OFFSET + sizeof(uint32_t))
+        return;
+    uint32_t *flag = (uint32_t *)(void *)(sem_cpu + NVGPU_VK_SHARED_DEVICE_LOST_OFFSET);
+    __atomic_store_n(flag, val, __ATOMIC_RELEASE);
+}
+
+static inline bool nvgpu_direct_mode_requested(void) {
+    const char *nb = getenv("NVGPU_NO_BROKER");
+    if (nb && nb[0] != '\0' && nb[0] != '0') return true;
+    const char *dm = getenv("NVGPU_DIRECT");
+    if (dm && dm[0] != '\0' && dm[0] != '0') return true;
+    return false;
+}
 
 enum NVGPUBrokerOp {
     NVGPU_BOP_HELLO           = 1,
@@ -80,6 +113,9 @@ enum NVGPUBrokerOp {
     NVGPU_BOP_DISP_SET_VRR     = 31,
     NVGPU_BOP_DISP_SET_HDR_METADATA = 32,
     NVGPU_BOP_SUBMIT_RING_SETUP = 33,
+    NVGPU_BOP_DISP_MODESET     = 34,
+    NVGPU_BOP_DISP_FLIP        = 35,
+    NVGPU_BOP_DISP_WAIT_FLIP   = 36,
 };
 
 typedef struct NVGPUBrokerHdr {
@@ -135,6 +171,29 @@ typedef struct NVGPUBrokerDispScanoutReq {
     uint32_t height;
     uint32_t stride_bytes;
 } NVGPUBrokerDispScanoutReq;
+
+typedef struct NVGPUBrokerDispModesetReq {
+    uint32_t display_id;
+    uint32_t mode_index;
+} NVGPUBrokerDispModesetReq;
+
+typedef struct NVGPUBrokerDispFlipReq {
+    NVGPUDisplayFlipParams flip;
+    uint32_t               wait_sem_id;
+    uint32_t               pad;
+    uint64_t               wait_sem_val;
+} NVGPUBrokerDispFlipReq;
+
+typedef struct NVGPUBrokerDispFlipResp {
+    uint64_t flip_seq;
+} NVGPUBrokerDispFlipResp;
+
+typedef struct NVGPUBrokerDispWaitFlipReq {
+    uint32_t display_id;
+    uint32_t pad;
+    uint64_t flip_seq;
+    uint64_t timeout_ns;
+} NVGPUBrokerDispWaitFlipReq;
 
 typedef struct NVGPUBrokerDispVrrReq {
     uint32_t display_id;
@@ -224,17 +283,28 @@ typedef struct NVGPUSubmitRingHdr {
     uint32_t _pad1;
     uint64_t total_submits;
     uint64_t wake_syscalls;
-    uint8_t  _pad2[32];
+    uint64_t total_ctrl_ops;
+    uint8_t  _pad2[24];
 } NVGPUSubmitRingHdr;
 _Static_assert(sizeof(NVGPUSubmitRingHdr) == 128U, "submit ring header must be 2 cache lines");
 
+enum NVGPURingCtrlOp {
+    NVGPU_RING_OP_PAD       = 0U,
+    NVGPU_RING_OP_VA_BIND   = 1U,
+    NVGPU_RING_OP_VA_UNBIND = 2U,
+    NVGPU_RING_OP_TLB_INV   = 3U,
+    NVGPU_RING_OP_FREE_VRAM = 4U,
+    NVGPU_RING_OP_FREE_GART = 5U,
+    NVGPU_RING_OP_BAR1_FREE = 6U,
+};
+
 typedef struct NVGPUSubmitRingRec {
     uint32_t rec_bytes;    /* Total 8-byte aligned bytes in ring (including header) */
-    uint32_t chan_id;      /* 0 = wrap-to-zero skip pad, >0 = channel submit */
+    uint32_t chan_id;      /* 0 = pad or control op (see pad), >0 = channel submit */
     uint32_t wait_count;
     uint32_t exec_count;
     uint32_t signal_count;
-    uint32_t pad;
+    uint32_t pad;          /* When chan_id == 0: enum NVGPURingCtrlOp */
 } NVGPUSubmitRingRec;
 _Static_assert(sizeof(NVGPUSubmitRingRec) == 24U, "submit ring record header must be 8-byte aligned");
 

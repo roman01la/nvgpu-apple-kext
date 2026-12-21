@@ -78,12 +78,21 @@ static void nvgpu_dart_guard_install(NVGPUContext *ctx) {
         atexit(nvgpu_dart_guard_atexit);
         const int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGINT, SIGTERM };
         for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) {
+            int sig = sigs[i];
+            if (sig == SIGINT || sig == SIGTERM) {
+                /* Preserve custom non-SIG_DFL shutdown handlers installed by host
+                 * daemons/apps (e.g. nvk-vkd, nvgpu-brokerd) so they perform clean
+                 * GSP_SUSPEND instead of emergency FLR quiesce. */
+                struct sigaction cur;
+                if (sigaction(sig, NULL, &cur) == 0 && cur.sa_handler != SIG_DFL)
+                    continue;
+            }
             struct sigaction sa;
             memset(&sa, 0, sizeof(sa));
             sa.sa_handler = nvgpu_dart_guard_signal;
             sigemptyset(&sa.sa_mask);
             sa.sa_flags = SA_RESETHAND;
-            sigaction(sigs[i], &sa, NULL);
+            sigaction(sig, &sa, NULL);
         }
     }
 }
@@ -1518,12 +1527,19 @@ int nvgpu_host_unpin(NVGPUContext *ctx, uint64_t gpu_va) {
     if (!ctx || gpu_va == 0 || !ctx->pinned) return -1;
     for (uint32_t i = 0; i < ctx->pinned_cap; i++) {
         if (ctx->pinned[i].active && ctx->pinned[i].user_gpu_va == gpu_va) {
-            /* DART SAFETY: drain GR0 and ALL Copy Engines and unmap GPU MMU before freeing DART pin!
+            if (nvgpu_vk_device_lost(ctx)) {
+                fprintf(stderr, "[compute] nvgpu_host_unpin: GPU link lost — deferring DART unmap to Phase 3\n");
+                ctx->gsp.force_flr = true;
+                return -1;
+            }
+            /* DART SAFETY: drain GR0, ALL Copy Engines, and all Vulkan channels
+             * and unmap GPU MMU before freeing DART pin!
              * If any channel timed out/faulted, NEVER unmap DART while BusMaster is enabled; defer
              * freeing to Phase 3 teardown after BusMaster is disabled + GPU quiesced/FLR'd! */
             int gr_rc = ctx->gr_ready ? nvgpu_sync(ctx, 10000) : 0;
             int ce_rc = ctx->rm.ce_ready ? nvgpu_ce_sync(ctx, 10000) : 0;
-            if (gr_rc != 0 || ce_rc != 0) {
+            int vk_rc = nvgpu_vk_sync_all_channels(ctx, 10000);
+            if (gr_rc != 0 || ce_rc != 0 || vk_rc != 0) {
                 fprintf(stderr, "[compute] nvgpu_host_unpin: channel busy/faulted — deferring DART unmap to shutdown\n");
                 ctx->gsp.force_flr = true;
                 return -1;
@@ -1531,6 +1547,11 @@ int nvgpu_host_unpin(NVGPUContext *ctx, uint64_t gpu_va) {
             nvgpu_mmu_unmap(&ctx->rm, ctx->pinned[i].base_gpu_va, ctx->pinned[i].mapped_size, true);
             nvgpu_mmu_free_va(&ctx->rm, ctx->pinned[i].base_gpu_va, ctx->pinned[i].mapped_size);
             usleep(1000);
+            if (nvgpu_vk_device_lost(ctx)) {
+                fprintf(stderr, "[compute] nvgpu_host_unpin: GPU link dropped during unmap — deferring DART free to Phase 3\n");
+                ctx->gsp.force_flr = true;
+                return -1;
+            }
             nvgpu_dma_free(&ctx->client, &ctx->pinned[i].dma);
             ctx->pinned[i].active = false;
             return 0;

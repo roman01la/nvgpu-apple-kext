@@ -44,6 +44,14 @@ extern "C" {
  * so skip per-submit L2_SYSMEM_INVALIDATE (0x0E) and WFI+L2_FLUSH_DIRTY (0x10). */
 #define NVGPU_VK_CHAN_FLAG_NO_L2_COH  (1U << 31)
 
+/* GART L2 caching modes for nvgpu_vk_va_bind_mode():
+ *   UNCACHED  (0): PCF=0x19 uncached coherent (GPFIFO, semaphores, WSI, READBACK)
+ *   CACHED_RW (1): PCF=0x18 L2-cached, GPU-writable (needs 0x0E inv + WFI/0x10 flush)
+ *   CACHED_RO (2): PCF=0x18 L2-cached, GPU-read-only (needs 0x0E inv only; NO WFI/0x10 flush) */
+#define NVGPU_VK_GART_UNCACHED   0U
+#define NVGPU_VK_GART_CACHED_RW  1U
+#define NVGPU_VK_GART_CACHED_RO  2U
+
 /* Hardware device info for populating Mesa `struct nv_device_info` */
 typedef struct NVGPUVkDeviceInfo {
     uint16_t pci_vendor_id;
@@ -106,6 +114,10 @@ int nvgpu_vk_probe(NVGPUVkDeviceInfo *out_info);
  * If fw_dir == NULL, searches NVGPU_FW_DIR env var and default firmware paths. */
 int  nvgpu_vk_open(const char *fw_dir, NVGPUContext **out_ctx);
 void nvgpu_vk_close(NVGPUContext *ctx);
+int  nvgpu_vk_close_checked(NVGPUContext *ctx);
+/* Force-destroy the persistent in-process singleton context (if any), verifying
+ * clean GSP RISC-V halt and releasing the exclusive hardware ownership lock. */
+int  nvgpu_vk_shutdown_checked(void);
 
 /* Query live device geometry, VRAM usage, and 64-bit GPU PTIMER timestamp (ns). */
 int      nvgpu_vk_get_info(NVGPUContext *ctx, NVGPUVkDeviceInfo *out_info);
@@ -137,9 +149,15 @@ int  nvgpu_vk_va_bind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
 int  nvgpu_vk_va_bind_ex(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
                          uint64_t size, bool is_gart, bool gart_cached,
                          uint8_t pte_kind, bool invalidate_tlb);
+int  nvgpu_vk_va_bind_mode(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
+                           uint64_t size, bool is_gart, uint8_t gart_cache_mode,
+                           uint8_t pte_kind, bool invalidate_tlb);
 int  nvgpu_vk_va_unbind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size,
                         bool sparse, bool invalidate_tlb);
 int  nvgpu_vk_tlb_invalidate(NVGPUContext *ctx);
+/* Wait until all ring-pipelined bind/unbind/TLB ops submitted so far have been
+ * applied on the hardware owner (no-op returning 0 in local direct mode). */
+int  nvgpu_vk_flush_binds(NVGPUContext *ctx);
 
 /* 64-bit GPU hardware timeline semaphores + MSI-X interrupt-driven host waits */
 int      nvgpu_vk_sem_alloc(NVGPUContext *ctx, uint64_t initial_val, NVGPUVkSem *out_sem);
@@ -167,7 +185,7 @@ int  nvgpu_vk_chan_sync(NVGPUContext *ctx, NVGPUVkChannel *chan, uint32_t timeou
 
 /* Returns true if ctx is connected to nvgpu-brokerd (multi-process sharing mode). */
 bool nvgpu_vk_is_broker_client(NVGPUContext *ctx);
-/* Hardware owner only. Poll on the control thread, never per submit. */
+/* Hardware owner (PCIe/IRQ termination check) or broker client (lock-free shared telemetry check). */
 bool nvgpu_vk_device_lost(NVGPUContext *ctx);
 
 /* Cross-process & in-process external memory FD export/import (VK_KHR_external_memory_fd). */
@@ -184,6 +202,14 @@ int  nvgpu_vk_mem_export_fd(NVGPUContext *ctx, uint64_t phys_or_iova, uint64_t s
 int  nvgpu_vk_mem_import_fd(NVGPUContext *ctx, int fd, NVGPUVkImportedMem *out_mem);
 void nvgpu_vk_mem_release_imported(NVGPUContext *ctx, const NVGPUVkImportedMem *mem);
 
+/* Cross-process zero-copy share introspection helpers (for native arm64 Vulkan thunk). */
+int  nvgpu_vk_export_gart_shm(NVGPUContext *ctx, uint64_t iova,
+                              uint32_t *out_slab_id, uint64_t *out_slab_off,
+                              uint64_t *out_slab_size, int *out_dup_fd);
+int  nvgpu_vk_get_bar1_offset(NVGPUContext *ctx, const void *bar1_cpu_ptr,
+                              uint64_t *out_bar1_off);
+int  nvgpu_vk_dup_sem_pool_fd(NVGPUContext *ctx, uint64_t *out_sem_size);
+
 /* 256 MB Write-Combining BAR1 direct VRAM mapping (DEVICE_LOCAL | HOST_VISIBLE). */
 int      nvgpu_vk_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
                              uint64_t *out_vram_pa, void **out_cpu_ptr);
@@ -199,6 +225,12 @@ void nvgpu_vk_vram_read_pramin(NVGPUContext *ctx, void *dst, uint64_t vram_pa, u
 /* Direct NV_DISPLAY (VK_KHR_display) WSI Bridge */
 int nvgpu_vk_disp_probe(NVGPUContext *ctx, NVGPUDisplayInfo *out_info);
 int nvgpu_vk_disp_probe_singleton(NVGPUDisplayInfo *out_info);
+int nvgpu_vk_disp_modeset(NVGPUContext *ctx, uint32_t display_id, uint32_t mode_index);
+int nvgpu_vk_disp_flip(NVGPUContext *ctx, const NVGPUDisplayFlipParams *flip,
+                       uint32_t wait_sem_id, uint64_t wait_sem_val,
+                       uint64_t *out_flip_seq);
+int nvgpu_vk_disp_wait_flip(NVGPUContext *ctx, uint32_t display_id,
+                            uint64_t flip_seq, uint64_t timeout_ns);
 int nvgpu_vk_disp_scanout(NVGPUContext *ctx, uint32_t display_id,
                           uint64_t vram_pa, uint32_t width, uint32_t height,
                           uint32_t stride_bytes);

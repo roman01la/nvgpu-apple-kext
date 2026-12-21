@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/wait.h>
+#include <unistd.h>
 extern char **environ;
 
 static int check_probe(char *self) {
@@ -44,6 +45,8 @@ int main(int argc, char **argv) {
         goto done;
     nvgpu_vk_free_gart(ctx, addr, size);
     addr = 0;
+    for (int spin = 0; spin < 1000 && nvgpu_vk_get_gart_used_active() != base; ++spin)
+        usleep(100);
     if (nvgpu_vk_get_gart_used_active() != base || check_probe(argv[0])) goto done;
     puts("PASS cross-process GART accounting before device creation");
     rc = 0;

@@ -2,13 +2,17 @@
  * nvgpu_display.h
  *
  * Direct RTX 5070 (GB205) HDMI / DisplayPort hardware display engine
- * interface (NV04_DISPLAY_COMMON 0x0073 + Blackwell NvDisplay 0xC970/0xCC70/0xCE70)
+ * interface (NV04_DISPLAY_COMMON 0x0073 + Blackwell NvDisplay 0xCA70/0xC970/0xCC70/0xCE70)
  * via GSP-RM.
  *
  * Supports:
  *   - Probing physical connectors (HDMI / DisplayPort) & hotplug mask
- *   - Reading display EDID & supported display IDs from GSP-RM
- *   - Validating EDID data and sending HDR10 metadata to RM
+ *   - Reading display EDID, multi-mode DTD timings, VRR/Adaptive-Sync, HDR10
+ *   - Hardware Core (*7D) modesetting & OR/SOR routing
+ *   - Window (*7E) uncompressed block-linear & pitch GDDR7 VRAM scanout flips
+ *   - 64-bit hardware Acquire & Release semaphores (zero-CPU-stall flip fences)
+ *   - DisplayPort Adaptive-Sync & HDMI 2.1 VTEM VRR enable/disable
+ *   - CTA-861.3 HDR10 Static Metadata InfoFrame + BT.2020 colorimetry packet
  */
 
 #ifndef NVGPU_DISPLAY_H
@@ -25,6 +29,30 @@ extern "C" {
 #endif
 
 #define NVGPU_DISP_MAX_OUTPUTS 8U
+#define NVGPU_DISP_MAX_MODES   8U
+
+enum NVGPUDisplayFormat {
+    NVGPU_DISP_FMT_B8G8R8A8           = 0,
+    NVGPU_DISP_FMT_R8G8B8A8           = 1,
+    NVGPU_DISP_FMT_A2B10G10R10        = 2,
+    NVGPU_DISP_FMT_R16G16B16A16_SFLOAT = 3,
+};
+
+typedef struct NVGPUDisplayMode {
+    uint32_t width;
+    uint32_t height;
+    uint32_t refresh_mhz;
+    uint64_t pixel_clock_hz;
+    uint16_t h_blank;
+    uint16_t h_sync_offset;
+    uint16_t h_sync_width;
+    uint16_t v_blank;
+    uint16_t v_sync_offset;
+    uint16_t v_sync_width;
+    uint8_t  h_sync_neg;
+    uint8_t  v_sync_neg;
+    uint8_t  pad[6];
+} NVGPUDisplayMode;
 
 typedef struct NVGPUDisplayOutput {
     uint32_t display_id;
@@ -45,6 +73,14 @@ typedef struct NVGPUDisplayOutput {
     bool     hdr10_supported;
     uint32_t hdr_max_lum_nits;
     uint32_t hdr_min_lum_nits;
+    /* OR / SOR routing and enumerated non-interlaced DTD modes */
+    uint32_t or_index;
+    uint32_t or_type;          /* 2 = SOR */
+    uint32_t or_protocol;      /* 1=SINGLE_TMDS_A, 2=SINGLE_TMDS_B, 5=DUAL_TMDS, 8=DP_A, 9=DP_B, 0xC=HDMI_FRL */
+    bool     dp_adaptive_sync;
+    uint8_t  _pad_out[3];
+    uint32_t num_modes;
+    NVGPUDisplayMode modes[NVGPU_DISP_MAX_MODES];
 } NVGPUDisplayOutput;
 
 typedef struct NVGPUDisplayVrrConfig {
@@ -69,8 +105,24 @@ typedef struct NVGPUDisplayHdr10Metadata {
     bool     bt2020;
 } NVGPUDisplayHdr10Metadata;
 
+typedef struct NVGPUDisplayFlipParams {
+    uint32_t display_id;
+    uint32_t mode_index;
+    uint64_t vram_pa;
+    uint32_t width;
+    uint32_t height;
+    uint32_t stride_bytes;
+    uint32_t format;                /* enum NVGPUDisplayFormat */
+    uint8_t  is_block_linear;       /* 1 = BLOCK_LINEAR, 0 = PITCH */
+    uint8_t  log2_gobs_per_block_y; /* 0..5 for TuringColor2D GOBs */
+    uint8_t  tearing_immediate;     /* 1 = IMMEDIATE, 0 = NON_TEARING */
+    uint8_t  pad;
+    uint64_t acq_sem_iova;          /* 16B-aligned DART IOVA of 64-bit GPU render semaphore, or 0 */
+    uint64_t acq_sem_val;           /* 64-bit payload to wait for before scanout */
+} NVGPUDisplayFlipParams;
+
 typedef struct NVGPUDisplayInfo {
-    uint32_t disp_class;          /* e.g. 0xC970 / 0xCC70 / 0xCE70 */
+    uint32_t disp_class;          /* e.g. 0xCA70 / 0xC970 / 0xCC70 / 0xCE70 */
     uint32_t num_heads;
     uint32_t num_windows;
     uint32_t supported_mask;
@@ -87,15 +139,32 @@ typedef struct NVGPUDisplay NVGPUDisplay;
 int  nvgpu_disp_init(NVGPUContext *ctx, NVGPUDisplay **out_disp, NVGPUDisplayInfo *out_info);
 void nvgpu_disp_destroy(NVGPUDisplay *disp);
 
+/* DART-safe two-phase teardown: free RM handles before FLR, DMA pages after BusMaster=0. */
+void nvgpu_disp_shutdown_rm(NVGPUDisplay *disp);
+void nvgpu_disp_free_dma(NVGPUDisplay *disp);
+
 /* Re-probe connected physical monitors & EDIDs. */
 int  nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info);
 
-/* Returns -ENOTSUP for connected displays until modeset and flip are implemented. */
+/* Program Core (*7D) mode timings, tile/phywin ownership, viewport, and OR/SOR routing. */
+int  nvgpu_disp_modeset(NVGPUDisplay *disp, uint32_t display_id, uint32_t mode_index);
+
+/* Queue a Window (*7E) scanout flip with optional 64-bit GPU acquire semaphore & release fence. */
+int  nvgpu_disp_flip(NVGPUDisplay *disp, const NVGPUDisplayFlipParams *flip, uint64_t *out_flip_seq);
+
+/* Wait for a flip sequence to complete via the 64-bit hardware release semaphore. */
+int  nvgpu_disp_wait_flip(NVGPUDisplay *disp, uint32_t display_id,
+                          uint64_t flip_seq, uint64_t timeout_ns);
+
+/* Lock-free read of the latest completed flip sequence for display_id. */
+uint64_t nvgpu_disp_get_completed_flip(NVGPUDisplay *disp, uint32_t display_id);
+
+/* Convenience synchronous pitch B8G8R8A8 scanout wrapper (returns -ENOTSUP when uninitialized). */
 int  nvgpu_disp_scanout_vram(NVGPUDisplay *disp, uint32_t display_id,
                              uint64_t vram_pa, uint32_t width, uint32_t height,
                              uint32_t stride_bytes);
 
-/* VRR reset only. Enabling returns -ENOTSUP until link negotiation is implemented. */
+/* Enable/disable DisplayPort Adaptive-Sync or HDMI 2.1 VTEM VRR. */
 int  nvgpu_disp_set_vrr(NVGPUDisplay *disp, const NVGPUDisplayVrrConfig *cfg);
 
 /* Send CTA-861.3 HDR10 Static Metadata InfoFrame + BT.2020 colorimetry packet. */

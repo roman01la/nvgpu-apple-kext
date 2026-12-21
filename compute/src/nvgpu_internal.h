@@ -55,5 +55,6 @@ void nvgpu_vk_diag_log_line(NVGPUContext *ctx);
 void nvgpu_vk_teardown_phase1_rm(NVGPUContext *ctx, bool channels_clean);
 void nvgpu_vk_teardown_phase2_pre_flr(NVGPUContext *ctx);
 void nvgpu_vk_teardown_phase3_dma(NVGPUContext *ctx);
+int nvgpu_vk_sync_all_channels(NVGPUContext *ctx, uint32_t timeout_ms);
 
 #endif /* NVGPU_INTERNAL_H */
