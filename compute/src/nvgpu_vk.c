@@ -140,16 +140,19 @@ typedef struct ExportedMemEntry {
     uint32_t refcount;
 } ExportedMemEntry;
 
-#define NVGPU_VK_BAR1_SUBBLOCK_BYTES (64ULL * 1024ULL) /* 32 x 64 KB blocks per 2 MB BAR1 slot */
+#define NVGPU_VK_BAR1_SUBBLOCK_BYTES (64ULL * 1024ULL) /* 64 KB sub-allocation quantum */
+#define NVGPU_VK_BAR1_SUPER_SLOTS    8U                /* 8 x 2 MB = 16 MB contiguous BAR1 super-slab */
+#define NVGPU_VK_BAR1_SUPER_BLOCKS   (NVGPU_VK_BAR1_SUPER_SLOTS * 32U) /* 256 x 64 KB blocks */
 
 typedef struct Bar1Slot {
     bool     in_use;
     bool     is_subpool;
-    uint32_t sub_bitmap;       /* bit b = 1 => 64 KB block b is allocated */
-    uint8_t  sub_blocks[32];   /* starting block b => contiguous 64 KB block count */
+    uint32_t sub_total_blocks;                       /* num_slots * 32 (up to 256) */
+    uint64_t sub_bitmap[4];                          /* bit b = 1 => 64 KB block b allocated */
+    uint16_t sub_blocks[NVGPU_VK_BAR1_SUPER_BLOCKS]; /* start block b => contiguous 64 KB count */
     uint64_t vram_pa;
     uint64_t size;
-    uint32_t num_slots;
+    uint32_t num_slots;                              /* >0 on head slot only; 0 on tail slots */
 } Bar1Slot;
 
 struct NVGPUVkChannel {
@@ -2821,15 +2824,67 @@ static bool bar1_init_locked(NVGPUVkState *st) {
     return st->bar1_ready;
 }
 
+static bool bar1_bm_is_free(const uint64_t bm[4], uint32_t b, uint32_t nblk) {
+    uint32_t end = b + nblk;
+    while (b < end) {
+        uint32_t w = b >> 6;
+        uint32_t off = b & 63U;
+        uint32_t take = 64U - off;
+        if (take > (end - b)) take = end - b;
+        uint64_t mask = (take == 64U) ? ~0ULL : (((1ULL << take) - 1ULL) << off);
+        if ((bm[w] & mask) != 0ULL) return false;
+        b += take;
+    }
+    return true;
+}
+
+static void bar1_bm_set(uint64_t bm[4], uint32_t b, uint32_t nblk) {
+    uint32_t end = b + nblk;
+    while (b < end) {
+        uint32_t w = b >> 6;
+        uint32_t off = b & 63U;
+        uint32_t take = 64U - off;
+        if (take > (end - b)) take = end - b;
+        uint64_t mask = (take == 64U) ? ~0ULL : (((1ULL << take) - 1ULL) << off);
+        bm[w] |= mask;
+        b += take;
+    }
+}
+
+static void bar1_bm_clear(uint64_t bm[4], uint32_t b, uint32_t nblk) {
+    uint32_t end = b + nblk;
+    while (b < end) {
+        uint32_t w = b >> 6;
+        uint32_t off = b & 63U;
+        uint32_t take = 64U - off;
+        if (take > (end - b)) take = end - b;
+        uint64_t mask = (take == 64U) ? ~0ULL : (((1ULL << take) - 1ULL) << off);
+        bm[w] &= ~mask;
+        b += take;
+    }
+}
+
+static uint32_t bar1_bm_popcount(const uint64_t bm[4]) {
+    return (uint32_t)(__builtin_popcountll(bm[0]) +
+                      __builtin_popcountll(bm[1]) +
+                      __builtin_popcountll(bm[2]) +
+                      __builtin_popcountll(bm[3]));
+}
+
+static bool bar1_bm_empty(const uint64_t bm[4]) {
+    return (bm[0] | bm[1] | bm[2] | bm[3]) == 0ULL;
+}
+
 static void bar1_publish_used_locked(NVGPUVkState *st) {
     if (!st || !st->sem_pool_cpu) return;
     uint32_t blocks64k = 0;
     for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
-        if (!st->bar1_slots[i].in_use) continue;
-        if (st->bar1_slots[i].is_subpool) {
-            blocks64k += (uint32_t)__builtin_popcount(st->bar1_slots[i].sub_bitmap);
-        } else if (st->bar1_slots[i].num_slots > 0) {
-            blocks64k += st->bar1_slots[i].num_slots * 32U;
+        const Bar1Slot *sl = &st->bar1_slots[i];
+        if (!sl->in_use || sl->num_slots == 0U) continue;
+        if (sl->is_subpool) {
+            blocks64k += bar1_bm_popcount(sl->sub_bitmap);
+        } else {
+            blocks64k += sl->num_slots * 32U;
         }
     }
     uint32_t *slot = (uint32_t *)(st->sem_pool_cpu + NVGPU_VK_BAR1_USED_64K_OFFSET);
@@ -2853,27 +2908,28 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
         return -1;
     }
 
-    /* Fast sub-2 MB BAR1 slab sub-allocator (64 KB blocks, 32 blocks per 2 MB slot):
-     * Packs up to 2,816 small D3D12_HEAP_TYPE_UPLOAD / dynamic buffers inside 176 MB BAR1
-     * without burning a full 2 MB slot or flushing HubMMU TLB on every small allocation. */
-    if (size < page2m && align <= (1ULL << 20)) {
+    /* Fast contiguous BAR1 super-slab sub-allocator (64 KB blocks, up to 16 MB = 8 x 2 MB
+     * contiguous super-slab, 256 blocks per super-slab):
+     * Packs sub-2 MB and odd-sized <4 MB (e.g. 1.5 MB) D3D12_HEAP_TYPE_UPLOAD buffers tightly
+     * inside 176 MB WC BAR1 without stranding 0.5 MB tails or flushing HubMMU TLB per alloc. */
+    if (align <= (1ULL << 20) &&
+        (size < page2m || (size < (4ULL << 20) && (size % page2m) != 0ULL))) {
         uint32_t nblk = (uint32_t)((size + blk64k - 1ULL) / blk64k);
         if (nblk == 0U) nblk = 1U;
-        if (nblk < 32U) {
+        if (nblk <= NVGPU_VK_BAR1_SUPER_BLOCKS) {
             uint32_t align_blk = 1U;
             if (align > blk64k) {
                 uint64_t ab = (align + blk64k - 1ULL) / blk64k;
                 while (align_blk < ab && align_blk < 16U) align_blk <<= 1;
             }
-            /* 1. Try existing subpool slots first (zero PRAMIN/TLB/RM overhead!) */
+            /* 1. Try existing head subpools first (zero PRAMIN/TLB/RM overhead!) */
             for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
                 Bar1Slot *sl = &st->bar1_slots[i];
-                if (!sl->in_use || !sl->is_subpool) continue;
-                for (uint32_t b = 0; b + nblk <= 32U; b += align_blk) {
-                    uint32_t mask = ((1U << nblk) - 1U) << b;
-                    if ((sl->sub_bitmap & mask) == 0U) {
-                        sl->sub_bitmap |= mask;
-                        sl->sub_blocks[b] = (uint8_t)nblk;
+                if (!sl->in_use || !sl->is_subpool || sl->num_slots == 0U) continue;
+                for (uint32_t b = 0; b + nblk <= sl->sub_total_blocks; b += align_blk) {
+                    if (bar1_bm_is_free(sl->sub_bitmap, b, nblk)) {
+                        bar1_bm_set(sl->sub_bitmap, b, nblk);
+                        sl->sub_blocks[b] = (uint16_t)nblk;
                         uint64_t off_in_slot = (uint64_t)b * blk64k;
                         uint64_t bar1_off = (uint64_t)(NVGPU_VK_BAR1_BASE_SLOT + i) * page2m + off_in_slot;
                         *out_vram_pa = sl->vram_pa + off_in_slot;
@@ -2887,51 +2943,69 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
                     }
                 }
             }
-            /* 2. Carve a new 2 MB BAR1 slot as a subpool */
+            /* 2. Carve a new contiguous BAR1 super-slab (try 8, 4, 2, 1 slots) */
+            static const uint32_t slab_tiers[4] = { NVGPU_VK_BAR1_SUPER_SLOTS, 4U, 2U, 1U };
+            NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+            NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
             int slot_idx = -1;
-            for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
-                if (!st->bar1_slots[i].in_use) { slot_idx = (int)i; break; }
+            uint32_t chosen_slots = 0U;
+            uint64_t vram_pa = 0ULL;
+            for (size_t t = 0; t < 4; t++) {
+                uint32_t want_slots = slab_tiers[t];
+                if (want_slots * 32U < nblk) continue;
+                int cand = -1;
+                for (uint32_t i = 0; i + want_slots <= NVGPU_VK_BAR1_SLOTS; i++) {
+                    bool free_run = true;
+                    for (uint32_t k = 0; k < want_slots; k++) {
+                        if (st->bar1_slots[i + k].in_use) { free_run = false; i += k; break; }
+                    }
+                    if (free_run) { cand = (int)i; break; }
+                }
+                if (cand < 0) continue;
+                uint64_t slab_sz = (uint64_t)want_slots * page2m;
+                uint64_t cand_pa = 0ULL;
+                pthread_mutex_lock(&st->rm_lock);
+                int rc = nvgpu_vram_alloc_phys(rm, slab_sz, page2m, &cand_pa);
+                pthread_mutex_unlock(&st->rm_lock);
+                if (rc == 0) {
+                    slot_idx = cand;
+                    chosen_slots = want_slots;
+                    vram_pa = cand_pa;
+                    break;
+                }
             }
             if (slot_idx < 0) {
                 pthread_mutex_unlock(&st->bar1_lock);
                 atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
                 return -1;
             }
-            uint64_t vram_pa = 0;
-            NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
-            NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
-            pthread_mutex_lock(&st->rm_lock);
-            int rc = nvgpu_vram_alloc_phys(rm, page2m, page2m, &vram_pa);
-            pthread_mutex_unlock(&st->rm_lock);
-            if (rc != 0) {
-                pthread_mutex_unlock(&st->bar1_lock);
-                atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
-                return -1;
+            for (uint32_t k = 0; k < chosen_slots; k++) {
+                uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + (uint32_t)slot_idx + k;
+                uint64_t dpde[2] = {
+                    1ULL | (0x10ULL << 3) | ((vram_pa + (uint64_t)k * page2m) & 0x000FFFFFFFFFF000ULL),
+                    0ULL
+                };
+                nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, dpde, 16);
+                memset(&st->bar1_slots[(uint32_t)slot_idx + k], 0, sizeof(st->bar1_slots[0]));
+                st->bar1_slots[(uint32_t)slot_idx + k].in_use = true;
             }
-            uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + (uint32_t)slot_idx;
-            uint64_t dpde[2] = {
-                1ULL | (0x10ULL << 3) | (vram_pa & 0x000FFFFFFFFFF000ULL),
-                0ULL
-            };
-            nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, dpde, 16);
             vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
             usleep(20);
 
             Bar1Slot *sl = &st->bar1_slots[slot_idx];
-            memset(sl, 0, sizeof(*sl));
-            sl->in_use        = true;
-            sl->is_subpool    = true;
-            sl->sub_bitmap    = (1U << nblk) - 1U;
-            sl->sub_blocks[0] = (uint8_t)nblk;
-            sl->vram_pa       = vram_pa;
-            sl->size          = page2m;
-            sl->num_slots     = 1U;
+            sl->is_subpool       = true;
+            sl->num_slots        = chosen_slots;
+            sl->sub_total_blocks = chosen_slots * 32U;
+            sl->vram_pa          = vram_pa;
+            sl->size             = (uint64_t)chosen_slots * page2m;
+            bar1_bm_set(sl->sub_bitmap, 0U, nblk);
+            sl->sub_blocks[0]    = (uint16_t)nblk;
 
-            uint64_t bar1_off = (uint64_t)hw_slot * page2m;
+            uint64_t bar1_off = (uint64_t)(NVGPU_VK_BAR1_BASE_SLOT + (uint32_t)slot_idx) * page2m;
             *out_vram_pa = vram_pa;
             if (out_bar1_off) *out_bar1_off = bar1_off;
             if (out_cpu_ptr)  *out_cpu_ptr  = (void *)(st->bar1_cpu + bar1_off);
-            uint32_t cur = atomic_fetch_add_explicit(&st->bar1_cur_slots, 1U, memory_order_relaxed) + 1U;
+            uint32_t cur = atomic_fetch_add_explicit(&st->bar1_cur_slots, chosen_slots, memory_order_relaxed) + chosen_slots;
             uint32_t peak = atomic_load_explicit(&st->bar1_peak_slots, memory_order_relaxed);
             while (cur > peak && !atomic_compare_exchange_weak(&st->bar1_peak_slots, &peak, cur)) {}
             bar1_publish_used_locked(st);
@@ -3027,7 +3101,6 @@ void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
     if (!st || !st->bar1_ready) return;
 
     if (defer_export_free(st, vram_pa, size, false, true)) return;
-    const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
     const uint64_t blk64k = NVGPU_VK_BAR1_SUBBLOCK_BYTES;
 
     pthread_mutex_lock(&st->bar1_lock);
@@ -3035,25 +3108,28 @@ void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
         Bar1Slot *sl = &st->bar1_slots[i];
         if (!sl->in_use || sl->num_slots == 0) continue;
 
-        if (sl->is_subpool && vram_pa >= sl->vram_pa && vram_pa < sl->vram_pa + page2m) {
+        if (sl->is_subpool && vram_pa >= sl->vram_pa && vram_pa < sl->vram_pa + sl->size) {
             uint64_t off = vram_pa - sl->vram_pa;
             if ((off % blk64k) == 0ULL) {
                 uint32_t b = (uint32_t)(off / blk64k);
                 uint32_t nblk = sl->sub_blocks[b];
-                if (nblk > 0U && b + nblk <= 32U) {
-                    uint32_t mask = (nblk == 32U) ? 0xFFFFFFFFU : (((1U << nblk) - 1U) << b);
-                    sl->sub_bitmap &= ~mask;
-                    sl->sub_blocks[b] = 0;
-                    if (sl->sub_bitmap == 0U) {
+                if (nblk > 0U && b + nblk <= sl->sub_total_blocks) {
+                    bar1_bm_clear(sl->sub_bitmap, b, nblk);
+                    sl->sub_blocks[b] = 0U;
+                    if (bar1_bm_empty(sl->sub_bitmap)) {
                         uint64_t base_pa = sl->vram_pa;
+                        uint64_t base_sz = sl->size;
+                        uint32_t nslots = sl->num_slots;
                         uint64_t zero_dpde[2] = { 0ULL, 0ULL };
-                        uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + i;
-                        nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, zero_dpde, 16);
-                        memset(sl, 0, sizeof(*sl));
+                        for (uint32_t k = 0; k < nslots; k++) {
+                            uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + i + k;
+                            nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, zero_dpde, 16);
+                            memset(&st->bar1_slots[i + k], 0, sizeof(st->bar1_slots[i + k]));
+                        }
                         vk_bar0_wr32(nvgpu_ctx_get_gsp(ctx), 0xB830B0U, 0x80000043U);
-                        atomic_fetch_sub_explicit(&st->bar1_cur_slots, 1U, memory_order_relaxed);
+                        atomic_fetch_sub_explicit(&st->bar1_cur_slots, nslots, memory_order_relaxed);
                         pthread_mutex_lock(&st->rm_lock);
-                        nvgpu_vram_free_phys(nvgpu_ctx_get_rm(ctx), base_pa, page2m);
+                        nvgpu_vram_free_phys(nvgpu_ctx_get_rm(ctx), base_pa, base_sz);
                         pthread_mutex_unlock(&st->rm_lock);
                     }
                     bar1_publish_used_locked(st);
@@ -3328,6 +3404,7 @@ void nvgpu_vk_diag_log_line(NVGPUContext *ctx) {
     uint32_t rm_st = 0;
     uint64_t p2m = 0, p4k = 0;
     NVGPUVramStats vs = {0};
+    NVGPUTelemetry tel = {0};
 
     NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
     pthread_mutex_lock(&st->rm_lock);
@@ -3335,6 +3412,7 @@ void nvgpu_vk_diag_log_line(NVGPUContext *ctx) {
                             &pex, sizeof(pex), &rm_st);
     nvgpu_mmu_get_page_stats(rm, &p2m, &p4k);
     (void)nvgpu_vram_get_stats(ctx, &vs);
+    (void)nvgpu_get_telemetry(ctx, &tel);
     pthread_mutex_unlock(&st->rm_lock);
 
     static bool s_have_prev = false;
@@ -3355,7 +3433,7 @@ void nvgpu_vk_diag_log_line(NVGPUContext *ctx) {
         : 0ULL;
     const int gmode = vk_gart_cached_mode();
     fprintf(stderr,
-            "[diag] mode=%s dt=%.2f gpc_mhz=%.1f mclk_mhz=%.1f gpu%%=%d fb%%=%d "
+            "[diag] mode=%s dt=%.2f gpc_mhz=%.1f mclk_mhz=%.1f gpu%%=%d fb%%=%d pwr_w=%.1f temp=%dC "
             "pex_rc=%d(0x%x) pex_dtx=%u pex_drx=%u "
             "vram_used_mb=%.1f gart_used_mb=%.1f gart_allocs=%llu(%.1fMB) gart_binds=rw:%llu/ro:%llu/coh:%llu vram_allocs=%llu(%.1fMB) "
             "bar1_slots=%u/peak=%u/ok=%llu/fail=%llu mmu_2m=%llu mmu_4k=%llu\n",
@@ -3363,6 +3441,7 @@ void nvgpu_vk_diag_log_line(NVGPUContext *ctx) {
             ps.graphics_khz > 0 ? ps.graphics_khz / 1000.0 : -1.0,
             ps.memory_khz > 0 ? ps.memory_khz / 1000.0 : -1.0,
             ps.gpu_pct, ps.fb_pct,
+            tel.power_mw / 1000.0, tel.gpu_temp_c,
             prc, rm_st, dtx, drx,
             vs.used_bytes / (1024.0 * 1024.0),
             gart_used / (1024.0 * 1024.0),
