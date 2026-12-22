@@ -748,9 +748,81 @@ int nvgpu_mmu_invalidate_tlb(NVGPURm *rm) {
     return rc;
 }
 
-/* Split an existing 2 MB large-page PTE in dpde[0] into a 512-entry 4 KB page table in dpde[1]. */
+static inline uint64_t mmu_make_big_pde_vidmem(uint64_t pt64k_pa) {
+    /* NV_MMU_VER3_DUAL_PDE: IS_PTE=0, APERTURE_BIG=1 (VIDMEM), PCF_BIG=2, ADDRESS_BIG [51:8] */
+    return (1ULL << 1) | (2ULL << 3) | (pt64k_pa & 0x000FFFFFFFFFFF00ULL);
+}
+
+static inline bool mmu_dpde_has_pt64k(uint64_t lo) {
+    return (lo & 1ULL) == 0ULL && ((lo >> 1) & 3ULL) == 1ULL;
+}
+
+static inline bool mmu_dpde_has_pt4k(uint64_t hi) {
+    return ((hi >> 1) & 3ULL) == 1ULL;
+}
+
+static bool mmu_big_page_enabled(void) {
+    static int s_en = -1;
+    if (s_en < 0) {
+        const char *e = getenv("NVGPU_MMU_BIG_PAGE");
+        s_en = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+    }
+    return s_en != 0;
+}
+
+static int mmu_alloc_pt64k(NVGPUMmu *mmu, uint64_t **out_va, uint64_t *out_pa) {
+    if (mmu->pt64k_rem_slots == 0U) {
+        uint64_t *pg_va = NULL;
+        uint64_t pg_pa = 0;
+        if (mmu_alloc_page(mmu, &pg_va, &pg_pa) != 0) return -1;
+        mmu->pt64k_cur_va = pg_va;
+        mmu->pt64k_cur_pa = pg_pa;
+        mmu->pt64k_rem_slots = 16U; /* 16 x 256 B PT_64K tables per 4 KB page */
+    }
+    uint32_t slot = 16U - mmu->pt64k_rem_slots;
+    mmu->pt64k_rem_slots--;
+    *out_va = mmu->pt64k_cur_va + (size_t)slot * 32U;
+    *out_pa = mmu->pt64k_cur_pa + (uint64_t)slot * 256ULL;
+    return 0;
+}
+
+/* Ensure dpde[0] points to a 32-entry PT_64K big page table (caller guarantees !pt4k). */
+static int mmu_ensure_pt64k(NVGPUMmu *mmu, uint64_t *dpde, uint64_t **out_pt64k) {
+    if (mmu_dpde_has_pt64k(dpde[0])) {
+        *out_pt64k = mmu_pa_to_va(mmu, dpde[0] & 0x000FFFFFFFFFFF00ULL);
+        return 0;
+    }
+
+    uint64_t *pt64k = NULL;
+    uint64_t pt_pa = 0;
+    if (mmu_alloc_pt64k(mmu, &pt64k, &pt_pa) != 0) return -1;
+
+    uint64_t old_lo = dpde[0];
+    if ((old_lo & 1ULL) != 0ULL) {
+        /* Preserve existing 2 MB mapping across all 32 x 64 KB pages */
+        uint64_t base_pa = old_lo & 0x000FFFFFFFFFF000ULL;
+        uint64_t attrs   = old_lo & ~0x000FFFFFFFFFF000ULL;
+        for (uint32_t i = 0; i < 32U; i++) {
+            pt64k[i] = attrs | ((base_pa + (uint64_t)i * 65536ULL) & 0x000FFFFFFFFFF000ULL);
+        }
+        vram_write_pramin(mmu->gsp, pt_pa, pt64k, 256ULL);
+    } else if (old_lo == mmu_make_pte_sparse()) {
+        for (uint32_t i = 0; i < 32U; i++) {
+            pt64k[i] = mmu_make_pte_sparse();
+        }
+        vram_write_pramin(mmu->gsp, pt_pa, pt64k, 256ULL);
+    }
+
+    dpde[0] = mmu_make_big_pde_vidmem(pt_pa);
+    dpde[1] = (2ULL << 3); /* PCF_SMALL = INVALID_ATS_NOT_ALLOWED */
+    vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
+    *out_pt64k = pt64k;
+    return 0;
+}
+
+/* Split an existing 2 MB large-page PTE or PT_64K big-page table in dpde[0] into a 512-entry 4 KB PT in dpde[1]. */
 static int mmu_ensure_pt4k(NVGPUMmu *mmu, uint64_t *dpde, uint64_t **out_pt4k) {
-    if (((dpde[1] >> 1) & 3ULL) != 0ULL) {
+    if (mmu_dpde_has_pt4k(dpde[1])) {
         *out_pt4k = mmu_pa_to_va(mmu, dpde[1] & 0x000FFFFFFFFFF000ULL);
         return 0;
     }
@@ -760,7 +832,29 @@ static int mmu_ensure_pt4k(NVGPUMmu *mmu, uint64_t *dpde, uint64_t **out_pt4k) {
     if (mmu_alloc_page(mmu, &pt4k, &pt_pa) != 0) return -1;
 
     uint64_t old_lo = dpde[0];
-    if ((old_lo & 1ULL) != 0ULL) {
+    const uint64_t sparse = mmu_make_pte_sparse();
+    if (mmu_dpde_has_pt64k(old_lo)) {
+        /* Expand existing 32 x 64 KB entries into 512 x 4 KB entries */
+        const uint64_t *pt64k = mmu_pa_to_va(mmu, old_lo & 0x000FFFFFFFFFFF00ULL);
+        bool any = false;
+        for (uint32_t j = 0; j < 32U; j++) {
+            uint64_t e = pt64k[j];
+            if ((e & 1ULL) != 0ULL) {
+                uint64_t base_pa = e & 0x000FFFFFFFFFF000ULL;
+                uint64_t attrs   = e & ~0x000FFFFFFFFFF000ULL;
+                for (uint32_t k = 0; k < 16U; k++) {
+                    pt4k[j * 16U + k] = attrs | ((base_pa + (uint64_t)k * 4096ULL) & 0x000FFFFFFFFFF000ULL);
+                }
+                any = true;
+            } else if (e == sparse) {
+                for (uint32_t k = 0; k < 16U; k++) {
+                    pt4k[j * 16U + k] = sparse;
+                }
+                any = true;
+            }
+        }
+        if (any) vram_write_pramin(mmu->gsp, pt_pa, pt4k, 4096ULL);
+    } else if ((old_lo & 1ULL) != 0ULL) {
         /* Preserve existing 2 MB mapping across all 512 x 4 KB pages */
         uint64_t base_pa = old_lo & 0x000FFFFFFFFFF000ULL;
         uint64_t attrs   = old_lo & ~0x000FFFFFFFFFF000ULL;
@@ -768,10 +862,10 @@ static int mmu_ensure_pt4k(NVGPUMmu *mmu, uint64_t *dpde, uint64_t **out_pt4k) {
             pt4k[i] = attrs | ((base_pa + (uint64_t)i * 4096ULL) & 0x000FFFFFFFFFF000ULL);
         }
         vram_write_pramin(mmu->gsp, pt_pa, pt4k, 4096ULL);
-    } else if (old_lo == mmu_make_pte_sparse()) {
+    } else if (old_lo == sparse) {
         /* Preserve existing 2 MB sparse mapping across all 512 x 4 KB pages */
         for (uint32_t i = 0; i < 512U; i++) {
-            pt4k[i] = mmu_make_pte_sparse();
+            pt4k[i] = sparse;
         }
         vram_write_pramin(mmu->gsp, pt_pa, pt4k, 4096ULL);
     }
@@ -790,6 +884,7 @@ int nvgpu_mmu_map_ex(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
     uint64_t cur_va = gpu_va & ~0xFFFULL;
     uint64_t cur_pa = phys_addr & ~0xFFFULL;
     uint64_t rem = align_up(size + (gpu_va & 0xFFFULL), 4096ULL);
+    const bool use_big = mmu_big_page_enabled();
 
     while (rem > 0) {
         uint32_t i4 = (uint32_t)((cur_va >> 56) & 0x1ULL);
@@ -804,13 +899,13 @@ int nvgpu_mmu_map_ex(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
         if (mmu_walk_or_alloc_pde(mmu, pd2, i2, &pd1) != 0) return -1;
         if (mmu_walk_or_alloc_pde(mmu, pd1, i1, &pd0) != 0) return -1;
 
-        /* Dual-PDE entry is 16 bytes (2 qwords: lo = big/2M-PTE, hi = small-PT) */
+        /* Dual-PDE entry is 16 bytes (2 qwords: lo = big-PT/2M-PTE, hi = small-PT) */
         uint64_t *dpde = &pd0[i0 * 2U];
 
         /* Use 2 MB large page PTE directly in PD0 when aligned and >= 2 MB remaining */
         const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
-        if (rem >= page2m && (cur_va & (page2m - 1ULL)) == 0 && (cur_pa & (page2m - 1ULL)) == 0 &&
-            ((dpde[1] >> 1) & 3ULL) == 0ULL) {
+        const uint64_t page64k = 65536ULL;
+        if (rem >= page2m && (cur_va & (page2m - 1ULL)) == 0 && (cur_pa & (page2m - 1ULL)) == 0) {
             dpde[0] = mmu_make_pte_ex(cur_pa, aperture, pte_kind);
             dpde[1] = 0;
             vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
@@ -818,6 +913,27 @@ int nvgpu_mmu_map_ex(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
             cur_va += page2m;
             cur_pa += page2m;
             rem    -= page2m;
+            continue;
+        }
+
+        /* Use 64 KB big-page PTE via PT_64K (dpde[0]) when aligned and >= 64 KB remaining */
+        if (use_big && !mmu_dpde_has_pt4k(dpde[1]) &&
+            rem >= page64k && (cur_va & (page64k - 1ULL)) == 0 && (cur_pa & (page64k - 1ULL)) == 0) {
+            uint64_t *pt64k = NULL;
+            if (mmu_ensure_pt64k(mmu, dpde, &pt64k) != 0) return -1;
+
+            uint32_t pti64 = (uint32_t)((cur_va >> 16) & 0x1FULL);
+            uint32_t pti64_start = pti64;
+            while (rem >= page64k && (cur_pa & (page64k - 1ULL)) == 0 && pti64 < 32U) {
+                pt64k[pti64] = mmu_make_pte_ex(cur_pa, aperture, pte_kind);
+                cur_va += page64k;
+                cur_pa += page64k;
+                rem    -= page64k;
+                pti64++;
+            }
+            rm->mmu_64k_count += (uint64_t)(pti64 - pti64_start);
+            vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt64k[pti64_start]),
+                              &pt64k[pti64_start], (uint64_t)(pti64 - pti64_start) * 8ULL);
             continue;
         }
 
@@ -856,12 +972,20 @@ void nvgpu_mmu_get_page_stats(NVGPURm *rm, uint64_t *pages_2m, uint64_t *pages_4
     if (pages_4k) *pages_4k = rm ? rm->mmu_4k_count : 0ULL;
 }
 
+void nvgpu_mmu_get_page_stats_ex(NVGPURm *rm, uint64_t *pages_2m, uint64_t *pages_64k, uint64_t *pages_4k) {
+    if (pages_2m)  *pages_2m  = rm ? rm->mmu_2m_count  : 0ULL;
+    if (pages_64k) *pages_64k = rm ? rm->mmu_64k_count : 0ULL;
+    if (pages_4k)  *pages_4k  = rm ? rm->mmu_4k_count  : 0ULL;
+}
+
 int nvgpu_mmu_map_sparse(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate_tlb) {
     NVGPUMmu *mmu = &rm->mmu;
     uint64_t cur_va = gpu_va & ~0xFFFULL;
     uint64_t rem = align_up(size + (gpu_va & 0xFFFULL), 4096ULL);
     const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
+    const uint64_t page64k = 65536ULL;
     const uint64_t sparse_pte = mmu_make_pte_sparse();
+    const bool use_big = mmu_big_page_enabled();
 
     while (rem > 0) {
         uint32_t i4 = (uint32_t)((cur_va >> 56) & 0x1ULL);
@@ -878,12 +1002,30 @@ int nvgpu_mmu_map_sparse(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool inval
 
         uint64_t *dpde = &pd0[i0 * 2U];
         if (rem >= page2m && (cur_va & (page2m - 1ULL)) == 0 &&
-            ((dpde[1] >> 1) & 3ULL) == 0ULL) {
+            !mmu_dpde_has_pt4k(dpde[1])) {
             dpde[0] = sparse_pte;
             dpde[1] = 0;
             vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
             cur_va += page2m;
             rem    -= page2m;
+            continue;
+        }
+
+        if (use_big && !mmu_dpde_has_pt4k(dpde[1]) &&
+            rem >= page64k && (cur_va & (page64k - 1ULL)) == 0) {
+            uint64_t *pt64k = NULL;
+            if (mmu_ensure_pt64k(mmu, dpde, &pt64k) != 0) return -1;
+
+            uint32_t pti64 = (uint32_t)((cur_va >> 16) & 0x1FULL);
+            uint32_t pti64_start = pti64;
+            while (rem >= page64k && pti64 < 32U) {
+                pt64k[pti64] = sparse_pte;
+                cur_va += page64k;
+                rem    -= page64k;
+                pti64++;
+            }
+            vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt64k[pti64_start]),
+                              &pt64k[pti64_start], (uint64_t)(pti64 - pti64_start) * 8ULL);
             continue;
         }
 
@@ -914,6 +1056,7 @@ int nvgpu_mmu_unmap(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate
     uint64_t cur_va = gpu_va & ~0xFFFULL;
     uint64_t rem = align_up(size + (gpu_va & 0xFFFULL), 4096ULL);
     const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
+    const uint64_t page64k = 65536ULL;
 
     while (rem > 0) {
         uint32_t i4 = (uint32_t)((cur_va >> 56) & 0x1ULL);
@@ -938,7 +1081,7 @@ int nvgpu_mmu_unmap(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate
         uint64_t *dpde = &pd0[i0 * 2U];
         /* Check if mapped as a 2 MB large page PTE (valid or sparse) directly in dpde[0] */
         if (((dpde[0] & 1ULL) != 0ULL || dpde[0] == mmu_make_pte_sparse()) &&
-            ((dpde[1] >> 1) & 3ULL) == 0ULL) {
+            !mmu_dpde_has_pt4k(dpde[1])) {
             if ((cur_va & (page2m - 1ULL)) == 0 && rem >= page2m) {
                 dpde[0] = 0;
                 dpde[1] = 0;
@@ -951,8 +1094,28 @@ int nvgpu_mmu_unmap(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate
             uint64_t *pt4k = NULL;
             if (mmu_ensure_pt4k(mmu, dpde, &pt4k) != 0) return -1;
         }
+        /* Check if mapped via PT_64K big page table in dpde[0] */
+        if (mmu_dpde_has_pt64k(dpde[0]) && !mmu_dpde_has_pt4k(dpde[1])) {
+            if ((cur_va & (page64k - 1ULL)) == 0 && rem >= page64k) {
+                uint64_t *pt64k = mmu_pa_to_va(mmu, dpde[0] & 0x000FFFFFFFFFFF00ULL);
+                uint32_t pti64 = (uint32_t)((cur_va >> 16) & 0x1FULL);
+                uint32_t pti64_start = pti64;
+                while (rem >= page64k && pti64 < 32U) {
+                    pt64k[pti64] = 0;
+                    cur_va += page64k;
+                    rem    -= page64k;
+                    pti64++;
+                }
+                vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt64k[pti64_start]),
+                                  &pt64k[pti64_start], (uint64_t)(pti64 - pti64_start) * 8ULL);
+                continue;
+            }
+            /* Sub-64 KB unmap inside a PT_64K slot: split to 4 KB PT first */
+            uint64_t *pt4k = NULL;
+            if (mmu_ensure_pt4k(mmu, dpde, &pt4k) != 0) return -1;
+        }
         /* Otherwise clear 4 KB PTEs in small PT */
-        if (((dpde[1] >> 1) & 3ULL) != 0ULL) {
+        if (mmu_dpde_has_pt4k(dpde[1])) {
             uint64_t *pt4k = mmu_pa_to_va(mmu, dpde[1] & 0x000FFFFFFFFFF000ULL);
             uint32_t pti = (uint32_t)((cur_va >> 12) & 0x1FFULL);
             uint32_t pti_start = pti;

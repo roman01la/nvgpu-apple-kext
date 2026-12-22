@@ -59,6 +59,9 @@ typedef struct NVGPUMmu {
     uint8_t       *shadow_mem;  /* Host RAM mirror of VRAM page tables for fast CPU walks */
     uint64_t       pool_vram_pa;/* Base physical GDDR7 VRAM address of page table pool */
     uint32_t       next_page;   /* Next free 4 KB page index in pool */
+    uint64_t      *pt64k_cur_va;/* Sub-allocator for 256 B PT_64K tables (16 per 4 KB page) */
+    uint64_t       pt64k_cur_pa;
+    uint32_t       pt64k_rem_slots;
     uint64_t       pd4_pa;      /* Root PD4 GDDR7 VRAM physical address (page 0) */
     uint64_t      *pd4_va;      /* CPU shadow pointer to PD4 (page 0) */
     uint64_t       next_gpu_va; /* Bump GPU virtual address allocator */
@@ -197,8 +200,9 @@ typedef struct NVGPURm {
     bool           has_zcull_info;
     NVGPUZcullInfo zcull_info;
 
-    /* Opt-in diagnostics: cumulative 2 MB vs 4 KB MMU v3 mappings */
+    /* Opt-in diagnostics: cumulative 2 MB vs 64 KB vs 4 KB MMU v3 mappings */
     uint64_t       mmu_2m_count;
+    uint64_t       mmu_64k_count;
     uint64_t       mmu_4k_count;
 } NVGPURm;
 
@@ -261,6 +265,7 @@ int nvgpu_mmu_get_pdes(NVGPURm *rm, uint64_t gpu_va, uint64_t out_pa[4]);
 /* Invalidate GPU MMU TLBs for h_vaspace */
 int nvgpu_mmu_invalidate_tlb(NVGPURm *rm);
 void nvgpu_mmu_get_page_stats(NVGPURm *rm, uint64_t *pages_2m, uint64_t *pages_4k);
+void nvgpu_mmu_get_page_stats_ex(NVGPURm *rm, uint64_t *pages_2m, uint64_t *pages_64k, uint64_t *pages_4k);
 
 /* Zero GDDR7 VRAM physical range via BAR0 PRAMIN */
 void nvgpu_vram_zero(NVGPURm *rm, uint64_t vram_pa, uint64_t size);
