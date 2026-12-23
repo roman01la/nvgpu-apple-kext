@@ -984,6 +984,44 @@ static void build_qmd_v5(NVGPUContext *ctx, uint32_t *q, const NVGPUKernel *k,
 /* =========================================================================
  * Public API Implementation
  * ========================================================================= */
+void nvgpu_try_auto_rebar(NVGPUClient *c) {
+    if (!c || !c->conn || c->info.num_bars <= 1) return;
+    const char *env = getenv("NVGPU_REBAR_MB");
+    uint64_t cur_mb = c->info.bars[1].length >> 20;
+
+    if (env && env[0] != '\0' && strcmp(env, "auto") != 0) {
+        char *end = NULL;
+        unsigned long long req = strtoull(env, &end, 0);
+        if (end == env || req == 0) return;
+        if (cur_mb == (uint64_t)req) return;
+        int rc = nvgpu_resize_bar1(c, (uint64_t)req);
+        if (rc == 0) {
+            fprintf(stderr, "[nvgpu-rebar] BAR1 resized %llu MB -> %llu MB (NVGPU_REBAR_MB=%s)\n",
+                    (unsigned long long)cur_mb, (unsigned long long)(c->info.bars[1].length >> 20), env);
+        } else if (rc != kIOReturnUnsupported && rc != kIOReturnBadArgument && rc != kIOReturnBusy) {
+            fprintf(stderr, "[nvgpu-rebar] nvgpu_resize_bar1(%llu MB) failed: 0x%x (keeping %llu MB)\n",
+                    req, rc, (unsigned long long)cur_mb);
+        }
+        return;
+    }
+
+    static const uint64_t targets[] = { 4096ULL, 2048ULL, 1024ULL, 512ULL };
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        uint64_t t = targets[i];
+        if (cur_mb >= t) return;
+        int rc = nvgpu_resize_bar1(c, t);
+        if (rc == 0) {
+            fprintf(stderr, "[nvgpu-rebar] Auto-resized BAR1 %llu MB -> %llu MB\n",
+                    (unsigned long long)cur_mb, (unsigned long long)(c->info.bars[1].length >> 20));
+            return;
+        }
+        /* Pre-reboot kext (selector 16 unsupported) or busy device: stop silently. */
+        if (rc == kIOReturnUnsupported || rc == kIOReturnBadArgument || rc == kIOReturnBusy) {
+            return;
+        }
+    }
+}
+
 int nvgpu_ctx_create(const char *fw_dir, NVGPUContext **out_ctx) {
     if (!fw_dir || !out_ctx) return -1;
     *out_ctx = NULL;
@@ -998,6 +1036,10 @@ int nvgpu_ctx_create(const char *fw_dir, NVGPUContext **out_ctx) {
     }
     ctx->client_open = true;
     nvgpu_dart_guard_install(ctx);
+
+    /* Expand hardware PCIe ReBAR BEFORE nvgpu_gsp_boot() so GSP system_info
+     * (0x1011 GPU_PHYS_FB_ADDR / 0x1012 GPU_PHYS_INST_ADDR) matches live BARs. */
+    nvgpu_try_auto_rebar(&ctx->client);
 
     if (nvgpu_gsp_boot(&ctx->gsp, &ctx->client, fw_dir) != 0) {
         fprintf(stderr, "[compute] nvgpu_gsp_boot failed\n");

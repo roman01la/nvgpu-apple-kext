@@ -70,6 +70,7 @@ int nvgpu_reset(NVGPUClient *client, uint32_t reset_type);
 int nvgpu_set_bus_control(NVGPUClient *client, bool mem_en, bool bus_master_en);
 int nvgpu_get_pcie_path(NVGPUClient *client, NVGPUPCIePathInfo *out_path);
 int nvgpu_tune_pcie(NVGPUClient *client, uint32_t req_mps_bytes, uint32_t req_mrrs_bytes, NVGPUPCIePathInfo *out_path);
+int nvgpu_resize_bar1(NVGPUClient *client, uint64_t target_size_mb);
 
 #ifdef __cplusplus
 }

@@ -428,3 +428,19 @@ int nvgpu_tune_pcie(NVGPUClient *client, uint32_t req_mps_bytes, uint32_t req_mr
         dst, &outSize);
     return (kr == KERN_SUCCESS) ? 0 : (int)kr;
 }
+
+int nvgpu_resize_bar1(NVGPUClient *client, uint64_t target_size_mb) {
+    if (!client) {
+        return kIOReturnBadArgument;
+    }
+    nvgpu_unmap_bar(client, 1);
+    nvgpu_unmap_bar(client, 2);
+    uint64_t in[1] = { target_size_mb };
+    size_t outSize = sizeof(NVGPUDeviceInfo);
+    kern_return_t kr = IOConnectCallMethod(
+        client->conn, kNVGPUMethodResizeBar,
+        in, 1, NULL, 0,
+        NULL, NULL,
+        &client->info, &outSize);
+    return (kr == KERN_SUCCESS) ? 0 : (int)kr;
+}

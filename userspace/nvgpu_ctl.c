@@ -379,6 +379,55 @@ static int cmd_pcie_tune(NVGPUClient *c, uint32_t req_mps, uint32_t req_mrrs) {
     return 0;
 }
 
+static int cmd_rebar(NVGPUClient *c, uint64_t target_mb) {
+    printf("Before ReBAR:\n");
+    for (uint32_t b = 1; b <= 2 && b < c->info.num_bars; b++) {
+        printf("  BAR[%u]: phys=0x%012llx  size=0x%09llx (%.2f MB)\n",
+               b,
+               (unsigned long long)c->info.bars[b].phys_addr,
+               (unsigned long long)c->info.bars[b].length,
+               (double)c->info.bars[b].length / (1024.0 * 1024.0));
+    }
+    int rc = nvgpu_resize_bar1(c, target_mb);
+    if (rc != 0) {
+        fprintf(stderr, "nvgpu_resize_bar1(%llu MB) failed: 0x%x\n",
+                (unsigned long long)target_mb, rc);
+        return rc;
+    }
+    printf("After ReBAR (%llu MB):\n", (unsigned long long)target_mb);
+    for (uint32_t b = 1; b <= 2 && b < c->info.num_bars; b++) {
+        printf("  BAR[%u]: phys=0x%012llx  size=0x%09llx (%.2f MB)\n",
+               b,
+               (unsigned long long)c->info.bars[b].phys_addr,
+               (unsigned long long)c->info.bars[b].length,
+               (double)c->info.bars[b].length / (1024.0 * 1024.0));
+    }
+    /* Verify BAR0 MMIO stays alive */
+    void *bar0 = NULL;
+    size_t bar0_sz = 0;
+    if (nvgpu_map_bar(c, 0, false, &bar0, &bar0_sz) == 0 && bar0 && bar0_sz >= 4) {
+        uint32_t boot0 = *(volatile uint32_t *)bar0;
+        printf("  BAR0 NV_PMC_BOOT_0 = 0x%08x (%s)\n",
+               boot0, (boot0 != 0xFFFFFFFFU && boot0 != 0U) ? "OK" : "ERROR");
+        if (boot0 == 0xFFFFFFFFU || boot0 == 0U) return -1;
+    } else {
+        fprintf(stderr, "  WARNING: failed to map BAR0 after ReBAR\n");
+        return -1;
+    }
+    /* Verify full resized BAR1 maps cleanly via IOConnectMapMemory64 (Write-Combine) */
+    void *bar1 = NULL;
+    size_t bar1_sz = 0;
+    rc = nvgpu_map_bar(c, 1, true, &bar1, &bar1_sz);
+    if (rc != 0) {
+        fprintf(stderr, "  ERROR: failed to WC-map resized BAR1: 0x%x\n", rc);
+        return rc;
+    }
+    printf("  BAR1 WC mapped: ptr=%p size=%zu MB (%s)\n",
+           bar1, bar1_sz / (1024 * 1024),
+           (bar1_sz == (size_t)(target_mb << 20)) ? "OK" : "SIZE MISMATCH");
+    return (bar1_sz == (size_t)(target_mb << 20)) ? 0 : -1;
+}
+
 static void usage(const char *prog) {
     printf("Usage: %s <command> [args]\n\n", prog);
     printf("Commands:\n");
@@ -386,6 +435,7 @@ static void usage(const char *prog) {
     printf("  caps                         Walk PCI standard & PCIe extended capabilities (incl. ReBAR)\n");
     printf("  pcie-path                    Show every PCIe hop from GPU to Apple root bridge (MPS/MRRS)\n");
     printf("  pcie-tune [mps|auto] [mrrs]  Tune PCIe MPS across path and GPU MRRS (e.g. 'pcie-tune auto 4096')\n");
+    printf("  rebar <size_mb>              Resize BAR1 via PCIe ReBAR (e.g. 256, 512, 4096) & verify mapping\n");
     printf("  regs                         Map BAR0 and read NVIDIA NV_PMC_BOOT registers\n");
     printf("  dma-test [totalMB] [chunkMB] [pin|alloc]  Stress-test kernel DART DMA window\n");
     printf("  bar-bench                    Benchmark direct userspace BAR0 MMIO read latency\n");
@@ -426,6 +476,9 @@ int main(int argc, char **argv) {
             req_mrrs = (uint32_t)strtoul(argv[3], NULL, 0);
         }
         rc = cmd_pcie_tune(&client, req_mps, req_mrrs);
+    } else if (strcmp(cmd, "rebar") == 0 && argc > 2) {
+        uint64_t target_mb = strtoull(argv[2], NULL, 0);
+        rc = cmd_rebar(&client, target_mb);
     } else if (strcmp(cmd, "regs") == 0) {
         rc = cmd_regs(&client);
     } else if (strcmp(cmd, "dma-test") == 0) {

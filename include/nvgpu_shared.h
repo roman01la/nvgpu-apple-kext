@@ -42,7 +42,8 @@ enum NVGPUMethodSelector {
     kNVGPUMethodSetBusControl   = 13, /* scalarIn: [mem_en, bus_master_en] */
     kNVGPUMethodGetPCIePath     = 14, /* structOut: NVGPUPCIePathInfo */
     kNVGPUMethodTunePCIe        = 15, /* scalarIn: [req_mps_bytes(0=keep), req_mrrs_bytes(0=keep)] -> structOut: NVGPUPCIePathInfo */
-    kNVGPUMethodCount           = 16
+    kNVGPUMethodResizeBar       = 16, /* scalarIn: [target_size_mb] -> structOut: NVGPUDeviceInfo */
+    kNVGPUMethodCount           = 17
 };
 
 /* clientMemoryForType encodings */

@@ -70,6 +70,7 @@ private:
     IOReturn methodSetBusControl(IOExternalMethodArguments *args);
     IOReturn methodGetPCIePath(IOExternalMethodArguments *args);
     IOReturn methodTunePCIe(IOExternalMethodArguments *args);
+    IOReturn methodResizeBar(IOExternalMethodArguments *args);
 
     IOReturn registerDMABuffer(IOMemoryDescriptor *desc, bool isKernelBuf,
                                uint64_t size, uint64_t flags, IODirection dir,

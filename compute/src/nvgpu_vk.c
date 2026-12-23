@@ -101,8 +101,9 @@ static void vk_singleton_atexit(void) {
 }
 
 #define NVGPU_VK_MAX_EXPORTS                 1024U
-#define NVGPU_VK_BAR1_SLOTS                  120U  /* 120 x 2 MB = 240 MB WC BAR1 pool (slots 4..123) */
+#define NVGPU_VK_BAR1_MAX_PD0                32U   /* Up to 32 x 512 MB = 16 GB BAR1 */
 #define NVGPU_VK_BAR1_BASE_SLOT              4U    /* Start at BAR1 offset 8 MB (PD0 scan: only slot 0 used by GSP) */
+#define NVGPU_VK_BAR1_TOP_GUARD_SLOTS        4U    /* Reserve top 8 MB for self-test & safety guard */
 
 typedef struct GartSlab {
     NVGPUDMABuffer dma;
@@ -213,14 +214,19 @@ struct NVGPUVkState {
     ExportedMemEntry exports[NVGPU_VK_MAX_EXPORTS];
     uint64_t         next_export_id;
 
-    /* 256 MB Write-Combining BAR1 direct VRAM mapping (DEVICE_LOCAL | HOST_VISIBLE) */
+    /* Multi-PD0 Write-Combining BAR1 direct VRAM mapping (DEVICE_LOCAL | HOST_VISIBLE) */
     pthread_mutex_t  bar1_lock;
     volatile uint8_t *bar1_cpu;
     size_t           bar1_size;
-    uint64_t         bar1_pd0_pa;
+    uint64_t         bar1_pd1_pa;
+    uint64_t         bar1_pd0_pa[NVGPU_VK_BAR1_MAX_PD0];
+    bool             bar1_pd0_owned[NVGPU_VK_BAR1_MAX_PD0];
+    uint32_t         bar1_num_pd0;
+    uint32_t         bar1_total_hw_slots;
+    uint32_t         bar1_num_slots;
     bool             bar1_probed;
     bool             bar1_ready;
-    Bar1Slot         bar1_slots[NVGPU_VK_BAR1_SLOTS];
+    Bar1Slot        *bar1_slots;
 
     /* True dual-CE allocation tracker + tracked Vulkan channels */
     bool             rm_ce_borrowed;
@@ -1310,6 +1316,35 @@ void nvgpu_vk_teardown_phase3_dma(NVGPUContext *ctx) {
         nvgpu_unmap_bar(c, 1);
         st->bar1_cpu = NULL;
     }
+    if (st->bar1_pd1_pa) {
+        NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+        NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
+        bool cleared_any = false;
+        for (uint32_t p = 0; p < st->bar1_num_pd0; p++) {
+            if (st->bar1_pd0_owned[p] && st->bar1_pd0_pa[p]) {
+                uint64_t zero_pde = 0ULL;
+                nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd1_pa + (uint64_t)p * 8ULL, &zero_pde, 8);
+                cleared_any = true;
+            }
+        }
+        if (cleared_any && gsp && gsp->bar0) {
+            vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+        }
+        if (rm) {
+            for (uint32_t p = 0; p < st->bar1_num_pd0; p++) {
+                if (st->bar1_pd0_owned[p] && st->bar1_pd0_pa[p]) {
+                    pthread_mutex_lock(&st->rm_lock);
+                    nvgpu_vram_free_phys(rm, st->bar1_pd0_pa[p], 4096ULL);
+                    pthread_mutex_unlock(&st->rm_lock);
+                    st->bar1_pd0_owned[p] = false;
+                    st->bar1_pd0_pa[p] = 0ULL;
+                }
+            }
+        }
+    }
+    free(st->bar1_slots);
+    st->bar1_slots = NULL;
+    st->bar1_num_slots = 0;
     st->num_slabs = 0;
     free(st->gart_free);
     st->gart_free = NULL;
@@ -1397,6 +1432,7 @@ int nvgpu_vk_probe(NVGPUVkDeviceInfo *out_info) {
         nvgpu_close(&c);
         return -ENODEV;
     }
+    nvgpu_try_auto_rebar(&c);
     if (out_info) {
         fill_device_info_from_client(&c, NULL, c.info.num_irq_vectors > 0, out_info);
     }
@@ -3063,8 +3099,60 @@ void nvgpu_vk_mem_release_imported(NVGPUContext *ctx, const NVGPUVkImportedMem *
 }
 
 /* =========================================================================
- * 256 MB Write-Combining BAR1 Direct VRAM Allocator (Self-Verifying!)
+ * Multi-PD0 Write-Combining BAR1 Direct VRAM Allocator (Self-Verifying!)
  * ========================================================================= */
+static inline uint64_t bar1_slot_dpde_pa(const NVGPUVkState *st, uint32_t hw_slot) {
+    return st->bar1_pd0_pa[hw_slot >> 8] + (uint64_t)(hw_slot & 0xFFU) * 16ULL;
+}
+
+static bool bar1_self_test_slot(NVGPUVkState *st, uint32_t test_slot, uint32_t magic) {
+    NVGPUGsp *gsp = nvgpu_ctx_get_gsp(st->ctx);
+    NVGPURm  *rm  = nvgpu_ctx_get_rm(st->ctx);
+    const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
+
+    uint64_t test_vram_pa = 0;
+    pthread_mutex_lock(&st->rm_lock);
+    int alloc_rc = nvgpu_vram_alloc_phys(rm, page2m, page2m, &test_vram_pa);
+    pthread_mutex_unlock(&st->rm_lock);
+    if (alloc_rc != 0) return false;
+
+    uint64_t dpde_pa = bar1_slot_dpde_pa(st, test_slot);
+    uint64_t saved_dpde[2] = { 0, 0 };
+    nvgpu_vk_vram_read_pramin(st->ctx, saved_dpde, dpde_pa, 16);
+
+    /* NV_MMU_VER3_PTE: VALID=1, APERTURE=0(VIDMEM), PCF=0x10(CACHED), KIND=0(PITCH) */
+    uint64_t test_dpde[2] = {
+        1ULL | (0x10ULL << 3) | (test_vram_pa & 0x000FFFFFFFFFF000ULL),
+        0ULL
+    };
+    nvgpu_vk_vram_write_pramin(st->ctx, dpde_pa, test_dpde, 16);
+    vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U); /* HubMMU ALL_PDB + ALL_VA TLB invalidate */
+    usleep(50);
+
+    volatile uint32_t *bar1_w = (volatile uint32_t *)(st->bar1_cpu + (uint64_t)test_slot * page2m);
+    bar1_w[0] = magic;
+    bar1_w[1] = ~magic;
+    __sync_synchronize();
+    (void)vk_bar0_rd32(gsp, 0x00000000U); /* PCIe posted-write flush */
+
+    uint32_t rb[2] = { 0, 0 };
+    nvgpu_vk_vram_read_pramin(st->ctx, rb, test_vram_pa, 8);
+
+    /* Restore test slot & free scratch VRAM */
+    nvgpu_vk_vram_write_pramin(st->ctx, dpde_pa, saved_dpde, 16);
+    vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+    pthread_mutex_lock(&st->rm_lock);
+    nvgpu_vram_free_phys(rm, test_vram_pa, page2m);
+    pthread_mutex_unlock(&st->rm_lock);
+
+    if (rb[0] != magic || rb[1] != ~magic) {
+        fprintf(stderr, "[vk-bar1] BAR1 WC self-test mismatch at slot %u (%u MB): got 0x%08x/0x%08x exp 0x%08x/0x%08x (dpde=0x%llx)\n",
+                test_slot, test_slot * 2U, rb[0], rb[1], magic, ~magic, (unsigned long long)dpde_pa);
+        return false;
+    }
+    return true;
+}
+
 static bool bar1_init_locked(NVGPUVkState *st) {
     if (st->bar1_probed) return st->bar1_ready;
     st->bar1_probed = true;
@@ -3085,11 +3173,21 @@ static bool bar1_init_locked(NVGPUVkState *st) {
     st->bar1_cpu  = (volatile uint8_t *)ptr;
     st->bar1_size = bsz;
 
-    /* Walk BAR1's 57-bit MMU v3 page directory down to PD0 (entries for 0..512 MB).
-     * On Blackwell, bar1_pde_base may be PD4 or PD0 depending on GSP config: walk valid
-     * VIDMEM PDEs (IS_PTE=0, APERTURE=1) until we reach the dual-PDE level (PD0)! */
+    /* Compute hardware 2 MB slot count & PD0 count (256 dual-PDEs = 512 MB per PD0) */
+    uint32_t total_hw_slots = (uint32_t)(bsz >> 21);
+    const uint32_t max_hw_slots = NVGPU_VK_BAR1_MAX_PD0 * 256U;
+    if (total_hw_slots > max_hw_slots) total_hw_slots = max_hw_slots;
+    if (total_hw_slots <= NVGPU_VK_BAR1_BASE_SLOT + NVGPU_VK_BAR1_TOP_GUARD_SLOTS) return false;
+
+    uint32_t num_pd0 = (total_hw_slots + 255U) >> 8;
+    uint32_t usable_slots = total_hw_slots - NVGPU_VK_BAR1_BASE_SLOT - NVGPU_VK_BAR1_TOP_GUARD_SLOTS;
+
+    /* Walk BAR1's 57-bit MMU v3 page directory down to PD0[0], recording the chain
+     * so chain[chain_len - 2] is always PD1 regardless of whether bar1_pde_base is PD4 or PD3. */
+    uint64_t chain[5] = { 0 };
+    int chain_len = 0;
     uint64_t cur_pa = gsp->static_info.bar1_pde_base;
-    uint64_t pd0_pa = cur_pa;
+    chain[chain_len++] = cur_pa;
     for (int depth = 0; depth < 4; depth++) {
         uint64_t e[2] = { 0, 0 };
         nvgpu_vk_vram_read_pramin(st->ctx, e, cur_pa, 16);
@@ -3098,107 +3196,128 @@ static bool bar1_init_locked(NVGPUVkState *st) {
             uint64_t next_pa = e[0] & 0x000FFFFFFFFFF000ULL;
             if (next_pa == 0 || next_pa == cur_pa) break;
             cur_pa = next_pa;
-            pd0_pa = cur_pa;
+            chain[chain_len++] = cur_pa;
         } else {
-            pd0_pa = cur_pa;
             break;
         }
     }
 
-    /* Hardware round-trip self-test: map 1 scratch 2 MB VRAM page at slot 120 (BAR1 + 240 MB),
-     * write a magic pattern via WC BAR1, read back via BAR0 PRAMIN, then unmap! */
-    const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
-    uint64_t test_vram_pa = 0;
-    pthread_mutex_lock(&st->rm_lock);
-    int alloc_rc = nvgpu_vram_alloc_phys(rm, page2m, page2m, &test_vram_pa);
-    pthread_mutex_unlock(&st->rm_lock);
-    if (alloc_rc != 0) return false;
-
-    uint32_t test_slot = 124U; /* 248 MB offset in 256 MB BAR1 (clear of pool slots 4..123) */
-    uint64_t dpde_pa = pd0_pa + (uint64_t)test_slot * 16ULL;
-    uint64_t saved_dpde[2] = { 0, 0 };
-    nvgpu_vk_vram_read_pramin(st->ctx, saved_dpde, dpde_pa, 16);
-
-    /* NV_MMU_VER3_PTE: VALID=1, APERTURE=0(VIDMEM), PCF=0x10(CACHED), KIND=0(PITCH) */
-    uint64_t test_dpde[2] = {
-        1ULL | (0x10ULL << 3) | (test_vram_pa & 0x000FFFFFFFFFF000ULL),
-        0ULL
-    };
-    nvgpu_vk_vram_write_pramin(st->ctx, dpde_pa, test_dpde, 16);
-    vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U); /* HubMMU ALL_PDB + ALL_VA TLB invalidate */
-    usleep(50);
-
-    volatile uint32_t *bar1_w = (volatile uint32_t *)(st->bar1_cpu + (uint64_t)test_slot * page2m);
-    const uint32_t magic = 0x5070BA21U;
-    bar1_w[0] = magic;
-    bar1_w[1] = ~magic;
-    __sync_synchronize();
-    (void)vk_bar0_rd32(gsp, 0x00000000U); /* PCIe posted-write flush */
-
-    uint32_t rb[2] = { 0, 0 };
-    nvgpu_vk_vram_read_pramin(st->ctx, rb, test_vram_pa, 8);
-
-    /* Restore test slot & free scratch VRAM */
-    nvgpu_vk_vram_write_pramin(st->ctx, dpde_pa, saved_dpde, 16);
-    vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
-    pthread_mutex_lock(&st->rm_lock);
-    nvgpu_vram_free_phys(rm, test_vram_pa, page2m);
-    pthread_mutex_unlock(&st->rm_lock);
-
-    if (rb[0] == magic && rb[1] == ~magic) {
-        st->bar1_pd0_pa = pd0_pa;
-        st->bar1_ready  = true;
-        printf("[vk-bar1] 256 MB Write-Combining BAR1 VRAM ACTIVE (pd0_pa=0x%llx, %u MB pool, self-test PASS!)\n",
-               (unsigned long long)pd0_pa, (unsigned)(NVGPU_VK_BAR1_SLOTS * 2U));
-
-        /* Audit PD0 slots 0..127 (0..256 MB) so we know exact free ranges for safe expansion */
-        uint32_t used_cnt = 0;
-        int free_start = -1;
-        char used_buf[256]; size_t upos = 0; used_buf[0] = '\0';
-        char free_buf[256]; size_t fpos = 0; free_buf[0] = '\0';
-        int used_start = -1;
-        for (uint32_t s = 0; s <= 128U; s++) {
-            bool is_used = false;
-            if (s < 128U) {
-                uint64_t e[2] = { 0, 0 };
-                nvgpu_vk_vram_read_pramin(st->ctx, e, pd0_pa + (uint64_t)s * 16ULL, 16);
-                is_used = (e[0] != 0ULL || e[1] != 0ULL);
-                if (is_used) used_cnt++;
-            }
-            if (s < 128U && is_used) {
-                if (used_start < 0) used_start = (int)s;
-                if (free_start >= 0) {
-                    if (fpos < sizeof(free_buf) - 16)
-                        fpos += (size_t)snprintf(free_buf + fpos, sizeof(free_buf) - fpos,
-                                                 "%s%d..%u", fpos ? "," : "", free_start, s - 1U);
-                    free_start = -1;
-                }
-            } else if (s < 128U && !is_used) {
-                if (free_start < 0) free_start = (int)s;
-                if (used_start >= 0) {
-                    if (upos < sizeof(used_buf) - 16)
-                        upos += (size_t)snprintf(used_buf + upos, sizeof(used_buf) - upos,
-                                                 "%s%d..%u", upos ? "," : "", used_start, s - 1U);
-                    used_start = -1;
-                }
-            } else {
-                if (used_start >= 0 && upos < sizeof(used_buf) - 16)
-                    snprintf(used_buf + upos, sizeof(used_buf) - upos,
-                             "%s%d..127", upos ? "," : "", used_start);
-                if (free_start >= 0 && fpos < sizeof(free_buf) - 16)
-                    snprintf(free_buf + fpos, sizeof(free_buf) - fpos,
-                             "%s%d..127", fpos ? "," : "", free_start);
-            }
-        }
-        printf("[vk-bar1] PD0 scan (0..127): used=%u [%s] free=%u [%s]\n",
-               used_cnt, used_buf[0] ? used_buf : "none",
-               128U - used_cnt, free_buf[0] ? free_buf : "none");
-        fflush(stdout);
-    } else {
-        fprintf(stderr, "[vk-bar1] BAR1 WC self-test mismatch (got 0x%08x/0x%08x, pd0=0x%llx) — using 1 GB DART GART\n",
-                rb[0], rb[1], (unsigned long long)pd0_pa);
+    uint64_t pd0_0_pa = chain[chain_len - 1];
+    uint64_t pd1_pa   = (chain_len >= 2) ? chain[chain_len - 2] : 0ULL;
+    if (num_pd0 > 1 && pd1_pa == 0ULL) {
+        fprintf(stderr, "[vk-bar1] Cannot locate PD1 for %u MB BAR1 (chain_len=%d)\n",
+                (unsigned)(bsz >> 20), chain_len);
+        return false;
     }
-    return st->bar1_ready;
+
+    st->bar1_pd1_pa         = pd1_pa;
+    st->bar1_num_pd0        = num_pd0;
+    st->bar1_total_hw_slots = total_hw_slots;
+    st->bar1_num_slots      = usable_slots;
+    memset(st->bar1_pd0_pa, 0, sizeof(st->bar1_pd0_pa));
+    memset(st->bar1_pd0_owned, 0, sizeof(st->bar1_pd0_owned));
+    st->bar1_pd0_pa[0] = pd0_0_pa;
+
+    /* Populate PD1[1 .. num_pd0-1] with existing or newly-allocated 4 KB PD0 VRAM pages */
+    bool allocated_any_pd0 = false;
+    uint8_t zero_page[4096];
+    memset(zero_page, 0, sizeof(zero_page));
+    for (uint32_t p = 1; p < num_pd0; p++) {
+        uint64_t pde = 0ULL;
+        nvgpu_vk_vram_read_pramin(st->ctx, &pde, pd1_pa + (uint64_t)p * 8ULL, 8);
+        if ((pde & 1ULL) == 0ULL && ((pde >> 1) & 3ULL) == 1ULL &&
+            (pde & 0x000FFFFFFFFFF000ULL) != 0ULL) {
+            st->bar1_pd0_pa[p] = pde & 0x000FFFFFFFFFF000ULL;
+            st->bar1_pd0_owned[p] = false;
+        } else if (pde == 0ULL) {
+            uint64_t new_pd0_pa = 0ULL;
+            pthread_mutex_lock(&st->rm_lock);
+            int arc = nvgpu_vram_alloc_phys(rm, 4096ULL, 4096ULL, &new_pd0_pa);
+            pthread_mutex_unlock(&st->rm_lock);
+            if (arc != 0) {
+                fprintf(stderr, "[vk-bar1] Failed to allocate PD0[%u] VRAM page for %u MB BAR1\n",
+                        p, (unsigned)(bsz >> 20));
+                goto fail_pd0;
+            }
+            nvgpu_vk_vram_write_pramin(st->ctx, new_pd0_pa, zero_page, sizeof(zero_page));
+            /* NV_MMU_VER3_PDE: IS_PTE=0, APERTURE=1(VIDMEM), PCF=2 -> 0x12 | pa */
+            uint64_t new_pde = (1ULL << 1) | (2ULL << 3) | (new_pd0_pa & 0x000FFFFFFFFFF000ULL);
+            nvgpu_vk_vram_write_pramin(st->ctx, pd1_pa + (uint64_t)p * 8ULL, &new_pde, 8);
+            st->bar1_pd0_pa[p] = new_pd0_pa;
+            st->bar1_pd0_owned[p] = true;
+            allocated_any_pd0 = true;
+        } else {
+            fprintf(stderr, "[vk-bar1] Unexpected PD1[%u]=0x%016llx for %u MB BAR1\n",
+                    p, (unsigned long long)pde, (unsigned)(bsz >> 20));
+            goto fail_pd0;
+        }
+    }
+    if (allocated_any_pd0) {
+        vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+        usleep(50);
+    }
+
+    st->bar1_slots = (Bar1Slot *)calloc(usable_slots, sizeof(Bar1Slot));
+    if (!st->bar1_slots) goto fail_pd0;
+
+    /* Hardware round-trip self-test on low PD0[0] slot 124 (248 MB) AND high slot (if >256 MB) */
+    uint32_t low_test_slot = 124U;
+    if (!bar1_self_test_slot(st, low_test_slot, 0x5070BA21U)) {
+        goto fail_pd0;
+    }
+    uint32_t high_test_slot = 0U;
+    if (total_hw_slots > 128U) {
+        high_test_slot = total_hw_slots - 2U;
+        if (!bar1_self_test_slot(st, high_test_slot, 0x5070F00DU)) {
+            goto fail_pd0;
+        }
+    }
+
+    /* Audit usable PD0 entries (4 .. total_hw_slots - 5) and reserve any pre-populated GSP slots */
+    uint32_t pre_used_usable = 0;
+    for (uint32_t hw = NVGPU_VK_BAR1_BASE_SLOT; hw < NVGPU_VK_BAR1_BASE_SLOT + usable_slots; hw++) {
+        uint64_t e[2] = { 0, 0 };
+        nvgpu_vk_vram_read_pramin(st->ctx, e, bar1_slot_dpde_pa(st, hw), 16);
+        if (e[0] != 0ULL || e[1] != 0ULL) {
+            st->bar1_slots[hw - NVGPU_VK_BAR1_BASE_SLOT].in_use = true;
+            st->bar1_slots[hw - NVGPU_VK_BAR1_BASE_SLOT].num_slots = 0U;
+            pre_used_usable++;
+        }
+    }
+
+    st->bar1_ready = true;
+    printf("[vk-bar1] %u MB Write-Combining BAR1 VRAM ACTIVE (pd1=0x%llx, pd0[0]=0x%llx, %u PD0s, %u MB pool, pre_used=%u, self-test %s PASS!)\n",
+           (unsigned)(bsz >> 20),
+           (unsigned long long)pd1_pa,
+           (unsigned long long)pd0_0_pa,
+           num_pd0,
+           usable_slots * 2U,
+           pre_used_usable,
+           high_test_slot ? "LOW+HIGH" : "LOW");
+    fflush(stdout);
+    return true;
+
+fail_pd0:
+    if (st->bar1_slots) {
+        free(st->bar1_slots);
+        st->bar1_slots = NULL;
+    }
+    for (uint32_t p = 1; p < num_pd0; p++) {
+        if (st->bar1_pd0_owned[p] && st->bar1_pd0_pa[p]) {
+            uint64_t zero_pde = 0ULL;
+            nvgpu_vk_vram_write_pramin(st->ctx, pd1_pa + (uint64_t)p * 8ULL, &zero_pde, 8);
+            pthread_mutex_lock(&st->rm_lock);
+            nvgpu_vram_free_phys(rm, st->bar1_pd0_pa[p], 4096ULL);
+            pthread_mutex_unlock(&st->rm_lock);
+            st->bar1_pd0_owned[p] = false;
+            st->bar1_pd0_pa[p] = 0ULL;
+        }
+    }
+    if (allocated_any_pd0) {
+        vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+    }
+    st->bar1_num_slots = 0;
+    return false;
 }
 
 static bool bar1_bm_is_free(const uint64_t bm[4], uint32_t b, uint32_t nblk) {
@@ -3255,7 +3374,7 @@ static bool bar1_bm_empty(const uint64_t bm[4]) {
 static void bar1_publish_used_locked(NVGPUVkState *st) {
     if (!st || !st->sem_pool_cpu) return;
     uint32_t blocks64k = 0;
-    for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
+    for (uint32_t i = 0; i < st->bar1_num_slots; i++) {
         const Bar1Slot *sl = &st->bar1_slots[i];
         if (!sl->in_use || sl->num_slots == 0U) continue;
         if (sl->is_subpool) {
@@ -3300,7 +3419,7 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
                 while (align_blk < ab && align_blk < 16U) align_blk <<= 1;
             }
             /* 1. Try existing head subpools first (zero PRAMIN/TLB/RM overhead!) */
-            for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
+            for (uint32_t i = 0; i < st->bar1_num_slots; i++) {
                 Bar1Slot *sl = &st->bar1_slots[i];
                 if (!sl->in_use || !sl->is_subpool || sl->num_slots == 0U) continue;
                 for (uint32_t b = 0; b + nblk <= sl->sub_total_blocks; b += align_blk) {
@@ -3331,7 +3450,7 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
                 uint32_t want_slots = slab_tiers[t];
                 if (want_slots * 32U < nblk) continue;
                 int cand = -1;
-                for (uint32_t i = 0; i + want_slots <= NVGPU_VK_BAR1_SLOTS; i++) {
+                for (uint32_t i = 0; i + want_slots <= st->bar1_num_slots; i++) {
                     bool free_run = true;
                     for (uint32_t k = 0; k < want_slots; k++) {
                         if (st->bar1_slots[i + k].in_use) { free_run = false; i += k; break; }
@@ -3362,7 +3481,7 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
                     1ULL | (0x10ULL << 3) | ((vram_pa + (uint64_t)k * page2m) & 0x000FFFFFFFFFF000ULL),
                     0ULL
                 };
-                nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, dpde, 16);
+                nvgpu_vk_vram_write_pramin(ctx, bar1_slot_dpde_pa(st, hw_slot), dpde, 16);
                 memset(&st->bar1_slots[(uint32_t)slot_idx + k], 0, sizeof(st->bar1_slots[0]));
                 st->bar1_slots[(uint32_t)slot_idx + k].in_use = true;
             }
@@ -3394,14 +3513,14 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
     }
 
     uint32_t nslots = (uint32_t)((size + page2m - 1ULL) / page2m);
-    if (nslots == 0 || nslots > NVGPU_VK_BAR1_SLOTS) {
+    if (nslots == 0 || nslots > st->bar1_num_slots) {
         pthread_mutex_unlock(&st->bar1_lock);
         atomic_fetch_add_explicit(&st->bar1_alloc_fail, 1, memory_order_relaxed);
         return -1;
     }
 
     int start = -1;
-    for (uint32_t i = 0; i + nslots <= NVGPU_VK_BAR1_SLOTS; i++) {
+    for (uint32_t i = 0; i + nslots <= st->bar1_num_slots; i++) {
         bool free_run = true;
         for (uint32_t k = 0; k < nslots; k++) {
             if (st->bar1_slots[i + k].in_use) { free_run = false; i += k; break; }
@@ -3435,7 +3554,7 @@ int nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align,
             1ULL | (0x10ULL << 3) | ((vram_pa + (uint64_t)k * page2m) & 0x000FFFFFFFFFF000ULL),
             0ULL
         };
-        nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, dpde, 16);
+        nvgpu_vk_vram_write_pramin(ctx, bar1_slot_dpde_pa(st, hw_slot), dpde, 16);
         memset(&st->bar1_slots[(uint32_t)start + k], 0, sizeof(st->bar1_slots[0]));
         st->bar1_slots[(uint32_t)start + k].in_use    = true;
         st->bar1_slots[(uint32_t)start + k].vram_pa   = (k == 0) ? vram_pa : 0ULL;
@@ -3481,7 +3600,7 @@ void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
     const uint64_t blk64k = NVGPU_VK_BAR1_SUBBLOCK_BYTES;
 
     pthread_mutex_lock(&st->bar1_lock);
-    for (uint32_t i = 0; i < NVGPU_VK_BAR1_SLOTS; i++) {
+    for (uint32_t i = 0; i < st->bar1_num_slots; i++) {
         Bar1Slot *sl = &st->bar1_slots[i];
         if (!sl->in_use || sl->num_slots == 0) continue;
 
@@ -3500,7 +3619,7 @@ void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
                         uint64_t zero_dpde[2] = { 0ULL, 0ULL };
                         for (uint32_t k = 0; k < nslots; k++) {
                             uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + i + k;
-                            nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, zero_dpde, 16);
+                            nvgpu_vk_vram_write_pramin(ctx, bar1_slot_dpde_pa(st, hw_slot), zero_dpde, 16);
                             memset(&st->bar1_slots[i + k], 0, sizeof(st->bar1_slots[i + k]));
                         }
                         vk_bar0_wr32(nvgpu_ctx_get_gsp(ctx), 0xB830B0U, 0x80000043U);
@@ -3521,7 +3640,7 @@ void nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size) {
             uint64_t zero_dpde[2] = { 0ULL, 0ULL };
             for (uint32_t k = 0; k < nslots; k++) {
                 uint32_t hw_slot = NVGPU_VK_BAR1_BASE_SLOT + i + k;
-                nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa + (uint64_t)hw_slot * 16ULL, zero_dpde, 16);
+                nvgpu_vk_vram_write_pramin(ctx, bar1_slot_dpde_pa(st, hw_slot), zero_dpde, 16);
                 memset(&st->bar1_slots[i + k], 0, sizeof(st->bar1_slots[i + k]));
             }
             vk_bar0_wr32(nvgpu_ctx_get_gsp(ctx), 0xB830B0U, 0x80000043U);

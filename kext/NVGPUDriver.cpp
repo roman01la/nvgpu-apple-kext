@@ -73,13 +73,25 @@ bool NVGPUDriver::init(OSDictionary *dictionary) {
     fMSIXTableSize = 0;
     fNotifyClient = nullptr;
     fActiveClientCount = 0;
+    fGlobalActiveDMACount = 0;
     fBusLeadEnabled = 0;
     fTerminated = 0;
     fPMInited = false;
     fDartPageSize = PAGE_SIZE;
 
+    fOrigBarsCaptured = false;
+    fOrigBar1Pci = fOrigBar1Cpu = fOrigBar1Len = 0;
+    fOrigBar2Pci = fOrigBar2Cpu = fOrigBar2Len = 0;
+    fActiveRebarValid = false;
+    fActiveRebarCtrlOff = 0;
+    fActiveRebarSizeCode = 0;
+    fActiveBar1Pci = fActiveBar1Cpu = fActiveBar1Len = 0;
+    fActiveBar2Pci = fActiveBar2Cpu = fActiveBar2Len = 0;
+    fActiveWinBasePci = fActiveWinEndPci = 0;
+
     for (uint32_t i = 0; i < NVGPU_MAX_BARS; i++) {
         fBarMaps[i] = nullptr;
+        fCustomBarMem[i] = nullptr;
     }
     for (uint32_t i = 0; i < NVGPU_MAX_IRQ_VECTORS; i++) {
         fIRQSources[i] = nullptr;
@@ -670,6 +682,10 @@ void NVGPUDriver::stop(IOService *provider) {
             fBarMaps[i]->release();
             fBarMaps[i] = nullptr;
         }
+        if (fCustomBarMem[i]) {
+            fCustomBarMem[i]->release();
+            fCustomBarMem[i] = nullptr;
+        }
     }
 
     if (fSharedIRQMem) {
@@ -767,7 +783,7 @@ void NVGPUDriver::fillDeviceInfo(NVGPUDeviceInfo *info) const {
     }
 
     for (uint32_t i = 0; i < fNumBars && i < NVGPU_MAX_BARS; i++) {
-        IODeviceMemory *mem = fPCIDevice->getDeviceMemoryWithIndex(i);
+        IODeviceMemory *mem = getBarMemory(i);
         if (mem) {
             info->bars[i].phys_addr = mem->getPhysicalAddress();
             info->bars[i].length = mem->getLength();
@@ -778,8 +794,11 @@ void NVGPUDriver::fillDeviceInfo(NVGPUDeviceInfo *info) const {
 }
 
 IODeviceMemory *NVGPUDriver::getBarMemory(uint32_t barIndex) const {
-    if (!fPCIDevice || isTerminated() || barIndex >= fNumBars) {
+    if (!fPCIDevice || isTerminated() || barIndex >= fNumBars || barIndex >= NVGPU_MAX_BARS) {
         return nullptr;
+    }
+    if (fCustomBarMem[barIndex]) {
+        return fCustomBarMem[barIndex];
     }
     return fPCIDevice->getDeviceMemoryWithIndex(barIndex);
 }
@@ -797,7 +816,10 @@ IOReturn NVGPUDriver::mmioRead(uint32_t barIndex, uint64_t offset, uint32_t widt
 
     IOLockLock(fMMIOLock);
     if (!fBarMaps[barIndex]) {
-        fBarMaps[barIndex] = fPCIDevice->mapDeviceMemoryWithIndex(barIndex, kIOMapInhibitCache);
+        IODeviceMemory *mem = getBarMemory(barIndex);
+        if (mem) {
+            fBarMaps[barIndex] = mem->map(kIOMapInhibitCache);
+        }
     }
     IOMemoryMap *map = fBarMaps[barIndex];
     if (!map || offset + width > map->getLength()) {
@@ -828,7 +850,10 @@ IOReturn NVGPUDriver::mmioWrite(uint32_t barIndex, uint64_t offset, uint32_t wid
 
     IOLockLock(fMMIOLock);
     if (!fBarMaps[barIndex]) {
-        fBarMaps[barIndex] = fPCIDevice->mapDeviceMemoryWithIndex(barIndex, kIOMapInhibitCache);
+        IODeviceMemory *mem = getBarMemory(barIndex);
+        if (mem) {
+            fBarMaps[barIndex] = mem->map(kIOMapInhibitCache);
+        }
     }
     IOMemoryMap *map = fBarMaps[barIndex];
     if (!map || offset + width > map->getLength()) {
@@ -930,6 +955,9 @@ IOReturn NVGPUDriver::quiesceDevice(bool forceReset) {
         (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
         __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
         if (ret == kIOReturnSuccess) {
+            if (fActiveRebarValid) {
+                programBarLayoutLocked();
+            }
             tunePCIeLink(/* reqMPS */ 0xFFFFFFFFU, /* reqMRRS */ 4096, nullptr);
         }
         IOSleep(10);
@@ -961,6 +989,9 @@ IOReturn NVGPUDriver::setPowerState(unsigned long powerStateOrdinal, IOService *
             fPCIDevice->setMemoryEnable(true);
             (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
             __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+            if (fActiveRebarValid) {
+                programBarLayoutLocked();
+            }
             tunePCIeLink(/* reqMPS */ 0xFFFFFFFFU, /* reqMRRS */ 4096, nullptr);
         }
         if (fResetLock) {
@@ -1042,7 +1073,10 @@ IOReturn NVGPUDriver::resetDevice(uint32_t resetType) {
         fPCIDevice->setMemoryEnable(true);
         (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
         __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
-        /* Re-apply safe MPS/MRRS tuning after PCIe reset */
+        /* Re-apply active ReBAR layout & safe MPS/MRRS tuning after PCIe reset */
+        if (fActiveRebarValid) {
+            programBarLayoutLocked();
+        }
         tunePCIeLink(/* reqMPS */ 0xFFFFFFFFU, /* reqMRRS */ 4096, nullptr);
     }
     IOLog("%s: PCIe reset completed (ret=0x%x, BME=0)\n", kLogPrefix, ret);
@@ -1073,6 +1107,476 @@ IOReturn NVGPUDriver::setBusControl(bool memEnable, bool busLeadEnable) {
     if (fResetLock) {
         IOLockUnlock(fResetLock);
     }
+    return kIOReturnSuccess;
+}
+
+void NVGPUDriver::noteDMACountDelta(int32_t delta) {
+    if (delta > 0) {
+        __atomic_add_fetch(&fGlobalActiveDMACount, (uint32_t)delta, __ATOMIC_RELAXED);
+    } else if (delta < 0) {
+        __atomic_sub_fetch(&fGlobalActiveDMACount, (uint32_t)(-delta), __ATOMIC_RELAXED);
+    }
+}
+
+static inline uint64_t rebarAlignUp(uint64_t v, uint64_t a) {
+    if (a <= 1ULL) return v;
+    return (v + a - 1ULL) & ~(a - 1ULL);
+}
+
+IOReturn NVGPUDriver::programBarLayoutLocked(void) {
+    if (!fPCIDevice || isTerminated() || fActiveRebarCtrlOff == 0) {
+        return kIOReturnNotReady;
+    }
+
+    IOPCIDevice *devs[16];
+    uint32_t hopCount = collectPCIePath(devs, 16);
+
+    /* 1. Disable MSE & BME on GPU while changing BAR size/address */
+    fPCIDevice->setBusLeadEnable(false);
+    fPCIDevice->setMemoryEnable(false);
+    (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+    __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+
+    /* 2. Program ReBAR Ctrl size code (bits [12:8]) */
+    uint32_t ctrl = fPCIDevice->configRead32(fActiveRebarCtrlOff);
+    uint32_t newCtrl = (ctrl & ~(0x1FU << 8)) | ((fActiveRebarSizeCode & 0x1FU) << 8);
+    fPCIDevice->configWrite32(fActiveRebarCtrlOff, newCtrl);
+    uint32_t rdCtrl = fPCIDevice->configRead32(fActiveRebarCtrlOff);
+    if (((rdCtrl >> 8) & 0x1FU) != (fActiveRebarSizeCode & 0x1FU)) {
+        IOLog("%s: ReBAR Ctrl readback mismatch (wrote=0x%08x read=0x%08x)\n",
+              kLogPrefix, newCtrl, rdCtrl);
+        return kIOReturnUnsupported;
+    }
+
+    /* 3. Program 64-bit prefetchable BAR1 (0x14/0x18) and BAR2 (0x1C/0x20) */
+    uint32_t bar1Lo = static_cast<uint32_t>(fActiveBar1Pci & 0xFFFFFFF0ULL) | 0xCU;
+    uint32_t bar1Hi = static_cast<uint32_t>(fActiveBar1Pci >> 32);
+    uint32_t bar2Lo = static_cast<uint32_t>(fActiveBar2Pci & 0xFFFFFFF0ULL) | 0xCU;
+    uint32_t bar2Hi = static_cast<uint32_t>(fActiveBar2Pci >> 32);
+
+    fPCIDevice->configWrite32(0x14, bar1Lo);
+    fPCIDevice->configWrite32(0x18, bar1Hi);
+    fPCIDevice->configWrite32(0x1C, bar2Lo);
+    fPCIDevice->configWrite32(0x20, bar2Hi);
+
+    uint32_t rb1Lo = fPCIDevice->configRead32(0x14);
+    uint32_t rb1Hi = fPCIDevice->configRead32(0x18);
+    uint32_t rb2Lo = fPCIDevice->configRead32(0x1C);
+    uint32_t rb2Hi = fPCIDevice->configRead32(0x20);
+    if (rb1Lo != bar1Lo || rb1Hi != bar1Hi || rb2Lo != bar2Lo || rb2Hi != bar2Hi) {
+        IOLog("%s: BAR1/BAR2 readback mismatch (BAR1=0x%08x_%08x exp 0x%08x_%08x, BAR2=0x%08x_%08x exp 0x%08x_%08x)\n",
+              kLogPrefix, rb1Hi, rb1Lo, bar1Hi, bar1Lo, rb2Hi, rb2Lo, bar2Hi, bar2Lo);
+        return kIOReturnIOError;
+    }
+
+    /* 4. Reprogram upstream Type-1 bridge prefetchable windows (root-to-leaf) */
+    uint16_t prefBase16  = static_cast<uint16_t>(((fActiveWinBasePci >> 20) & 0x0FFFULL) << 4) | 0x0001U;
+    uint16_t prefLimit16 = static_cast<uint16_t>(((fActiveWinEndPci  >> 20) & 0x0FFFULL) << 4) | 0x0001U;
+    uint32_t winBaseHi   = static_cast<uint32_t>(fActiveWinBasePci >> 32);
+    uint32_t winEndHi    = static_cast<uint32_t>(fActiveWinEndPci  >> 32);
+    uint32_t win32       = (static_cast<uint32_t>(prefLimit16) << 16) | prefBase16;
+
+    for (int i = static_cast<int>(hopCount) - 1; i >= 1; i--) {
+        IOPCIDevice *br = devs[i];
+        uint8_t hdrType = br->configRead8(0x0E) & 0x7FU;
+        if (hdrType != 0x01U) {
+            continue;
+        }
+        /* Momentarily disable prefetchable decode before changing upper 32-bit registers */
+        br->configWrite32(0x28, 0xFFFFFFFFU);
+        br->configWrite32(0x2C, 0x00000000U);
+        br->configWrite32(0x24, 0x0001FFF1U);
+        br->configWrite32(0x28, winBaseHi);
+        br->configWrite32(0x2C, winEndHi);
+        br->configWrite32(0x24, win32);
+        uint32_t br24 = br->configRead32(0x24);
+        uint32_t br28 = br->configRead32(0x28);
+        uint32_t br2c = br->configRead32(0x2C);
+        if (br24 != win32 || br28 != winBaseHi || br2c != winEndHi) {
+            IOLog("%s: bridge %02x:%02x.%x pref window readback mismatch (0x24=0x%08x/0x%08x 0x28=0x%08x/0x%08x 0x2C=0x%08x/0x%08x)\n",
+                  kLogPrefix, br->getBusNumber(), br->getDeviceNumber(), br->getFunctionNumber(),
+                  br24, win32, br28, winBaseHi, br2c, winEndHi);
+            return kIOReturnIOError;
+        }
+    }
+
+    /* 5. Re-enable MSE (keep BME strictly OFF!) */
+    fPCIDevice->setBusLeadEnable(false);
+    fPCIDevice->setMemoryEnable(true);
+    (void)fPCIDevice->configRead16(kIOPCIConfigCommand);
+    __atomic_store_n(&fBusLeadEnabled, 0, __ATOMIC_RELEASE);
+
+    /* 6. Sanity-check BAR0 MMIO stays alive */
+    if (fBarMaps[0] && fBarMaps[0]->getLength() >= 4) {
+        uint32_t boot0 = *reinterpret_cast<volatile uint32_t *>(fBarMaps[0]->getVirtualAddress());
+        if (boot0 == 0xFFFFFFFFU) {
+            IOLog("%s: BAR0 read 0xFFFFFFFF after ReBAR program\n", kLogPrefix);
+            return kIOReturnIOError;
+        }
+    }
+    return kIOReturnSuccess;
+}
+
+IOReturn NVGPUDriver::resizeBar1(uint64_t targetSizeMB, NVGPUDeviceInfo *outInfo) {
+    /* Validate power of two in [64, 16384] MiB */
+    if (targetSizeMB < 64ULL || targetSizeMB > 16384ULL ||
+        (targetSizeMB & (targetSizeMB - 1ULL)) != 0ULL) {
+        return kIOReturnBadArgument;
+    }
+    if (!fPCIDevice || !fResetLock || !fMMIOLock || isTerminated()) {
+        return kIOReturnNotReady;
+    }
+
+    const uint64_t targetBytes = targetSizeMB << 20;
+    const uint32_t sizeCode = static_cast<uint32_t>(__builtin_ctzll(targetSizeMB));
+
+    IOLockLock(fResetLock);
+
+    if (isTerminated() || fPCIDevice->configRead16(kIOPCIConfigVendorID) == 0xFFFFU) {
+        IOLockUnlock(fResetLock);
+        return kIOReturnNotAttached;
+    }
+
+    /* Never resize while DMA or Bus Master is active */
+    if (__atomic_load_n(&fBusLeadEnabled, __ATOMIC_ACQUIRE) != 0 ||
+        __atomic_load_n(&fGlobalActiveDMACount, __ATOMIC_ACQUIRE) != 0) {
+        IOLog("%s: resizeBar1(%llu MB) refused: device busy (BME=%u, globalDMA=%u)\n",
+              kLogPrefix, targetSizeMB,
+              __atomic_load_n(&fBusLeadEnabled, __ATOMIC_RELAXED),
+              __atomic_load_n(&fGlobalActiveDMACount, __ATOMIC_RELAXED));
+        IOLockUnlock(fResetLock);
+        return kIOReturnBusy;
+    }
+
+    /* Fast no-op check if BAR1 already matches targetSizeMB */
+    IODeviceMemory *curBar1 = getBarMemory(1);
+    if (curBar1 && curBar1->getLength() == targetBytes) {
+        if (outInfo) {
+            fillDeviceInfo(outInfo);
+        }
+        IOLockUnlock(fResetLock);
+        return kIOReturnSuccess;
+    }
+
+    /* 1. Capture original boot BAR1 & BAR2 once */
+    if (!fOrigBarsCaptured) {
+        IODeviceMemory *orig1 = fPCIDevice->getDeviceMemoryWithIndex(1);
+        IODeviceMemory *orig2 = fPCIDevice->getDeviceMemoryWithIndex(2);
+        if (!orig1 || !orig2) {
+            IOLockUnlock(fResetLock);
+            return kIOReturnUnsupported;
+        }
+        uint32_t b1Lo = fPCIDevice->configRead32(0x14);
+        uint32_t b1Hi = fPCIDevice->configRead32(0x18);
+        uint32_t b2Lo = fPCIDevice->configRead32(0x1C);
+        uint32_t b2Hi = fPCIDevice->configRead32(0x20);
+        if ((b1Lo & 0xEU) != 0xCU || (b2Lo & 0xEU) != 0xCU) {
+            IOLog("%s: BAR1(0x%08x)/BAR2(0x%08x) are not 64-bit prefetchable\n",
+                  kLogPrefix, b1Lo, b2Lo);
+            IOLockUnlock(fResetLock);
+            return kIOReturnUnsupported;
+        }
+        fOrigBar1Pci = (static_cast<uint64_t>(b1Hi) << 32) | (b1Lo & 0xFFFFFFF0ULL);
+        fOrigBar1Cpu = orig1->getPhysicalAddress();
+        fOrigBar1Len = orig1->getLength();
+        fOrigBar2Pci = (static_cast<uint64_t>(b2Hi) << 32) | (b2Lo & 0xFFFFFFF0ULL);
+        fOrigBar2Cpu = orig2->getPhysicalAddress();
+        fOrigBar2Len = orig2->getLength();
+        fOrigBarsCaptured = true;
+    }
+
+    /* 2. Walk PCIe bridge chain and locate ancestor apciecN root-port "ranges" */
+    IOPCIDevice *devs[16];
+    uint32_t hopCount = collectPCIePath(devs, 16);
+    if (hopCount < 2) {
+        IOLog("%s: resizeBar1: expected at least one upstream bridge (hops=%u)\n", kLogPrefix, hopCount);
+        IOLockUnlock(fResetLock);
+        return kIOReturnUnsupported;
+    }
+
+    struct PciRange {
+        uint64_t pciBase;
+        uint64_t cpuBase;
+        uint64_t size;
+    };
+    PciRange pref32 = { 0, 0, 0 };
+    PciRange pref64 = { 0, 0, 0 };
+
+    IORegistryEntry *cur = fPCIDevice->getParentEntry(gIOServicePlane);
+    uint32_t depthGuard = 0;
+    while (cur && depthGuard++ < 16) {
+        if (OSDynamicCast(IOPCIDevice, cur) == nullptr) {
+            OSData *rangesData = OSDynamicCast(OSData, cur->getProperty("ranges"));
+            if (rangesData && rangesData->getLength() >= 28 &&
+                (rangesData->getLength() % 28) == 0) {
+                const uint32_t *w = reinterpret_cast<const uint32_t *>(rangesData->getBytesNoCopy());
+                uint32_t numTuples = rangesData->getLength() / 28;
+                for (uint32_t t = 0; t < numTuples; t++) {
+                    uint32_t physHi = w[t * 7 + 0];
+                    uint64_t pciBase = (static_cast<uint64_t>(w[t * 7 + 2]) << 32) | w[t * 7 + 1];
+                    uint64_t cpuBase = (static_cast<uint64_t>(w[t * 7 + 4]) << 32) | w[t * 7 + 3];
+                    uint64_t sz      = (static_cast<uint64_t>(w[t * 7 + 6]) << 32) | w[t * 7 + 5];
+                    uint32_t kind = physHi & 0x43000000U;
+                    if (kind == 0x42000000U) {
+                        pref32.pciBase = pciBase;
+                        pref32.cpuBase = cpuBase;
+                        pref32.size = sz;
+                    } else if (kind == 0x43000000U) {
+                        pref64.pciBase = pciBase;
+                        pref64.cpuBase = cpuBase;
+                        pref64.size = sz;
+                    }
+                }
+                IOLog("%s: root port '%s' pref32=[pci=0x%llx cpu=0x%llx sz=%lluMB] pref64=[pci=0x%llx cpu=0x%llx sz=%lluMB]\n",
+                      kLogPrefix, cur->getName(),
+                      pref32.pciBase, pref32.cpuBase, pref32.size >> 20,
+                      pref64.pciBase, pref64.cpuBase, pref64.size >> 20);
+                break;
+            }
+        }
+        cur = cur->getParentEntry(gIOServicePlane);
+    }
+
+    /* Mandatory cross-check: verify pref32 translates both boot BAR1 & BAR2 accurately */
+    if (pref32.size == 0 ||
+        fOrigBar1Pci < pref32.pciBase ||
+        fOrigBar1Pci + fOrigBar1Len > pref32.pciBase + pref32.size ||
+        pref32.cpuBase + (fOrigBar1Pci - pref32.pciBase) != fOrigBar1Cpu ||
+        fOrigBar2Pci < pref32.pciBase ||
+        fOrigBar2Pci + fOrigBar2Len > pref32.pciBase + pref32.size ||
+        pref32.cpuBase + (fOrigBar2Pci - pref32.pciBase) != fOrigBar2Cpu) {
+        IOLog("%s: resizeBar1: root-port ranges failed cross-check against boot BAR1/BAR2\n", kLogPrefix);
+        IOLockUnlock(fResetLock);
+        return kIOReturnUnsupported;
+    }
+
+    /* Verify every upstream Type-1 bridge supports 64-bit prefetchable decode */
+    for (uint32_t i = 1; i < hopCount; i++) {
+        IOPCIDevice *br = devs[i];
+        if ((br->configRead8(0x0E) & 0x7FU) != 0x01U) {
+            IOLog("%s: resizeBar1: non-Type1 ancestor %02x:%02x.%x\n",
+                  kLogPrefix, br->getBusNumber(), br->getDeviceNumber(), br->getFunctionNumber());
+            IOLockUnlock(fResetLock);
+            return kIOReturnUnsupported;
+        }
+        uint16_t prefBase = br->configRead16(0x24);
+        if ((prefBase & 0xFU) != 0x1U) {
+            IOLog("%s: resizeBar1: bridge %02x:%02x.%x does not support 64-bit prefetchable window (0x24=0x%04x)\n",
+                  kLogPrefix, br->getBusNumber(), br->getDeviceNumber(), br->getFunctionNumber(), prefBase);
+            IOLockUnlock(fResetLock);
+            return kIOReturnUnsupported;
+        }
+    }
+
+    /* Verify no sibling PCI device under parent bridge owns a prefetchable memory BAR */
+    OSIterator *sibIter = devs[1]->getChildIterator(gIOServicePlane);
+    if (sibIter) {
+        OSObject *obj = nullptr;
+        while ((obj = sibIter->getNextObject()) != nullptr) {
+            IOPCIDevice *sib = OSDynamicCast(IOPCIDevice, obj);
+            if (!sib || sib == fPCIDevice) continue;
+            for (uint32_t barOff = 0x10; barOff <= 0x24; barOff += 4) {
+                uint32_t b = sib->configRead32(barOff);
+                if (b == 0 || b == 0xFFFFFFFFU) continue;
+                if ((b & 0x1U) == 0U) {
+                    if ((b & 0x8U) != 0U) {
+                        IOLog("%s: resizeBar1: sibling %02x:%02x.%x owns prefetchable BAR at 0x%x (0x%08x)\n",
+                              kLogPrefix, sib->getBusNumber(), sib->getDeviceNumber(), sib->getFunctionNumber(), barOff, b);
+                        sibIter->release();
+                        IOLockUnlock(fResetLock);
+                        return kIOReturnUnsupported;
+                    }
+                    if ((b & 0x6U) == 0x4U) {
+                        barOff += 4; /* Skip upper 32 bits of 64-bit BAR */
+                    }
+                }
+            }
+        }
+        sibIter->release();
+    }
+
+    /* 3. Locate PCIe Extended Capability 0x0015 (Resizable BAR) */
+    uint16_t rebarOff = 0;
+    uint32_t extPtr = 0x100;
+    for (int guard = 0; guard < 64 && extPtr >= 0x100 && extPtr < 0x1000; guard++) {
+        uint32_t hdr = fPCIDevice->configRead32(extPtr);
+        if (hdr == 0 || hdr == 0xFFFFFFFFU) break;
+        if ((hdr & 0xFFFFU) == 0x0015U) {
+            rebarOff = static_cast<uint16_t>(extPtr);
+            break;
+        }
+        uint32_t next = (hdr >> 20) & 0xFFCU;
+        if (next == 0) break;
+        extPtr = next;
+    }
+    if (rebarOff == 0) {
+        IOLog("%s: resizeBar1: ReBAR extended capability (0x0015) not found\n", kLogPrefix);
+        IOLockUnlock(fResetLock);
+        return kIOReturnUnsupported;
+    }
+
+    uint32_t firstCtrl = fPCIDevice->configRead32(rebarOff + 8);
+    uint32_t numRebarEntries = (firstCtrl >> 5) & 0x7U;
+    if (numRebarEntries == 0) numRebarEntries = 1;
+    if (numRebarEntries > 6) numRebarEntries = 6;
+
+    uint16_t rebarCtrlOff = 0;
+    uint32_t rebarCap = 0;
+    for (uint32_t e = 0; e < numRebarEntries; e++) {
+        uint32_t capOff = rebarOff + 4 + 8 * e;
+        uint32_t ctrlOff = rebarOff + 8 + 8 * e;
+        uint32_t c = fPCIDevice->configRead32(ctrlOff);
+        if ((c & 0x7U) == 1U) { /* BAR1 */
+            rebarCtrlOff = static_cast<uint16_t>(ctrlOff);
+            rebarCap = fPCIDevice->configRead32(capOff);
+            break;
+        }
+    }
+    if (rebarCtrlOff == 0) {
+        IOLog("%s: resizeBar1: ReBAR entry for BAR1 not found\n", kLogPrefix);
+        IOLockUnlock(fResetLock);
+        return kIOReturnUnsupported;
+    }
+    if (sizeCode > 23U || (rebarCap & (1U << (sizeCode + 4U))) == 0U) {
+        IOLog("%s: resizeBar1: size %llu MB (code=%u) not advertised in ReBAR Cap=0x%08x\n",
+              kLogPrefix, targetSizeMB, sizeCode, rebarCap);
+        IOLockUnlock(fResetLock);
+        return kIOReturnUnsupported;
+    }
+
+    /* 4. Choose target prefetchable window & BAR1/BAR2 addresses */
+    uint64_t newBar1Pci = 0, newBar1Cpu = 0;
+    uint64_t newBar2Pci = 0, newBar2Cpu = 0;
+    uint64_t bar2Align = (fOrigBar2Len > (1ULL << 20)) ? fOrigBar2Len : (1ULL << 20);
+
+    if (targetBytes == fOrigBar1Len) {
+        newBar1Pci = fOrigBar1Pci;
+        newBar1Cpu = fOrigBar1Cpu;
+        newBar2Pci = fOrigBar2Pci;
+        newBar2Cpu = fOrigBar2Cpu;
+    } else if (targetBytes <= (512ULL << 20)) {
+        newBar1Pci = rebarAlignUp(pref32.pciBase, targetBytes);
+        newBar2Pci = rebarAlignUp(newBar1Pci + targetBytes, bar2Align);
+        if (newBar2Pci + fOrigBar2Len > pref32.pciBase + pref32.size) {
+            IOLog("%s: resizeBar1: %llu MB does not fit in pref32 window\n", kLogPrefix, targetSizeMB);
+            IOLockUnlock(fResetLock);
+            return kIOReturnNoSpace;
+        }
+        newBar1Cpu = pref32.cpuBase + (newBar1Pci - pref32.pciBase);
+        newBar2Cpu = pref32.cpuBase + (newBar2Pci - pref32.pciBase);
+    } else {
+        if (pref64.size == 0) {
+            IOLog("%s: resizeBar1: no 64-bit prefetchable window on root port\n", kLogPrefix);
+            IOLockUnlock(fResetLock);
+            return kIOReturnUnsupported;
+        }
+        newBar1Pci = rebarAlignUp(pref64.pciBase, targetBytes);
+        newBar2Pci = rebarAlignUp(newBar1Pci + targetBytes, bar2Align);
+        if (newBar2Pci + fOrigBar2Len > pref64.pciBase + pref64.size) {
+            IOLog("%s: resizeBar1: %llu MB + BAR2 does not fit in pref64 (%llu MB)\n",
+                  kLogPrefix, targetSizeMB, pref64.size >> 20);
+            IOLockUnlock(fResetLock);
+            return kIOReturnNoSpace;
+        }
+        newBar1Cpu = pref64.cpuBase + (newBar1Pci - pref64.pciBase);
+        newBar2Cpu = pref64.cpuBase + (newBar2Pci - pref64.pciBase);
+    }
+
+    uint64_t newWinBasePci = newBar1Pci;
+    uint64_t newWinEndPci  = rebarAlignUp(newBar2Pci + fOrigBar2Len, 1ULL << 20) - 1ULL;
+
+    /* 5. Prepare custom IODeviceMemory descriptors BEFORE touching hardware */
+    bool isStockRestore = (targetBytes == fOrigBar1Len && newBar1Cpu == fOrigBar1Cpu && newBar2Cpu == fOrigBar2Cpu);
+    IODeviceMemory *newMem1 = nullptr;
+    IODeviceMemory *newMem2 = nullptr;
+    if (!isStockRestore) {
+        newMem1 = IODeviceMemory::withRange(static_cast<IOPhysicalAddress>(newBar1Cpu),
+                                            static_cast<IOPhysicalLength>(targetBytes));
+        newMem2 = IODeviceMemory::withRange(static_cast<IOPhysicalAddress>(newBar2Cpu),
+                                            static_cast<IOPhysicalLength>(fOrigBar2Len));
+        if (!newMem1 || !newMem2) {
+            if (newMem1) newMem1->release();
+            if (newMem2) newMem2->release();
+            IOLockUnlock(fResetLock);
+            return kIOReturnNoMemory;
+        }
+    }
+
+    /* Release cached kernel mappings for BAR1/BAR2 under fMMIOLock */
+    IOLockLock(fMMIOLock);
+    for (uint32_t b = 1; b <= 2; b++) {
+        if (fBarMaps[b]) {
+            fBarMaps[b]->release();
+            fBarMaps[b] = nullptr;
+        }
+    }
+    IOLockUnlock(fMMIOLock);
+
+    /* Save previous active state in case we must roll back */
+    bool prevValid = fActiveRebarValid;
+    uint16_t prevCtrlOff = fActiveRebarCtrlOff;
+    uint32_t prevSizeCode = fActiveRebarSizeCode;
+    uint64_t prevB1Pci = fActiveBar1Pci, prevB1Cpu = fActiveBar1Cpu, prevB1Len = fActiveBar1Len;
+    uint64_t prevB2Pci = fActiveBar2Pci, prevB2Cpu = fActiveBar2Cpu, prevB2Len = fActiveBar2Len;
+    uint64_t prevWBase = fActiveWinBasePci, prevWEnd = fActiveWinEndPci;
+
+    fActiveRebarCtrlOff  = rebarCtrlOff;
+    fActiveRebarSizeCode = sizeCode;
+    fActiveBar1Pci       = newBar1Pci;
+    fActiveBar1Cpu       = newBar1Cpu;
+    fActiveBar1Len       = targetBytes;
+    fActiveBar2Pci       = newBar2Pci;
+    fActiveBar2Cpu       = newBar2Cpu;
+    fActiveBar2Len       = fOrigBar2Len;
+    fActiveWinBasePci    = newWinBasePci;
+    fActiveWinEndPci     = newWinEndPci;
+
+    IOReturn hwRet = programBarLayoutLocked();
+    if (hwRet != kIOReturnSuccess) {
+        IOLog("%s: resizeBar1(%llu MB) failed (0x%x) — rolling back to previous layout\n",
+              kLogPrefix, targetSizeMB, hwRet);
+        if (prevValid) {
+            fActiveRebarCtrlOff  = prevCtrlOff;
+            fActiveRebarSizeCode = prevSizeCode;
+            fActiveBar1Pci = prevB1Pci; fActiveBar1Cpu = prevB1Cpu; fActiveBar1Len = prevB1Len;
+            fActiveBar2Pci = prevB2Pci; fActiveBar2Cpu = prevB2Cpu; fActiveBar2Len = prevB2Len;
+            fActiveWinBasePci = prevWBase; fActiveWinEndPci = prevWEnd;
+        } else {
+            fActiveRebarCtrlOff  = rebarCtrlOff;
+            fActiveRebarSizeCode = static_cast<uint32_t>(__builtin_ctzll(fOrigBar1Len >> 20));
+            fActiveBar1Pci = fOrigBar1Pci; fActiveBar1Cpu = fOrigBar1Cpu; fActiveBar1Len = fOrigBar1Len;
+            fActiveBar2Pci = fOrigBar2Pci; fActiveBar2Cpu = fOrigBar2Cpu; fActiveBar2Len = fOrigBar2Len;
+            fActiveWinBasePci = fOrigBar1Pci;
+            fActiveWinEndPci  = rebarAlignUp(fOrigBar2Pci + fOrigBar2Len, 1ULL << 20) - 1ULL;
+        }
+        (void)programBarLayoutLocked();
+        if (newMem1) newMem1->release();
+        if (newMem2) newMem2->release();
+        IOLockUnlock(fResetLock);
+        return hwRet;
+    }
+
+    IOLockLock(fMMIOLock);
+    if (fCustomBarMem[1]) { fCustomBarMem[1]->release(); fCustomBarMem[1] = nullptr; }
+    if (fCustomBarMem[2]) { fCustomBarMem[2]->release(); fCustomBarMem[2] = nullptr; }
+    if (isStockRestore) {
+        fActiveRebarValid = false;
+    } else {
+        fCustomBarMem[1] = newMem1;
+        fCustomBarMem[2] = newMem2;
+        fActiveRebarValid = true;
+    }
+    IOLockUnlock(fMMIOLock);
+
+    IOLog("%s: ReBAR resized BAR1 -> %llu MB (pci=0x%llx cpu=0x%llx), BAR2 -> %llu MB (pci=0x%llx cpu=0x%llx), win=[0x%llx..0x%llx]\n",
+          kLogPrefix, targetSizeMB, newBar1Pci, newBar1Cpu,
+          fOrigBar2Len >> 20, newBar2Pci, newBar2Cpu,
+          newWinBasePci, newWinEndPci);
+
+    if (outInfo) {
+        fillDeviceInfo(outInfo);
+    }
+    IOLockUnlock(fResetLock);
     return kIOReturnSuccess;
 }
 

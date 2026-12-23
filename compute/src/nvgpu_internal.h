@@ -15,6 +15,7 @@
 /* The broker must propagate a reset fallback to the launcher. */
 int nvgpu_ctx_destroy_checked(NVGPUContext *ctx);
 int nvgpu_vk_close_checked(NVGPUContext *ctx);
+void nvgpu_try_auto_rebar(NVGPUClient *c);
 
 /* Opaque Vulkan KMD runtime state attached to NVGPUContext */
 typedef struct NVGPUVkState NVGPUVkState;

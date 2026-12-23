@@ -166,6 +166,7 @@ IOReturn NVGPUUserClient::externalMethod(uint32_t selector,
         /* 13: SetBusControl  */ { &NVGPUUserClient::sDispatch, 2, 0, 0, 0 },
         /* 14: GetPCIePath    */ { &NVGPUUserClient::sDispatch, 0, 0, 0, sizeof(NVGPUPCIePathInfo) },
         /* 15: TunePCIe       */ { &NVGPUUserClient::sDispatch, 2, 0, 0, sizeof(NVGPUPCIePathInfo) },
+        /* 16: ResizeBar      */ { &NVGPUUserClient::sDispatch, 1, 0, 0, sizeof(NVGPUDeviceInfo) },
     };
 
     if (selector >= kNVGPUMethodCount) {
@@ -202,6 +203,7 @@ IOReturn NVGPUUserClient::sDispatch(OSObject *target, void *reference, IOExterna
         case kNVGPUMethodSetBusControl:   return self->methodSetBusControl(args);
         case kNVGPUMethodGetPCIePath:     return self->methodGetPCIePath(args);
         case kNVGPUMethodTunePCIe:        return self->methodTunePCIe(args);
+        case kNVGPUMethodResizeBar:       return self->methodResizeBar(args);
         default:                          return kIOReturnUnsupported;
     }
 }
@@ -496,6 +498,7 @@ IOReturn NVGPUUserClient::registerDMABuffer(IOMemoryDescriptor *desc, bool isKer
 
     fTotalDMABytes += size;
     fActiveDMACount++;
+    fDriver->noteDMACountDelta(1);
     uint64_t totalAfter = fTotalDMABytes;
     IOLockUnlock(fDMALock);
 
@@ -600,6 +603,9 @@ void NVGPUUserClient::releaseDMAEntryLocked(NVGPUDMAEntry *entry) {
     }
     if (fActiveDMACount > 0) {
         fActiveDMACount--;
+        if (fDriver) {
+            fDriver->noteDMACountDelta(-1);
+        }
     }
     bzero(entry, sizeof(*entry));
 }
@@ -793,6 +799,20 @@ IOReturn NVGPUUserClient::methodTunePCIe(IOExternalMethodArguments *args) {
     IOReturn ret = fDriver->tunePCIeLink(reqMPS, reqMRRS, outPath);
     if (ret == kIOReturnSuccess) {
         args->structureOutputSize = sizeof(NVGPUPCIePathInfo);
+    }
+    return ret;
+}
+
+IOReturn NVGPUUserClient::methodResizeBar(IOExternalMethodArguments *args) {
+    uint64_t targetSizeMB = args->scalarInput[0];
+    NVGPUDeviceInfo *outInfo = reinterpret_cast<NVGPUDeviceInfo *>(args->structureOutput);
+    IOReturn ret = fDriver->resizeBar1(targetSizeMB, outInfo);
+    if (ret == kIOReturnSuccess) {
+        IOLockLock(fDMALock);
+        outInfo->total_dma_bytes = fTotalDMABytes;
+        outInfo->active_dma_count = fActiveDMACount;
+        IOLockUnlock(fDMALock);
+        args->structureOutputSize = sizeof(NVGPUDeviceInfo);
     }
     return ret;
 }
