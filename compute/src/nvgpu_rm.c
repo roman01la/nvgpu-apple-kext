@@ -10,6 +10,7 @@
 
 #include "nvgpu_rm.h"
 
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -300,16 +301,6 @@ static void vram_write_pramin(NVGPUGsp *gsp, uint64_t vram_pa, const void *src, 
     bar0_wr32(gsp, 0x10FD40U, old_win);
 }
 
-static inline void vram_wr64_pramin(NVGPUGsp *gsp, uint64_t vram_pa, uint64_t val) {
-    uint32_t old_win = bar0_rd32(gsp, 0x10FD40U);
-    bar0_wr32(gsp, 0x10FD40U, (uint32_t)(vram_pa >> 16));
-    uint32_t woff = (uint32_t)(vram_pa & 0xFFFFU);
-    *(volatile uint32_t *)(gsp->bar0 + 0x700000U + woff)     = (uint32_t)(val & 0xFFFFFFFFULL);
-    *(volatile uint32_t *)(gsp->bar0 + 0x700000U + woff + 4) = (uint32_t)(val >> 32);
-    __sync_synchronize();
-    bar0_wr32(gsp, 0x10FD40U, old_win);
-}
-
 static inline uint32_t next_handle(NVGPURm *rm) {
     return rm->next_handle++;
 }
@@ -520,16 +511,91 @@ static inline uint64_t mmu_make_pte_sparse(void) {
     return (1ULL << 3);
 }
 
-static int mmu_alloc_page(NVGPUMmu *mmu, uint64_t **out_va, uint64_t *out_pa) {
-    if (mmu->next_page >= NVGPU_MMU_POOL_PAGES) {
-        fprintf(stderr, "[mmu] page table pool exhausted (%u pages)\n", NVGPU_MMU_POOL_PAGES);
-        return -1;
+static inline uint32_t mmu_pa_to_idx(const NVGPUMmu *mmu, uint64_t pa) {
+    return (uint32_t)((pa - mmu->pool_vram_pa) >> 12);
+}
+
+static void mmu_zero_vram(NVGPUMmu *mmu, uint64_t vram_pa, uint64_t size) {
+    if (mmu->bar1_pool_cpu != NULL &&
+        vram_pa >= mmu->pool_vram_pa &&
+        size <= mmu->bar1_pool_size &&
+        vram_pa - mmu->pool_vram_pa <= mmu->bar1_pool_size - size &&
+        ((vram_pa | size) & 7ULL) == 0ULL) {
+        volatile uint64_t *dst = (volatile uint64_t *)(mmu->bar1_pool_cpu + (vram_pa - mmu->pool_vram_pa));
+        uint64_t n = size >> 3;
+        for (uint64_t i = 0; i < n; i++)
+            dst[i] = 0ULL;
+        mmu->bar1_wc_dirty = true;
+        return;
     }
-    uint32_t idx = mmu->next_page++;
+    vram_zero_pramin(mmu->gsp, vram_pa, size);
+}
+
+static void mmu_write_vram(NVGPUMmu *mmu, uint64_t vram_pa, const void *src, uint64_t size) {
+    if (mmu->bar1_pool_cpu != NULL &&
+        vram_pa >= mmu->pool_vram_pa &&
+        size <= mmu->bar1_pool_size &&
+        vram_pa - mmu->pool_vram_pa <= mmu->bar1_pool_size - size &&
+        ((vram_pa | size) & 7ULL) == 0ULL) {
+        volatile uint64_t *dst = (volatile uint64_t *)(mmu->bar1_pool_cpu + (vram_pa - mmu->pool_vram_pa));
+        const uint64_t *s64 = (const uint64_t *)src;
+        uint64_t n = size >> 3;
+        for (uint64_t i = 0; i < n; i++)
+            dst[i] = s64[i];
+        mmu->bar1_wc_dirty = true;
+        return;
+    }
+    vram_write_pramin(mmu->gsp, vram_pa, src, size);
+}
+
+static void mmu_retire_page(NVGPUMmu *mmu, uint64_t pa) {
+    if (!mmu || pa < mmu->pool_vram_pa) return;
+    uint32_t idx = mmu_pa_to_idx(mmu, pa);
+    if (idx == 0U || idx >= NVGPU_MMU_POOL_PAGES) return;
+    if (mmu->pt4k_live) mmu->pt4k_live[idx] = 0U;
+    if (mmu->retired_pages && mmu->retired_page_count < NVGPU_MMU_POOL_PAGES) {
+        mmu->retired_pages[mmu->retired_page_count++] = idx;
+    }
+}
+
+static void mmu_reclaim_retired(NVGPUMmu *mmu) {
+    if (!mmu || !mmu->retired_pages || !mmu->free_pages) return;
+    uint32_t cnt = mmu->retired_page_count;
+    for (uint32_t i = 0; i < cnt; i++) {
+        if (mmu->free_page_count < NVGPU_MMU_POOL_PAGES) {
+            mmu->free_pages[mmu->free_page_count++] = mmu->retired_pages[i];
+        }
+    }
+    mmu->retired_page_count = 0U;
+}
+
+void nvgpu_mmu_attach_bar1_pool(NVGPURm *rm, volatile uint8_t *bar1_va, uint64_t size) {
+    if (!rm) return;
+    if (bar1_va == NULL && rm->mmu.bar1_wc_dirty) {
+        __sync_synchronize();
+        if (rm->gsp && rm->gsp->bar0) (void)bar0_rd32(rm->gsp, 0x00000000U);
+        rm->mmu.bar1_wc_dirty = false;
+    }
+    rm->mmu.bar1_pool_cpu  = bar1_va;
+    rm->mmu.bar1_pool_size = (bar1_va != NULL) ? size : 0ULL;
+}
+
+static int mmu_alloc_page(NVGPUMmu *mmu, uint64_t **out_va, uint64_t *out_pa) {
+    uint32_t idx = 0U;
+    if (mmu->free_pages && mmu->free_page_count > 0U) {
+        idx = mmu->free_pages[--mmu->free_page_count];
+    } else {
+        if (mmu->next_page >= NVGPU_MMU_POOL_PAGES) {
+            fprintf(stderr, "[mmu] page table pool exhausted (%u pages)\n", NVGPU_MMU_POOL_PAGES);
+            return -1;
+        }
+        idx = mmu->next_page++;
+    }
+    if (mmu->pt4k_live) mmu->pt4k_live[idx] = 0U;
     uint8_t *va = mmu->shadow_mem + (size_t)idx * 4096U;
     uint64_t pa = mmu->pool_vram_pa + (uint64_t)idx * 4096ULL;
     memset(va, 0, 4096U);
-    vram_zero_pramin(mmu->gsp, pa, 4096U);
+    mmu_zero_vram(mmu, pa, 4096U);
     *out_va = (uint64_t *)va;
     *out_pa = pa;
     return 0;
@@ -553,7 +619,7 @@ static int mmu_walk_or_alloc_pde(NVGPUMmu *mmu, uint64_t *table, uint32_t idx, u
         if (mmu_alloc_page(mmu, &next_va, &next_pa) != 0) return -1;
         uint64_t pde = mmu_make_pde_vidmem(next_pa);
         table[idx] = pde;
-        vram_wr64_pramin(mmu->gsp, mmu_va_to_pa(mmu, &table[idx]), pde);
+        mmu_write_vram(mmu, mmu_va_to_pa(mmu, &table[idx]), &pde, 8ULL);
         *out_next = next_va;
         return 0;
     }
@@ -567,13 +633,26 @@ static int mmu_init(NVGPUMmu *mmu, NVGPURm *rm) {
     mmu->client = rm->client;
     mmu->gsp    = rm->gsp;
     uint64_t pool_bytes = (uint64_t)NVGPU_MMU_POOL_PAGES * 4096ULL;
-    mmu->shadow_mem = (uint8_t *)calloc(1, pool_bytes);
-    if (!mmu->shadow_mem) return -1;
-    mmu->pool_vram_pa = align_up(rm->vram_cursor, 65536ULL);
+    mmu->shadow_mem    = (uint8_t *)calloc(1, pool_bytes);
+    mmu->pt4k_live     = (uint16_t *)calloc(NVGPU_MMU_POOL_PAGES, sizeof(uint16_t));
+    mmu->free_pages    = (uint32_t *)calloc(NVGPU_MMU_POOL_PAGES, sizeof(uint32_t));
+    mmu->retired_pages = (uint32_t *)calloc(NVGPU_MMU_POOL_PAGES, sizeof(uint32_t));
+    if (!mmu->shadow_mem || !mmu->pt4k_live || !mmu->free_pages || !mmu->retired_pages) {
+        free(mmu->retired_pages);
+        free(mmu->free_pages);
+        free(mmu->pt4k_live);
+        free(mmu->shadow_mem);
+        memset(mmu, 0, sizeof(*mmu));
+        return -1;
+    }
+    mmu->pool_vram_pa = align_up(rm->vram_cursor, 2ULL * 1024ULL * 1024ULL);
     rm->vram_cursor   = mmu->pool_vram_pa + pool_bytes;
     if (mmu_alloc_page(mmu, &mmu->pd4_va, &mmu->pd4_pa) != 0) {
+        free(mmu->retired_pages);
+        free(mmu->free_pages);
+        free(mmu->pt4k_live);
         free(mmu->shadow_mem);
-        mmu->shadow_mem = NULL;
+        memset(mmu, 0, sizeof(*mmu));
         return -1;
     }
     /* Start GPU VAs at 256 MB (well above NULL & RM reserved low range) */
@@ -582,6 +661,9 @@ static int mmu_init(NVGPUMmu *mmu, NVGPURm *rm) {
 }
 
 static void mmu_destroy(NVGPUMmu *mmu) {
+    free(mmu->retired_pages);
+    free(mmu->free_pages);
+    free(mmu->pt4k_live);
     free(mmu->shadow_mem);
     memset(mmu, 0, sizeof(*mmu));
 }
@@ -729,23 +811,92 @@ void nvgpu_mmu_free_va(NVGPURm *rm, uint64_t gpu_va, uint64_t size) {
                     gpu_va & ~0xFFFULL, align_up(size, 4096ULL));
 }
 
-int nvgpu_mmu_invalidate_tlb(NVGPURm *rm) {
-    /* Hardware HubMMU TLB + PDE cache invalidate (NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE)
-     * TRIGGER(31) | SYS_MEMBAR(6) | ALL_PDB(1) | ALL_VA(0) = 0x80000043 */
-    bar0_wr32(rm->gsp, 0xB830B0U, 0x80000043U);
-    /* Wait briefly for HubMMU invalidate to commit */
-    usleep(50);
-
-    CtrlDmaInvalidateTlbParams p = {
-        .hVASpace = rm->h_vaspace,
-        .flags    = 1U /* ALL_TRUE */
-    };
-    uint32_t st = 0;
-    int rc = nvgpu_rm_ctrl(rm, rm->h_device, CTRL_CMD_DMA_INVALIDATE_TLB, &p, sizeof(p), &st);
-    if (rc != 0) {
-        fprintf(stderr, "[mmu] NV0080_CTRL_CMD_DMA_INVALIDATE_TLB failed: status=0x%x\n", st);
+static bool mmu_rpc_tlb_enabled(void) {
+    static int s_en = -1;
+    if (s_en < 0) {
+        const char *e = getenv("NVGPU_MMU_RPC_TLB");
+        s_en = (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
     }
+    return s_en != 0;
+}
+
+static int mmu_wait_tlb_idle(NVGPUGsp *gsp, uint32_t timeout_us) {
+    const uint64_t timeout_ns = (uint64_t)timeout_us * 1000ULL;
+    uint64_t start_ns = 0ULL;
+    uint32_t iter = 0U;
+    for (;;) {
+        uint32_t v = bar0_rd32(gsp, 0xB830B0U);
+        if ((v & 0x80000000U) == 0U) return 0;
+        if ((++iter & 63U) == 0U) {
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t now_ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+            if (start_ns == 0ULL) {
+                start_ns = now_ns;
+            } else {
+                uint64_t elapsed_ns = now_ns - start_ns;
+                if (elapsed_ns >= timeout_ns) return -1;
+                if (elapsed_ns >= 200000ULL) sched_yield();
+            }
+        }
+    }
+}
+
+int nvgpu_mmu_invalidate_tlb(NVGPURm *rm) {
+    if (!rm || !rm->gsp || !rm->gsp->bar0) return -1;
+    /* Flush any pending WC BAR1 page-table writes to GDDR7 before HubMMU invalidation. */
+    if (rm->mmu.bar1_wc_dirty) {
+        __sync_synchronize();
+        (void)bar0_rd32(rm->gsp, 0x00000000U);
+        rm->mmu.bar1_wc_dirty = false;
+    }
+
+    int rc = 0;
+    /* Hardware HubMMU TLB + PDE cache invalidate (NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE):
+     * TRIGGER(31) | ACK_GLOBALLY(7) | SYS_MEMBAR(6) | ALL_PDB(1) | ALL_VA(0) = 0x800000C3U.
+     * Matches open-gpu-kernel-modules kgmmuCommitTlbInvalidate_GB100/_TU102. */
+    int hw_rc = mmu_wait_tlb_idle(rm->gsp, 5000U);
+    if (hw_rc == 0) {
+        bar0_wr32(rm->gsp, 0xB830B0U, 0x800000C3U);
+        hw_rc = mmu_wait_tlb_idle(rm->gsp, 5000U);
+    }
+
+    if (hw_rc != 0 || mmu_rpc_tlb_enabled()) {
+        if (hw_rc != 0) {
+            static uint32_t s_tlb_warn = 0U;
+            uint32_t wn = __atomic_fetch_add(&s_tlb_warn, 1U, __ATOMIC_RELAXED);
+            if (wn < 5U || (wn % 100U) == 0U) {
+                fprintf(stderr, "[mmu] HW HubMMU TLB invalidate timeout (count=%u), falling back to GSP RPC\n", wn + 1U);
+            }
+        }
+        CtrlDmaInvalidateTlbParams p = {
+            .hVASpace = rm->h_vaspace,
+            .flags    = 1U /* ALL_TRUE */
+        };
+        uint32_t st = 0;
+        rc = nvgpu_rm_ctrl(rm, rm->h_device, CTRL_CMD_DMA_INVALIDATE_TLB, &p, sizeof(p), &st);
+        if (rc != 0) {
+            fprintf(stderr, "[mmu] NV0080_CTRL_CMD_DMA_INVALIDATE_TLB failed: status=0x%x\n", st);
+        }
+    }
+    mmu_reclaim_retired(&rm->mmu);
+    __atomic_store_n(&rm->tlb_dirty, 0, __ATOMIC_RELEASE);
+    rm->tlb_inv_count++;
     return rc;
+}
+
+void nvgpu_mmu_mark_tlb_dirty(NVGPURm *rm) {
+    if (!rm) return;
+    __atomic_store_n(&rm->tlb_dirty, 1, __ATOMIC_RELEASE);
+}
+
+bool nvgpu_mmu_is_tlb_dirty(const NVGPURm *rm) {
+    return rm && __atomic_load_n(&rm->tlb_dirty, __ATOMIC_ACQUIRE) != 0;
+}
+
+int nvgpu_mmu_flush_tlb_if_dirty(NVGPURm *rm) {
+    if (!rm || __atomic_load_n(&rm->tlb_dirty, __ATOMIC_ACQUIRE) == 0) return 0;
+    return nvgpu_mmu_invalidate_tlb(rm);
 }
 
 static inline uint64_t mmu_make_big_pde_vidmem(uint64_t pt64k_pa) {
@@ -805,17 +956,17 @@ static int mmu_ensure_pt64k(NVGPUMmu *mmu, uint64_t *dpde, uint64_t **out_pt64k)
         for (uint32_t i = 0; i < 32U; i++) {
             pt64k[i] = attrs | ((base_pa + (uint64_t)i * 65536ULL) & 0x000FFFFFFFFFF000ULL);
         }
-        vram_write_pramin(mmu->gsp, pt_pa, pt64k, 256ULL);
+        mmu_write_vram(mmu, pt_pa, pt64k, 256ULL);
     } else if (old_lo == mmu_make_pte_sparse()) {
         for (uint32_t i = 0; i < 32U; i++) {
             pt64k[i] = mmu_make_pte_sparse();
         }
-        vram_write_pramin(mmu->gsp, pt_pa, pt64k, 256ULL);
+        mmu_write_vram(mmu, pt_pa, pt64k, 256ULL);
     }
 
     dpde[0] = mmu_make_big_pde_vidmem(pt_pa);
     dpde[1] = (2ULL << 3); /* PCF_SMALL = INVALID_ATS_NOT_ALLOWED */
-    vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
+    mmu_write_vram(mmu, mmu_va_to_pa(mmu, dpde), dpde, 16ULL);
     *out_pt64k = pt64k;
     return 0;
 }
@@ -833,6 +984,7 @@ static int mmu_ensure_pt4k(NVGPUMmu *mmu, uint64_t *dpde, uint64_t **out_pt4k) {
 
     uint64_t old_lo = dpde[0];
     const uint64_t sparse = mmu_make_pte_sparse();
+    uint16_t live = 0U;
     if (mmu_dpde_has_pt64k(old_lo)) {
         /* Expand existing 32 x 64 KB entries into 512 x 4 KB entries */
         const uint64_t *pt64k = mmu_pa_to_va(mmu, old_lo & 0x000FFFFFFFFFFF00ULL);
@@ -845,15 +997,17 @@ static int mmu_ensure_pt4k(NVGPUMmu *mmu, uint64_t *dpde, uint64_t **out_pt4k) {
                 for (uint32_t k = 0; k < 16U; k++) {
                     pt4k[j * 16U + k] = attrs | ((base_pa + (uint64_t)k * 4096ULL) & 0x000FFFFFFFFFF000ULL);
                 }
+                live += 16U;
                 any = true;
             } else if (e == sparse) {
                 for (uint32_t k = 0; k < 16U; k++) {
                     pt4k[j * 16U + k] = sparse;
                 }
+                live += 16U;
                 any = true;
             }
         }
-        if (any) vram_write_pramin(mmu->gsp, pt_pa, pt4k, 4096ULL);
+        if (any) mmu_write_vram(mmu, pt_pa, pt4k, 4096ULL);
     } else if ((old_lo & 1ULL) != 0ULL) {
         /* Preserve existing 2 MB mapping across all 512 x 4 KB pages */
         uint64_t base_pa = old_lo & 0x000FFFFFFFFFF000ULL;
@@ -861,18 +1015,21 @@ static int mmu_ensure_pt4k(NVGPUMmu *mmu, uint64_t *dpde, uint64_t **out_pt4k) {
         for (uint32_t i = 0; i < 512U; i++) {
             pt4k[i] = attrs | ((base_pa + (uint64_t)i * 4096ULL) & 0x000FFFFFFFFFF000ULL);
         }
-        vram_write_pramin(mmu->gsp, pt_pa, pt4k, 4096ULL);
+        live = 512U;
+        mmu_write_vram(mmu, pt_pa, pt4k, 4096ULL);
     } else if (old_lo == sparse) {
         /* Preserve existing 2 MB sparse mapping across all 512 x 4 KB pages */
         for (uint32_t i = 0; i < 512U; i++) {
             pt4k[i] = sparse;
         }
-        vram_write_pramin(mmu->gsp, pt_pa, pt4k, 4096ULL);
+        live = 512U;
+        mmu_write_vram(mmu, pt_pa, pt4k, 4096ULL);
     }
 
+    if (mmu->pt4k_live) mmu->pt4k_live[mmu_pa_to_idx(mmu, pt_pa)] = live;
     dpde[0] = (2ULL << 3); /* INVALID_ATS_NOT_ALLOWED */
     dpde[1] = mmu_make_pde_vidmem(pt_pa);
-    vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
+    mmu_write_vram(mmu, mmu_va_to_pa(mmu, dpde), dpde, 16ULL);
     *out_pt4k = pt4k;
     return 0;
 }
@@ -906,9 +1063,15 @@ int nvgpu_mmu_map_ex(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
         const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
         const uint64_t page64k = 65536ULL;
         if (rem >= page2m && (cur_va & (page2m - 1ULL)) == 0 && (cur_pa & (page2m - 1ULL)) == 0) {
+            uint64_t old_pt4k_pa = mmu_dpde_has_pt4k(dpde[1])
+                                   ? (dpde[1] & 0x000FFFFFFFFFF000ULL) : 0ULL;
             dpde[0] = mmu_make_pte_ex(cur_pa, aperture, pte_kind);
             dpde[1] = 0;
-            vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
+            mmu_write_vram(mmu, mmu_va_to_pa(mmu, dpde), dpde, 16ULL);
+            if (old_pt4k_pa != 0ULL) {
+                mmu_retire_page(mmu, old_pt4k_pa);
+                rm->pt4k_reclaim_count++;
+            }
             rm->mmu_2m_count++;
             cur_va += page2m;
             cur_pa += page2m;
@@ -932,27 +1095,32 @@ int nvgpu_mmu_map_ex(NVGPURm *rm, uint64_t gpu_va, uint64_t phys_addr,
                 pti64++;
             }
             rm->mmu_64k_count += (uint64_t)(pti64 - pti64_start);
-            vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt64k[pti64_start]),
-                              &pt64k[pti64_start], (uint64_t)(pti64 - pti64_start) * 8ULL);
+            mmu_write_vram(mmu, mmu_va_to_pa(mmu, &pt64k[pti64_start]),
+                           &pt64k[pti64_start], (uint64_t)(pti64 - pti64_start) * 8ULL);
             continue;
         }
 
         /* Otherwise map 4 KB pages via SMALL page table (dpde[1]) */
         uint64_t *pt4k = NULL;
         if (mmu_ensure_pt4k(mmu, dpde, &pt4k) != 0) return -1;
+        uint64_t pt4k_pa = dpde[1] & 0x000FFFFFFFFFF000ULL;
+        uint16_t *live = mmu->pt4k_live ? &mmu->pt4k_live[mmu_pa_to_idx(mmu, pt4k_pa)] : NULL;
 
         uint32_t pti = (uint32_t)((cur_va >> 12) & 0x1FFULL);
         uint32_t pti_start = pti;
         while (rem > 0 && pti < 512U) {
-            pt4k[pti] = mmu_make_pte_ex(cur_pa, aperture, pte_kind);
+            uint64_t old = pt4k[pti];
+            uint64_t nw  = mmu_make_pte_ex(cur_pa, aperture, pte_kind);
+            if (live && old == 0ULL && nw != 0ULL) (*live)++;
+            pt4k[pti] = nw;
             cur_va += 4096ULL;
             cur_pa += 4096ULL;
             rem    -= 4096ULL;
             pti++;
         }
         rm->mmu_4k_count += (uint64_t)(pti - pti_start);
-        vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt4k[pti_start]),
-                          &pt4k[pti_start], (uint64_t)(pti - pti_start) * 8ULL);
+        mmu_write_vram(mmu, mmu_va_to_pa(mmu, &pt4k[pti_start]),
+                       &pt4k[pti_start], (uint64_t)(pti - pti_start) * 8ULL);
     }
 
     __sync_synchronize();
@@ -1001,11 +1169,16 @@ int nvgpu_mmu_map_sparse(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool inval
         if (mmu_walk_or_alloc_pde(mmu, pd1, i1, &pd0) != 0) return -1;
 
         uint64_t *dpde = &pd0[i0 * 2U];
-        if (rem >= page2m && (cur_va & (page2m - 1ULL)) == 0 &&
-            !mmu_dpde_has_pt4k(dpde[1])) {
+        if (rem >= page2m && (cur_va & (page2m - 1ULL)) == 0) {
+            uint64_t old_pt4k_pa = mmu_dpde_has_pt4k(dpde[1])
+                                   ? (dpde[1] & 0x000FFFFFFFFFF000ULL) : 0ULL;
             dpde[0] = sparse_pte;
             dpde[1] = 0;
-            vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
+            mmu_write_vram(mmu, mmu_va_to_pa(mmu, dpde), dpde, 16ULL);
+            if (old_pt4k_pa != 0ULL) {
+                mmu_retire_page(mmu, old_pt4k_pa);
+                rm->pt4k_reclaim_count++;
+            }
             cur_va += page2m;
             rem    -= page2m;
             continue;
@@ -1024,24 +1197,27 @@ int nvgpu_mmu_map_sparse(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool inval
                 rem    -= page64k;
                 pti64++;
             }
-            vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt64k[pti64_start]),
-                              &pt64k[pti64_start], (uint64_t)(pti64 - pti64_start) * 8ULL);
+            mmu_write_vram(mmu, mmu_va_to_pa(mmu, &pt64k[pti64_start]),
+                           &pt64k[pti64_start], (uint64_t)(pti64 - pti64_start) * 8ULL);
             continue;
         }
 
         uint64_t *pt4k = NULL;
         if (mmu_ensure_pt4k(mmu, dpde, &pt4k) != 0) return -1;
+        uint64_t pt4k_pa = dpde[1] & 0x000FFFFFFFFFF000ULL;
+        uint16_t *live = mmu->pt4k_live ? &mmu->pt4k_live[mmu_pa_to_idx(mmu, pt4k_pa)] : NULL;
 
         uint32_t pti = (uint32_t)((cur_va >> 12) & 0x1FFULL);
         uint32_t pti_start = pti;
         while (rem > 0 && pti < 512U) {
+            if (live && pt4k[pti] == 0ULL && sparse_pte != 0ULL) (*live)++;
             pt4k[pti] = sparse_pte;
             cur_va += 4096ULL;
             rem    -= 4096ULL;
             pti++;
         }
-        vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt4k[pti_start]),
-                          &pt4k[pti_start], (uint64_t)(pti - pti_start) * 8ULL);
+        mmu_write_vram(mmu, mmu_va_to_pa(mmu, &pt4k[pti_start]),
+                       &pt4k[pti_start], (uint64_t)(pti - pti_start) * 8ULL);
     }
 
     __sync_synchronize();
@@ -1055,7 +1231,7 @@ int nvgpu_mmu_unmap(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate
     NVGPUMmu *mmu = &rm->mmu;
     uint64_t cur_va = gpu_va & ~0xFFFULL;
     uint64_t rem = align_up(size + (gpu_va & 0xFFFULL), 4096ULL);
-    const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
+    const uint64_t page2m  = 2ULL * 1024ULL * 1024ULL;
     const uint64_t page64k = 65536ULL;
 
     while (rem > 0) {
@@ -1066,16 +1242,40 @@ int nvgpu_mmu_unmap(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate
         uint32_t i0 = (uint32_t)((cur_va >> 21) & 0xFFULL);
 
         uint64_t e4 = mmu->pd4_va[i4];
-        if (((e4 >> 1) & 3ULL) == 0ULL) { cur_va += 4096ULL; rem = (rem > 4096ULL) ? (rem - 4096ULL) : 0; continue; }
+        if (((e4 >> 1) & 3ULL) == 0ULL) {
+            uint64_t span = (1ULL << 56);
+            uint64_t step = span - (cur_va & (span - 1ULL));
+            if (step >= rem) break;
+            cur_va += step; rem -= step;
+            continue;
+        }
         uint64_t *pd3 = mmu_pa_to_va(mmu, e4 & 0x000FFFFFFFFFF000ULL);
         uint64_t e3 = pd3[i3];
-        if (((e3 >> 1) & 3ULL) == 0ULL) { cur_va += 4096ULL; rem = (rem > 4096ULL) ? (rem - 4096ULL) : 0; continue; }
+        if (((e3 >> 1) & 3ULL) == 0ULL) {
+            uint64_t span = (1ULL << 47);
+            uint64_t step = span - (cur_va & (span - 1ULL));
+            if (step >= rem) break;
+            cur_va += step; rem -= step;
+            continue;
+        }
         uint64_t *pd2 = mmu_pa_to_va(mmu, e3 & 0x000FFFFFFFFFF000ULL);
         uint64_t e2 = pd2[i2];
-        if (((e2 >> 1) & 3ULL) == 0ULL) { cur_va += 4096ULL; rem = (rem > 4096ULL) ? (rem - 4096ULL) : 0; continue; }
+        if (((e2 >> 1) & 3ULL) == 0ULL) {
+            uint64_t span = (1ULL << 38);
+            uint64_t step = span - (cur_va & (span - 1ULL));
+            if (step >= rem) break;
+            cur_va += step; rem -= step;
+            continue;
+        }
         uint64_t *pd1 = mmu_pa_to_va(mmu, e2 & 0x000FFFFFFFFFF000ULL);
         uint64_t e1 = pd1[i1];
-        if (((e1 >> 1) & 3ULL) == 0ULL) { cur_va += 4096ULL; rem = (rem > 4096ULL) ? (rem - 4096ULL) : 0; continue; }
+        if (((e1 >> 1) & 3ULL) == 0ULL) {
+            uint64_t span = (1ULL << 29);
+            uint64_t step = span - (cur_va & (span - 1ULL));
+            if (step >= rem) break;
+            cur_va += step; rem -= step;
+            continue;
+        }
         uint64_t *pd0 = mmu_pa_to_va(mmu, e1 & 0x000FFFFFFFFFF000ULL);
 
         uint64_t *dpde = &pd0[i0 * 2U];
@@ -1085,7 +1285,7 @@ int nvgpu_mmu_unmap(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate
             if ((cur_va & (page2m - 1ULL)) == 0 && rem >= page2m) {
                 dpde[0] = 0;
                 dpde[1] = 0;
-                vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, dpde), dpde, 16);
+                mmu_write_vram(mmu, mmu_va_to_pa(mmu, dpde), dpde, 16ULL);
                 cur_va += page2m;
                 rem    -= page2m;
                 continue;
@@ -1099,15 +1299,21 @@ int nvgpu_mmu_unmap(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate
             if ((cur_va & (page64k - 1ULL)) == 0 && rem >= page64k) {
                 uint64_t *pt64k = mmu_pa_to_va(mmu, dpde[0] & 0x000FFFFFFFFFFF00ULL);
                 uint32_t pti64 = (uint32_t)((cur_va >> 16) & 0x1FULL);
-                uint32_t pti64_start = pti64;
+                uint32_t first_dirty = 32U, last_dirty = 0U;
                 while (rem >= page64k && pti64 < 32U) {
-                    pt64k[pti64] = 0;
+                    if (pt64k[pti64] != 0ULL) {
+                        pt64k[pti64] = 0ULL;
+                        if (pti64 < first_dirty) first_dirty = pti64;
+                        last_dirty = pti64;
+                    }
                     cur_va += page64k;
                     rem    -= page64k;
                     pti64++;
                 }
-                vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt64k[pti64_start]),
-                                  &pt64k[pti64_start], (uint64_t)(pti64 - pti64_start) * 8ULL);
+                if (first_dirty <= last_dirty) {
+                    mmu_write_vram(mmu, mmu_va_to_pa(mmu, &pt64k[first_dirty]),
+                                   &pt64k[first_dirty], (uint64_t)(last_dirty - first_dirty + 1U) * 8ULL);
+                }
                 continue;
             }
             /* Sub-64 KB unmap inside a PT_64K slot: split to 4 KB PT first */
@@ -1116,20 +1322,37 @@ int nvgpu_mmu_unmap(NVGPURm *rm, uint64_t gpu_va, uint64_t size, bool invalidate
         }
         /* Otherwise clear 4 KB PTEs in small PT */
         if (mmu_dpde_has_pt4k(dpde[1])) {
-            uint64_t *pt4k = mmu_pa_to_va(mmu, dpde[1] & 0x000FFFFFFFFFF000ULL);
+            uint64_t pt4k_pa = dpde[1] & 0x000FFFFFFFFFF000ULL;
+            uint64_t *pt4k = mmu_pa_to_va(mmu, pt4k_pa);
+            uint16_t *live = mmu->pt4k_live ? &mmu->pt4k_live[mmu_pa_to_idx(mmu, pt4k_pa)] : NULL;
             uint32_t pti = (uint32_t)((cur_va >> 12) & 0x1FFULL);
-            uint32_t pti_start = pti;
+            uint32_t first_dirty = 512U, last_dirty = 0U;
             while (rem > 0 && pti < 512U) {
-                pt4k[pti] = 0;
+                if (pt4k[pti] != 0ULL) {
+                    pt4k[pti] = 0ULL;
+                    if (live && *live > 0U) (*live)--;
+                    if (pti < first_dirty) first_dirty = pti;
+                    last_dirty = pti;
+                }
                 cur_va += 4096ULL;
                 rem    -= 4096ULL;
                 pti++;
             }
-            vram_write_pramin(mmu->gsp, mmu_va_to_pa(mmu, &pt4k[pti_start]),
-                              &pt4k[pti_start], (uint64_t)(pti - pti_start) * 8ULL);
+            if (live && *live == 0U) {
+                dpde[0] = 0ULL;
+                dpde[1] = 0ULL;
+                mmu_write_vram(mmu, mmu_va_to_pa(mmu, dpde), dpde, 16ULL);
+                mmu_retire_page(mmu, pt4k_pa);
+                rm->pt4k_reclaim_count++;
+            } else if (first_dirty <= last_dirty) {
+                mmu_write_vram(mmu, mmu_va_to_pa(mmu, &pt4k[first_dirty]),
+                               &pt4k[first_dirty], (uint64_t)(last_dirty - first_dirty + 1U) * 8ULL);
+            }
         } else {
-            cur_va += 4096ULL;
-            rem    -= 4096ULL;
+            uint64_t step = page2m - (cur_va & (page2m - 1ULL));
+            if (step >= rem) break;
+            cur_va += step;
+            rem    -= step;
         }
     }
     __sync_synchronize();
@@ -1635,6 +1858,63 @@ static void gpfifo_emit_gpget_marker(NVGPUChannel *ch) {
     ch->gp_last_marked_put = ch->gp_total_put;
 }
 
+void nvgpu_rm_dump_chram(NVGPURm *rm, const NVGPUChannel *ch, const char *tag) {
+    if (!rm || !rm->gsp || !rm->gsp->bar0 || !ch) return;
+    uint32_t base = (ch->engine_type < 32U) ? rm->eng_chram_pri[ch->engine_type] : 0U;
+    if (base == 0U) {
+        fprintf(stderr, "[fault-diag] %s chid=%u et=%u chram=N/A gp_done=%llu gp_put=%llu\n",
+                tag ? tag : "ch", ch->chid, ch->engine_type,
+                (unsigned long long)gpfifo_read_completed(ch),
+                (unsigned long long)ch->gp_total_put);
+        return;
+    }
+    uint32_t v = bar0_rd32(rm->gsp, base + ch->chid * 4U);
+    fprintf(stderr,
+            "[fault-diag] %s chid=%u et=%u CHRAM(0x%x)=0x%08x [EN=%u NEXT=%u BUSY=%u PBDMA_FLT=%u ENG_FLT=%u ON_PBDMA=%u ON_ENG=%u PEND=%u CTX_RLD=%u PBDMA_BUSY=%u ENG_BUSY=%u ACQ_FAIL=%u] gp_done=%llu gp_put=%llu\n",
+            tag ? tag : "ch", ch->chid, ch->engine_type, base + ch->chid * 4U, v,
+            (v >> 1) & 1U, (v >> 2) & 1U, (v >> 3) & 1U, (v >> 4) & 1U,
+            (v >> 5) & 1U, (v >> 6) & 1U, (v >> 7) & 1U, (v >> 8) & 1U,
+            (v >> 9) & 1U, (v >> 10) & 1U, (v >> 11) & 1U, (v >> 12) & 1U,
+            (unsigned long long)gpfifo_read_completed(ch),
+            (unsigned long long)ch->gp_total_put);
+}
+
+void nvgpu_rm_dump_fault_diag(NVGPURm *rm, const NVGPUChannel *ch, const char *reason) {
+    if (!rm || !rm->gsp || !rm->gsp->bar0) return;
+    NVGPUGsp *gsp = rm->gsp;
+    uint32_t addr_lo = bar0_rd32(gsp, 0xB83080U);
+    uint32_t addr_hi = bar0_rd32(gsp, 0xB83084U);
+    uint32_t inst_lo = bar0_rd32(gsp, 0xB83088U);
+    uint32_t inst_hi = bar0_rd32(gsp, 0xB8308CU);
+    uint32_t info    = bar0_rd32(gsp, 0xB83090U);
+    uint32_t status  = bar0_rd32(gsp, 0xB83094U);
+    uint32_t fb_lo   = bar0_rd32(gsp, 0xB83000U);
+    uint32_t fb_hi   = bar0_rd32(gsp, 0xB83004U);
+    uint32_t fb_get  = bar0_rd32(gsp, 0xB83008U);
+    uint32_t fb_put  = bar0_rd32(gsp, 0xB8300CU);
+    uint32_t fb_sz   = bar0_rd32(gsp, 0xB83010U);
+    uint64_t fault_va = ((uint64_t)addr_hi << 32) | addr_lo;
+    fprintf(stderr,
+            "[fault-diag] reason=%s VF_MMU_FAULT: va=0x%016llx (lo=0x%08x hi=0x%08x) "
+            "inst=0x%08x_%08x info=0x%08x status=0x%08x | "
+            "FB0: lo=0x%08x hi=0x%08x get=0x%08x put=0x%08x sz=0x%08x\n",
+            reason ? reason : "unknown",
+            (unsigned long long)fault_va, addr_lo, addr_hi,
+            inst_hi, inst_lo, info, status,
+            fb_lo, fb_hi, fb_get, fb_put, fb_sz);
+    if (ch) {
+        uint64_t gp_done = gpfifo_read_completed(ch);
+        uint32_t userd_put = ch->userd ? ch->userd[0x8C / 4U] : 0U;
+        fprintf(stderr,
+                "[fault-diag] chid=%u engine_type=%u gp_put=%u userd_gpput=%u gp_done=%llu gp_total_put=%llu\n",
+                ch->chid, ch->engine_type, ch->gp_put, userd_put,
+                (unsigned long long)gp_done, (unsigned long long)ch->gp_total_put);
+        nvgpu_rm_dump_chram(rm, ch, reason);
+    }
+    fflush(stderr);
+    nvgpu_gsp_drain_events(gsp);
+}
+
 static int gpfifo_wait_space(NVGPURm *rm, NVGPUChannel *ch, uint32_t needed) {
     const uint64_t usable = (uint64_t)(NVGPU_GPFIFO_ENTRIES - NVGPU_GPFIFO_RESERVE);
     if ((uint64_t)needed >= usable) return -1;
@@ -1660,6 +1940,7 @@ static int gpfifo_wait_space(NVGPURm *rm, NVGPUChannel *ch, uint32_t needed) {
             fprintf(stderr, "[ch] GPFIFO ring full timeout (chid=%u done=%llu total_put=%llu put=%u need=%u)\n",
                     ch->chid, (unsigned long long)gp_done, (unsigned long long)ch->gp_total_put,
                     ch->gp_put, needed);
+            nvgpu_rm_dump_fault_diag(rm, ch, "gpfifo_full_timeout");
             return -1;
         }
         usleep(20);
@@ -1689,6 +1970,18 @@ int nvgpu_channel_push_gpfifo(NVGPURm *rm, NVGPUChannel *ch,
         uint32_t nwords = entries[i].size_bytes >> 2;
         if (nwords == 0) continue;
         if ((addr & 3ULL) != 0ULL || (entries[i].size_bytes & 3U) != 0U) return -1;
+
+        /* If this entry is followed by one or more no_prefetch entries (e.g.
+         * indirect pushbuffer data completing an incomplete 1INC method),
+         * reserve GPFIFO space for the whole sequence up front so
+         * gpfifo_wait_space() never injects a GPGet marker mid-method. */
+        if (!entries[i].no_prefetch && i + 1U < count && entries[i + 1U].no_prefetch) {
+            uint32_t pair_slots = 2U;
+            for (uint32_t j = i + 1U; j < count && entries[j].no_prefetch; j++) {
+                pair_slots += 2U;
+            }
+            if (gpfifo_wait_space(rm, ch, pair_slots) != 0) return -1;
+        }
 
         /* Split segments > 2097151 DWORDs (8 MB - 4 B) if ever needed */
         uint64_t cur_addr = addr;
@@ -1979,6 +2272,10 @@ int nvgpu_rm_init(NVGPURm *rm, NVGPUGsp *gsp) {
                     fprintf(stderr, "[eng][%2u] et=%2u (0x%02x) host=%u rl=%u rlPri=0x%x chram=0x%x inst=%u reset=%u\n",
                             i, et, et, e->engineData[12], e->engineData[13], e->engineData[11],
                             e->engineData[14], e->engineData[1], e->engineData[4]);
+                }
+                if (e->engineData[12] /* isHostDriven */ && et < 32U) {
+                    rm->eng_rl_pri[et]    = e->engineData[11];
+                    rm->eng_chram_pri[et] = e->engineData[14];
                 }
                 if (e->engineData[12] /* isHostDriven */ && et == 14U /* COPY5 */) {
                     rm->ce_rl_pri    = e->engineData[11];

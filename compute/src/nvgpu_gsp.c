@@ -1171,6 +1171,49 @@ int nvgpu_gsp_gmcapi(NVGPUGsp *gsp,
     return -1;
 }
 
+static void gsp_log_async_event(uint8_t nvdm_type, const uint8_t *rx_buf,
+                                uint32_t rx_sz, bool include_routine) {
+    if (nvdm_type == NVDM_TYPE_RM_RPC && rx_sz >= sizeof(RpcMessageHeaderV03)) {
+        const RpcMessageHeaderV03 *rh = (const RpcMessageHeaderV03 *)rx_buf;
+        if (!include_routine && (rh->function == 4124U || rh->function == 4108U))
+            return;
+        fprintf(stderr, "[gsp-event] RM_RPC func=%u (0x%x) len=%u res=0x%x seq=%u\n",
+                rh->function, rh->function, rh->length, rh->rpc_result, rh->sequence);
+        uint32_t pay = (rx_sz > sizeof(RpcMessageHeaderV03))
+                       ? (rx_sz - (uint32_t)sizeof(RpcMessageHeaderV03)) : 0U;
+        const uint32_t *w = (const uint32_t *)rh->data;
+        uint32_t nw = pay / 4U;
+        uint32_t show_nw = nw > 32U ? 32U : nw;
+        if (show_nw > 0) {
+            fprintf(stderr, "            words:");
+            for (uint32_t k = 0; k < show_nw; k++) fprintf(stderr, " 0x%08x", w[k]);
+            fprintf(stderr, "\n");
+        }
+        /* Scan entire payload for NVDEC/NVENC error codes (0x30000000..0x3000ffff) or Falcon mailbox info */
+        for (uint32_t k = 0; k < nw; k++) {
+            if ((w[k] & 0xFFFF0000U) == 0x30000000U) {
+                fprintf(stderr, "            [rc-err] word[%u] (off=0x%x): 0x%08x\n", k, k * 4U, w[k]);
+            }
+        }
+        /* Print any printable ASCII runs (>= 8 chars) anywhere in the payload */
+        uint32_t run = 0;
+        for (uint32_t k = 0; k <= pay; k++) {
+            bool ok = (k < pay) && (rh->data[k] >= 0x20 && rh->data[k] < 0x7f);
+            if (ok) {
+                run++;
+            } else {
+                if (run >= 8) {
+                    fprintf(stderr, "            ascii[0x%x]: \"%.*s\"\n", k - run, (int)run, (const char *)(rh->data + k - run));
+                }
+                run = 0;
+            }
+        }
+    } else {
+        fprintf(stderr, "[gsp-event] nvdm_type=0x%02x rx_sz=%u\n", nvdm_type, rx_sz);
+    }
+    fflush(stderr);
+}
+
 int nvgpu_gsp_rm_rpc(NVGPUGsp *gsp,
                      uint32_t function,
                      const void *in_payload, uint32_t in_len,
@@ -1250,6 +1293,9 @@ int nvgpu_gsp_rm_rpc(NVGPUGsp *gsp,
                 free(rx_buf);
                 return 0;
             }
+            gsp_log_async_event(nvdm_type, rx_buf, rx_sz, false);
+        } else {
+            gsp_log_async_event(nvdm_type, rx_buf, rx_sz, false);
         }
     }
 
@@ -1273,41 +1319,7 @@ void nvgpu_gsp_drain_events(NVGPUGsp *gsp) {
         uint32_t rx_sz = 0;
         int got = msgq_recv_raw(gsp, &nvdm_type, rx_buf, GSP_MSG_ELEM_MAX, &rx_sz);
         if (got <= 0) break;
-        if (nvdm_type == NVDM_TYPE_RM_RPC && rx_sz >= sizeof(RpcMessageHeaderV03)) {
-            const RpcMessageHeaderV03 *rh = (const RpcMessageHeaderV03 *)rx_buf;
-            printf("[gsp-event] RM_RPC func=%u (0x%x) len=%u res=0x%x seq=%u\n",
-                   rh->function, rh->function, rh->length, rh->rpc_result, rh->sequence);
-            uint32_t pay = rx_sz - (uint32_t)sizeof(RpcMessageHeaderV03);
-            const uint32_t *w = (const uint32_t *)rh->data;
-            uint32_t nw = pay / 4U;
-            uint32_t show_nw = nw > 32U ? 32U : nw;
-            if (show_nw > 0) {
-                printf("            words:");
-                for (uint32_t k = 0; k < show_nw; k++) printf(" 0x%08x", w[k]);
-                printf("\n");
-            }
-            /* Scan entire payload for NVDEC/NVENC error codes (0x30000000..0x3000ffff) or Falcon mailbox info */
-            for (uint32_t k = 0; k < nw; k++) {
-                if ((w[k] & 0xFFFF0000U) == 0x30000000U) {
-                    printf("            [rc-err] word[%u] (off=0x%x): 0x%08x\n", k, k * 4U, w[k]);
-                }
-            }
-            /* Print any printable ASCII runs (>= 8 chars) anywhere in the payload */
-            uint32_t run = 0;
-            for (uint32_t k = 0; k <= pay; k++) {
-                bool ok = (k < pay) && (rh->data[k] >= 0x20 && rh->data[k] < 0x7f);
-                if (ok) {
-                    run++;
-                } else {
-                    if (run >= 8) {
-                        printf("            ascii[0x%x]: \"%.*s\"\n", k - run, (int)run, (const char *)(rh->data + k - run));
-                    }
-                    run = 0;
-                }
-            }
-        } else {
-            printf("[gsp-event] nvdm_type=0x%02x rx_sz=%u\n", nvdm_type, rx_sz);
-        }
+        gsp_log_async_event(nvdm_type, rx_buf, rx_sz, true);
     }
     free(rx_buf);
 }

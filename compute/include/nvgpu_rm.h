@@ -57,8 +57,16 @@ typedef struct NVGPUMmu {
     NVGPUClient   *client;
     NVGPUGsp      *gsp;
     uint8_t       *shadow_mem;  /* Host RAM mirror of VRAM page tables for fast CPU walks */
-    uint64_t       pool_vram_pa;/* Base physical GDDR7 VRAM address of page table pool */
+    uint64_t       pool_vram_pa;/* Base physical GDDR7 VRAM address of page table pool (2 MB aligned) */
+    volatile uint8_t *bar1_pool_cpu; /* Optional WC BAR1 mapping of page table pool */
+    uint64_t       bar1_pool_size;
+    bool           bar1_wc_dirty;
     uint32_t       next_page;   /* Next free 4 KB page index in pool */
+    uint16_t      *pt4k_live;   /* Live non-zero PTE count per 4 KB PT_4K page */
+    uint32_t      *free_pages;  /* Reusable page indices (safe after TLB invalidation) */
+    uint32_t       free_page_count;
+    uint32_t      *retired_pages;/* Freed page indices awaiting HubMMU TLB/PDE invalidation */
+    uint32_t       retired_page_count;
     uint64_t      *pt64k_cur_va;/* Sub-allocator for 256 B PT_64K tables (16 per 4 KB page) */
     uint64_t       pt64k_cur_pa;
     uint32_t       pt64k_rem_slots;
@@ -169,6 +177,8 @@ typedef struct NVGPURm {
     uint32_t ce_mthdbuf_size;
     uint32_t ce_chram_pri;
     uint32_t ce_rl_pri;
+    uint32_t eng_chram_pri[32];
+    uint32_t eng_rl_pri[32];
 
     /* Usable GDDR7 VRAM region (FB region 0) + dynamically growing coalescing free-lists */
     uint64_t        vram_base;
@@ -204,6 +214,9 @@ typedef struct NVGPURm {
     uint64_t       mmu_2m_count;
     uint64_t       mmu_64k_count;
     uint64_t       mmu_4k_count;
+    int            tlb_dirty;          /* Atomic flag: pending coalesced HubMMU TLB invalidate */
+    uint64_t       tlb_inv_count;      /* Total HubMMU TLB invalidations issued */
+    uint64_t       pt4k_reclaim_count; /* Empty PT_4K pages detached and retired */
 } NVGPURm;
 
 /* =========================================================================
@@ -262,10 +275,20 @@ void     nvgpu_mmu_free_va(NVGPURm *rm, uint64_t gpu_va, uint64_t size);
 /* Allocate/walk PD4..PD1 VRAM physical addresses covering a 512MB VA range */
 int nvgpu_mmu_get_pdes(NVGPURm *rm, uint64_t gpu_va, uint64_t out_pa[4]);
 
-/* Invalidate GPU MMU TLBs for h_vaspace */
-int nvgpu_mmu_invalidate_tlb(NVGPURm *rm);
+/* Attach/detach optional WC BAR1 mapping for the 2 MB-aligned MMU page-table pool */
+void nvgpu_mmu_attach_bar1_pool(NVGPURm *rm, volatile uint8_t *bar1_va, uint64_t size);
+
+/* Coalesced HubMMU TLB invalidation helpers */
+int  nvgpu_mmu_invalidate_tlb(NVGPURm *rm);
+void nvgpu_mmu_mark_tlb_dirty(NVGPURm *rm);
+bool nvgpu_mmu_is_tlb_dirty(const NVGPURm *rm);
+int  nvgpu_mmu_flush_tlb_if_dirty(NVGPURm *rm);
 void nvgpu_mmu_get_page_stats(NVGPURm *rm, uint64_t *pages_2m, uint64_t *pages_4k);
 void nvgpu_mmu_get_page_stats_ex(NVGPURm *rm, uint64_t *pages_2m, uint64_t *pages_64k, uint64_t *pages_4k);
+
+/* Dump VF_MMU_FAULT, VF_MMU_FB0, optional channel state, and GSP events to stderr */
+void nvgpu_rm_dump_chram(NVGPURm *rm, const NVGPUChannel *ch, const char *tag);
+void nvgpu_rm_dump_fault_diag(NVGPURm *rm, const NVGPUChannel *ch, const char *reason);
 
 /* Zero GDDR7 VRAM physical range via BAR0 PRAMIN */
 void nvgpu_vram_zero(NVGPURm *rm, uint64_t vram_pa, uint64_t size);

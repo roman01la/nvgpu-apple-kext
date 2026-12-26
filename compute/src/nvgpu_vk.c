@@ -156,6 +156,12 @@ typedef struct Bar1Slot {
     uint32_t num_slots;                              /* >0 on head slot only; 0 on tail slots */
 } Bar1Slot;
 
+typedef struct VkSemDiagRec {
+    uint32_t sem_id;
+    uint64_t value;
+    uint64_t submit_seq;
+} VkSemDiagRec;
+
 struct NVGPUVkChannel {
     NVGPUChannel           ch;
     NVGPUChannel          *ch_ptr; /* points to &ch or a borrowed RM copy channel */
@@ -168,6 +174,12 @@ struct NVGPUVkChannel {
     bool                   rm_alive;
     bool                   in_use;
     bool                   skip_l2_coh;
+    _Atomic uint32_t       copy5_queued_cnt;
+    uint64_t               diag_submit_seq;
+    VkSemDiagRec           diag_waits[16];
+    uint32_t               diag_wait_head;
+    VkSemDiagRec           diag_sigs[16];
+    uint32_t               diag_sig_head;
     _Atomic(struct ProfileQueue *) profile;
     struct NVGPUVkChannel *next;
 };
@@ -224,6 +236,8 @@ struct NVGPUVkState {
     uint32_t         bar1_num_pd0;
     uint32_t         bar1_total_hw_slots;
     uint32_t         bar1_num_slots;
+    uint32_t         bar1_mmu_slot_start;
+    uint32_t         bar1_mmu_slot_count;
     bool             bar1_probed;
     bool             bar1_ready;
     Bar1Slot        *bar1_slots;
@@ -1144,6 +1158,9 @@ static void *vk_copy5_thread_main(void *arg) {
 
         pthread_mutex_lock(&st->copy5_lock);
         st->copy5_inflight_chan = NULL;
+        if (item.chan) {
+            atomic_fetch_sub_explicit(&item.chan->copy5_queued_cnt, 1U, memory_order_release);
+        }
         pthread_cond_broadcast(&st->copy5_cond);
         pthread_mutex_unlock(&st->copy5_lock);
     }
@@ -1162,6 +1179,10 @@ static bool vk_copy5_ensure_thread_locked(NVGPUVkState *st) {
 
 static void vk_copy5_flush_chan(NVGPUVkState *st, NVGPUVkChannel *chan) {
     if (!st || !st->copy5_thread_started) return;
+    if (chan != NULL &&
+        atomic_load_explicit(&chan->copy5_queued_cnt, memory_order_acquire) == 0U) {
+        return;
+    }
     pthread_mutex_lock(&st->copy5_lock);
     for (;;) {
         bool found = (chan == NULL) ? (st->copy5_count > 0U || st->copy5_inflight_chan != NULL)
@@ -1200,6 +1221,11 @@ void nvgpu_vk_teardown_phase1_rm(NVGPUContext *ctx, bool channels_clean) {
     vk_copy5_stop(st);
     NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
     NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
+    if (rm) {
+        pthread_mutex_lock(&st->rm_lock);
+        nvgpu_mmu_attach_bar1_pool(rm, NULL, 0);
+        pthread_mutex_unlock(&st->rm_lock);
+    }
     if (channels_clean && rm && gsp && gsp->booted) {
         if (st->disp) {
             nvgpu_disp_shutdown_rm(st->disp);
@@ -1312,6 +1338,7 @@ void nvgpu_vk_teardown_phase3_dma(NVGPUContext *ctx) {
         }
         if (st->slabs[i].shm_fd >= 0) close(st->slabs[i].shm_fd);
     }
+    nvgpu_mmu_attach_bar1_pool(nvgpu_ctx_get_rm(ctx), NULL, 0);
     if (st->bar1_cpu) {
         nvgpu_unmap_bar(c, 1);
         st->bar1_cpu = NULL;
@@ -1320,6 +1347,17 @@ void nvgpu_vk_teardown_phase3_dma(NVGPUContext *ctx) {
         NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
         NVGPUGsp *gsp = nvgpu_ctx_get_gsp(ctx);
         bool cleared_any = false;
+        if (st->bar1_mmu_slot_count > 0U && st->bar1_pd0_pa[0]) {
+            uint64_t zero_dpde[2] = { 0ULL, 0ULL };
+            for (uint32_t s = 0; s < st->bar1_mmu_slot_count; s++) {
+                uint32_t hw = NVGPU_VK_BAR1_BASE_SLOT + st->bar1_mmu_slot_start + s;
+                if (hw < 256U) {
+                    nvgpu_vk_vram_write_pramin(ctx, st->bar1_pd0_pa[0] + (uint64_t)hw * 16ULL, zero_dpde, 16);
+                    cleared_any = true;
+                }
+            }
+            st->bar1_mmu_slot_count = 0U;
+        }
         for (uint32_t p = 0; p < st->bar1_num_pd0; p++) {
             if (st->bar1_pd0_owned[p] && st->bar1_pd0_pa[p]) {
                 uint64_t zero_pde = 0ULL;
@@ -1822,6 +1860,15 @@ void nvgpu_vk_va_free(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size) {
     pthread_mutex_unlock(&st->rm_lock);
 }
 
+static bool vk_mmu_defer_tlb_enabled(void) {
+    static int s_en = -1;
+    if (s_en < 0) {
+        const char *e = getenv("NVGPU_MMU_DEFER_TLB");
+        s_en = (e && e[0] == '0' && e[1] == '\0') ? 0 : 1;
+    }
+    return s_en != 0;
+}
+
 int nvgpu_vk_va_bind_mode(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_iova,
                           uint64_t size, bool is_gart, uint8_t gart_cache_mode,
                           uint8_t pte_kind, bool invalidate_tlb) {
@@ -1832,6 +1879,8 @@ int nvgpu_vk_va_bind_mode(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_i
     NVGPUVkState *st = vk_ensure_state(ctx);
     if (!st || size == 0) return -1;
     NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    const bool defer_tlb = invalidate_tlb && vk_mmu_defer_tlb_enabled();
+    const bool do_inv = invalidate_tlb && !defer_tlb;
 
     if (is_gart) {
         /* Handle both single-segment and multi-segment DART-pinned shm GART slabs */
@@ -1871,14 +1920,16 @@ int nvgpu_vk_va_bind_mode(NVGPUContext *ctx, uint64_t gpu_va, uint64_t phys_or_i
 
         pthread_mutex_lock(&st->rm_lock);
         int rc = (found && dma)
-                 ? vk_map_dma_to_mmu(rm, gpu_va, dma, slab_off, size, gart_ap, pte_kind, invalidate_tlb)
-                 : nvgpu_mmu_map_ex(rm, gpu_va, phys_or_iova, size, gart_ap, pte_kind, invalidate_tlb);
+                 ? vk_map_dma_to_mmu(rm, gpu_va, dma, slab_off, size, gart_ap, pte_kind, do_inv)
+                 : nvgpu_mmu_map_ex(rm, gpu_va, phys_or_iova, size, gart_ap, pte_kind, do_inv);
+        if (rc == 0 && defer_tlb) nvgpu_mmu_mark_tlb_dirty(rm);
         pthread_mutex_unlock(&st->rm_lock);
         return rc;
     }
 
     pthread_mutex_lock(&st->rm_lock);
-    int rc = nvgpu_mmu_map_ex(rm, gpu_va, phys_or_iova, size, NVGPU_MMU_APERTURE_VIDMEM, pte_kind, invalidate_tlb);
+    int rc = nvgpu_mmu_map_ex(rm, gpu_va, phys_or_iova, size, NVGPU_MMU_APERTURE_VIDMEM, pte_kind, do_inv);
+    if (rc == 0 && defer_tlb) nvgpu_mmu_mark_tlb_dirty(rm);
     pthread_mutex_unlock(&st->rm_lock);
     return rc;
 }
@@ -1903,10 +1954,13 @@ int nvgpu_vk_va_unbind(NVGPUContext *ctx, uint64_t gpu_va, uint64_t size,
     NVGPUVkState *st = vk_ensure_state(ctx);
     if (!st || size == 0) return -1;
     NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    const bool defer_tlb = invalidate_tlb && vk_mmu_defer_tlb_enabled();
+    const bool do_inv = invalidate_tlb && !defer_tlb;
 
     pthread_mutex_lock(&st->rm_lock);
-    int rc = sparse ? nvgpu_mmu_map_sparse(rm, gpu_va, size, invalidate_tlb)
-                    : nvgpu_mmu_unmap(rm, gpu_va, size, invalidate_tlb);
+    int rc = sparse ? nvgpu_mmu_map_sparse(rm, gpu_va, size, do_inv)
+                    : nvgpu_mmu_unmap(rm, gpu_va, size, do_inv);
+    if (rc == 0 && defer_tlb) nvgpu_mmu_mark_tlb_dirty(rm);
     pthread_mutex_unlock(&st->rm_lock);
     return rc;
 }
@@ -2363,12 +2417,79 @@ void nvgpu_vk_chan_destroy(NVGPUContext *ctx, NVGPUVkChannel *chan) {
     /* DART SAFETY: Keep chan->ch DMA buffers allocated in st->chan_list until Phase 3 after GPU FLR! */
 }
 
+static void vk_dump_chan_sem_diag(NVGPUContext *ctx, NVGPUVkState *st, NVGPUVkChannel *fault_chan) {
+    if (!ctx || !st || !fault_chan) return;
+    NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
+    uint32_t fc_id = fault_chan->ch_ptr ? fault_chan->ch_ptr->chid : 0U;
+    uint32_t wh = fault_chan->diag_wait_head;
+    uint32_t wcnt = wh < 16U ? wh : 16U;
+    fprintf(stderr, "[sem-diag] FAULT chid=%u last %u waits (newest first, submit_seq=%llu):\n",
+            fc_id, wcnt, (unsigned long long)fault_chan->diag_submit_seq);
+    for (uint32_t i = 0; i < wcnt; i++) {
+        const VkSemDiagRec *r = &fault_chan->diag_waits[(wh - 1U - i) & 15U];
+        uint64_t cur = (st->sem_pool_cpu && r->sem_id < NVGPU_VK_MAX_SEMS)
+                       ? *sem_cpu_ptr_for(st, r->sem_id) : 0ULL;
+        fprintf(stderr, "  wait[%2u] sub=%llu sem=%u target=%llu cur=%llu%s\n",
+                i, (unsigned long long)r->submit_seq, r->sem_id,
+                (unsigned long long)r->value, (unsigned long long)cur,
+                (cur < r->value) ? " UNSATISFIED!" : "");
+    }
+    uint32_t sh = fault_chan->diag_sig_head;
+    uint32_t scnt = sh < 8U ? sh : 8U;
+    fprintf(stderr, "[sem-diag] FAULT chid=%u last %u signals:\n", fc_id, scnt);
+    for (uint32_t i = 0; i < scnt; i++) {
+        const VkSemDiagRec *r = &fault_chan->diag_sigs[(sh - 1U - i) & 15U];
+        uint64_t cur = (st->sem_pool_cpu && r->sem_id < NVGPU_VK_MAX_SEMS)
+                       ? *sem_cpu_ptr_for(st, r->sem_id) : 0ULL;
+        fprintf(stderr, "  sig[%2u]  sub=%llu sem=%u target=%llu cur=%llu\n",
+                i, (unsigned long long)r->submit_seq, r->sem_id,
+                (unsigned long long)r->value, (unsigned long long)cur);
+    }
+    /* Unlocked snapshot only on fatal path to avoid deadlocking on copy5_lock or peer chan->lock. */
+    NVGPUVkChannel *inf = st->copy5_inflight_chan;
+    fprintf(stderr, "[sem-diag] copy5_q count=%u inflight_chid=%d\n",
+            st->copy5_count,
+            (inf && inf->ch_ptr) ? (int)inf->ch_ptr->chid : -1);
+    for (NVGPUVkChannel *c = st->chan_list; c; c = c->next) {
+        if (!c->in_use || !c->rm_alive || !c->ch_ptr) continue;
+        nvgpu_rm_dump_chram(rm, c->ch_ptr, (c == fault_chan) ? "FAULT_CH" : "PEER_CH");
+        uint32_t cwh = c->diag_wait_head;
+        uint32_t csh = c->diag_sig_head;
+        if (cwh > 0U) {
+            const VkSemDiagRec *rw = &c->diag_waits[(cwh - 1U) & 15U];
+            uint64_t cur = (st->sem_pool_cpu && rw->sem_id < NVGPU_VK_MAX_SEMS)
+                           ? *sem_cpu_ptr_for(st, rw->sem_id) : 0ULL;
+            fprintf(stderr, "  peer chid=%u newest_wait sub=%llu sem=%u target=%llu cur=%llu%s\n",
+                    c->ch_ptr->chid, (unsigned long long)rw->submit_seq, rw->sem_id,
+                    (unsigned long long)rw->value, (unsigned long long)cur,
+                    (cur < rw->value) ? " UNSATISFIED!" : "");
+        }
+        if (csh > 0U) {
+            const VkSemDiagRec *rs = &c->diag_sigs[(csh - 1U) & 15U];
+            uint64_t cur = (st->sem_pool_cpu && rs->sem_id < NVGPU_VK_MAX_SEMS)
+                           ? *sem_cpu_ptr_for(st, rs->sem_id) : 0ULL;
+            fprintf(stderr, "  peer chid=%u newest_sig  sub=%llu sem=%u target=%llu cur=%llu%s\n",
+                    c->ch_ptr->chid, (unsigned long long)rs->submit_seq, rs->sem_id,
+                    (unsigned long long)rs->value, (unsigned long long)cur,
+                    (cur < rs->value) ? " PENDING" : "");
+        }
+    }
+    fflush(stderr);
+}
+
 static int nvgpu_vk_chan_submit_now(NVGPUContext *ctx, NVGPUVkState *st, NVGPUVkChannel *chan,
                                     const NVGPUVkSemOp *waits, uint32_t wait_count,
                                     const NVGPUGpfifoEntry *execs, uint32_t exec_count,
                                     const NVGPUVkSemOp *signals, uint32_t signal_count) {
     NVGPURm *rm = nvgpu_ctx_get_rm(ctx);
     NVGPUChannel *hwch = chan->ch_ptr;
+    /* Coalesced HubMMU TLB invalidation BEFORE taking chan->lock to preserve lock ordering. */
+    if (nvgpu_mmu_is_tlb_dirty(rm)) {
+        pthread_mutex_lock(&st->rm_lock);
+        int tlb_rc = nvgpu_mmu_flush_tlb_if_dirty(rm);
+        pthread_mutex_unlock(&st->rm_lock);
+        if (tlb_rc != 0) return -1;
+    }
     pthread_mutex_lock(&chan->lock);
 
     /* Flush any write-combining BAR1 posted writes before pushing doorbell work */
@@ -2378,6 +2499,24 @@ static int nvgpu_vk_chan_submit_now(NVGPUContext *ctx, NVGPUVkState *st, NVGPUVk
     }
 
     int rc = 0;
+
+    uint64_t sseq = ++chan->diag_submit_seq;
+    if (waits) {
+        for (uint32_t i = 0; i < wait_count; i++) {
+            VkSemDiagRec *r = &chan->diag_waits[chan->diag_wait_head++ & 15U];
+            r->sem_id     = waits[i].sem_id;
+            r->value      = waits[i].value;
+            r->submit_seq = sseq;
+        }
+    }
+    if (signals) {
+        for (uint32_t i = 0; i < signal_count; i++) {
+            VkSemDiagRec *r = &chan->diag_sigs[chan->diag_sig_head++ & 15U];
+            r->sem_id     = signals[i].sem_id;
+            r->value      = signals[i].value;
+            r->submit_seq = sseq;
+        }
+    }
 
     /* 1. Hardware 64-bit semaphore waits (ACQ_STRICT_GEQ + SWITCH_TSG) */
     for (uint32_t i = 0; i < wait_count && rc == 0; i++) {
@@ -2469,6 +2608,7 @@ static int nvgpu_vk_chan_submit_now(NVGPUContext *ctx, NVGPUVkState *st, NVGPUVk
         nvgpu_channel_kick(rm, hwch);
     } else {
         if (timing) timing->failed = 1;
+        vk_dump_chan_sem_diag(ctx, st, chan);
         nvgpu_gsp_drain_events(rm->gsp);
     }
 
@@ -2532,6 +2672,7 @@ int nvgpu_vk_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
                 it->delay_us  = delay_us;
                 it->flush_gen = st->copy5_flush_gen;
                 st->copy5_count++;
+                atomic_fetch_add_explicit(&chan->copy5_queued_cnt, 1U, memory_order_release);
                 queued = true;
                 pthread_cond_signal(&st->copy5_cond);
             }
@@ -2565,50 +2706,55 @@ int nvgpu_vk_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
                 }
             }
         } else if (exec_count == 0U && wait_count == 0U && signal_count > 0U && signal_count <= 8U && signals != NULL) {
-            bool piggy = false;
-            pthread_mutex_lock(&st->copy5_lock);
-            bool has_pending = (st->copy5_inflight_chan == chan);
-            if (!has_pending) {
-                for (uint32_t i = 0; i < st->copy5_count; i++) {
-                    uint32_t idx = (st->copy5_head + i) & 15U;
-                    if (st->copy5_q[idx].chan == chan) { has_pending = true; break; }
+            if (atomic_load_explicit(&chan->copy5_queued_cnt, memory_order_acquire) != 0U) {
+                bool piggy = false;
+                pthread_mutex_lock(&st->copy5_lock);
+                bool has_pending = (st->copy5_inflight_chan == chan);
+                if (!has_pending) {
+                    for (uint32_t i = 0; i < st->copy5_count; i++) {
+                        uint32_t idx = (st->copy5_head + i) & 15U;
+                        if (st->copy5_q[idx].chan == chan) { has_pending = true; break; }
+                    }
+                }
+                if (has_pending && st->copy5_count < 16U) {
+                    uint32_t tail = (st->copy5_head + st->copy5_count) & 15U;
+                    struct Copy5Item *it = &st->copy5_q[tail];
+                    it->chan = chan;
+                    it->wait_count = 0U;
+                    it->exec_count = 0U;
+                    it->signal_count = signal_count;
+                    memcpy(it->signals, signals, signal_count * sizeof(NVGPUVkSemOp));
+                    it->delay_us  = 0U;
+                    it->flush_gen = st->copy5_flush_gen;
+                    st->copy5_count++;
+                    atomic_fetch_add_explicit(&chan->copy5_queued_cnt, 1U, memory_order_release);
+                    piggy = true;
+                    pthread_cond_signal(&st->copy5_cond);
+                }
+                pthread_mutex_unlock(&st->copy5_lock);
+                if (piggy) {
+                    atomic_fetch_add_explicit(&st->copy5_stat_piggyback, 1ULL, memory_order_relaxed);
+                    return 0;
+                }
+                uint64_t sn = atomic_fetch_add_explicit(&st->copy5_stat_skipped, 1ULL, memory_order_relaxed) + 1ULL;
+                if (vk_diag_metro_on() && (sn <= 5ULL || (sn % 200ULL) == 0ULL)) {
+                    pthread_mutex_lock(&st->copy5_lock);
+                    uint32_t qcnt_now = st->copy5_count;
+                    pthread_mutex_unlock(&st->copy5_lock);
+                    fprintf(stderr, "[copy5-delay] SKIP wait=%u exec=%u sig=%u qcnt=%u\n",
+                            wait_count, exec_count, signal_count, qcnt_now);
                 }
             }
-            if (has_pending && st->copy5_count < 16U) {
-                uint32_t tail = (st->copy5_head + st->copy5_count) & 15U;
-                struct Copy5Item *it = &st->copy5_q[tail];
-                it->chan = chan;
-                it->wait_count = 0U;
-                it->exec_count = 0U;
-                it->signal_count = signal_count;
-                memcpy(it->signals, signals, signal_count * sizeof(NVGPUVkSemOp));
-                it->delay_us  = 0U;
-                it->flush_gen = st->copy5_flush_gen;
-                st->copy5_count++;
-                piggy = true;
-                pthread_cond_signal(&st->copy5_cond);
-            }
-            pthread_mutex_unlock(&st->copy5_lock);
-            if (piggy) {
-                atomic_fetch_add_explicit(&st->copy5_stat_piggyback, 1ULL, memory_order_relaxed);
-                return 0;
-            }
-            uint64_t sn = atomic_fetch_add_explicit(&st->copy5_stat_skipped, 1ULL, memory_order_relaxed) + 1ULL;
-            if (vk_diag_metro_on() && (sn <= 5ULL || (sn % 200ULL) == 0ULL)) {
-                pthread_mutex_lock(&st->copy5_lock);
-                uint32_t qcnt_now = st->copy5_count;
-                pthread_mutex_unlock(&st->copy5_lock);
-                fprintf(stderr, "[copy5-delay] SKIP wait=%u exec=%u sig=%u qcnt=%u\n",
-                        wait_count, exec_count, signal_count, qcnt_now);
-            }
         } else {
-            uint64_t sn = atomic_fetch_add_explicit(&st->copy5_stat_skipped, 1ULL, memory_order_relaxed) + 1ULL;
-            if (vk_diag_metro_on() && (sn <= 5ULL || (sn % 200ULL) == 0ULL)) {
-                pthread_mutex_lock(&st->copy5_lock);
-                uint32_t qcnt_now = st->copy5_count;
-                pthread_mutex_unlock(&st->copy5_lock);
-                fprintf(stderr, "[copy5-delay] SKIP wait=%u exec=%u sig=%u qcnt=%u\n",
-                        wait_count, exec_count, signal_count, qcnt_now);
+            if (atomic_load_explicit(&chan->copy5_queued_cnt, memory_order_acquire) != 0U) {
+                uint64_t sn = atomic_fetch_add_explicit(&st->copy5_stat_skipped, 1ULL, memory_order_relaxed) + 1ULL;
+                if (vk_diag_metro_on() && (sn <= 5ULL || (sn % 200ULL) == 0ULL)) {
+                    pthread_mutex_lock(&st->copy5_lock);
+                    uint32_t qcnt_now = st->copy5_count;
+                    pthread_mutex_unlock(&st->copy5_lock);
+                    fprintf(stderr, "[copy5-delay] SKIP wait=%u exec=%u sig=%u qcnt=%u\n",
+                            wait_count, exec_count, signal_count, qcnt_now);
+                }
             }
         }
     }
@@ -2666,6 +2812,8 @@ int nvgpu_vk_chan_sync(NVGPUContext *ctx, NVGPUVkChannel *chan, uint32_t timeout
                 hw->chid, chan->sync_sem_id,
                 (unsigned long long)nvgpu_vk_sem_get(ctx, chan->sync_sem_id),
                 (unsigned long long)target, (unsigned long long)hw->gp_total_put);
+        nvgpu_rm_dump_fault_diag(nvgpu_ctx_get_rm(ctx), hw, "chan_drain_timeout");
+        vk_dump_chan_sem_diag(ctx, st, chan);
         pthread_mutex_unlock(&chan->lock);
     }
     return (rc == 0) ? 0 : -1;
@@ -3295,6 +3443,63 @@ static bool bar1_init_locked(NVGPUVkState *st) {
            pre_used_usable,
            high_test_slot ? "LOW+HIGH" : "LOW");
     fflush(stdout);
+
+    const char *mmu_bar1_env = getenv("NVGPU_MMU_BAR1_POOL");
+    const bool want_mmu_bar1 = !(mmu_bar1_env && mmu_bar1_env[0] == '0' && mmu_bar1_env[1] == '\0');
+    const uint64_t mmu_pool_bytes = (uint64_t)NVGPU_MMU_POOL_PAGES * 4096ULL;
+    const uint32_t mmu_pool_slots = (uint32_t)(mmu_pool_bytes >> 21);
+    const uint64_t page2m = 2ULL * 1024ULL * 1024ULL;
+    if (want_mmu_bar1 &&
+        usable_slots > mmu_pool_slots + 32U &&
+        rm->mmu.pool_vram_pa != 0ULL &&
+        (rm->mmu.pool_vram_pa & (page2m - 1ULL)) == 0ULL) {
+        uint32_t start = usable_slots - mmu_pool_slots;
+        bool all_free = true;
+        for (uint32_t s = 0; s < mmu_pool_slots; s++) {
+            if (st->bar1_slots[start + s].in_use) { all_free = false; break; }
+        }
+        if (all_free) {
+            for (uint32_t s = 0; s < mmu_pool_slots; s++) {
+                uint32_t hw = NVGPU_VK_BAR1_BASE_SLOT + start + s;
+                uint64_t pa = rm->mmu.pool_vram_pa + (uint64_t)s * page2m;
+                uint64_t dpde[2] = {
+                    1ULL | (0x10ULL << 3) | (pa & 0x000FFFFFFFFFF000ULL),
+                    0ULL
+                };
+                nvgpu_vk_vram_write_pramin(st->ctx, bar1_slot_dpde_pa(st, hw), dpde, 16);
+            }
+            vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+            usleep(50);
+            volatile uint8_t *pool_va = st->bar1_cpu + (uint64_t)(NVGPU_VK_BAR1_BASE_SLOT + start) * page2m;
+            uint64_t bar1_pd4_0 = *(volatile const uint64_t *)pool_va;
+            if (bar1_pd4_0 == rm->mmu.pd4_va[0]) {
+                for (uint32_t s = 0; s < mmu_pool_slots; s++) {
+                    st->bar1_slots[start + s].in_use = true;
+                    st->bar1_slots[start + s].num_slots = 0U;
+                }
+                st->bar1_mmu_slot_start = start;
+                st->bar1_mmu_slot_count = mmu_pool_slots;
+                pthread_mutex_lock(&st->rm_lock);
+                nvgpu_mmu_attach_bar1_pool(rm, pool_va, mmu_pool_bytes);
+                pthread_mutex_unlock(&st->rm_lock);
+                printf("[vk-bar1] Mapped %u MB MMU page-table pool into WC BAR1 (hw_slots %u..%u, self-test PASS!)\n",
+                       (unsigned)(mmu_pool_bytes >> 20),
+                       NVGPU_VK_BAR1_BASE_SLOT + start,
+                       NVGPU_VK_BAR1_BASE_SLOT + start + mmu_pool_slots - 1U);
+                fflush(stdout);
+            } else {
+                uint64_t zero_dpde[2] = { 0ULL, 0ULL };
+                for (uint32_t s = 0; s < mmu_pool_slots; s++) {
+                    uint32_t hw = NVGPU_VK_BAR1_BASE_SLOT + start + s;
+                    nvgpu_vk_vram_write_pramin(st->ctx, bar1_slot_dpde_pa(st, hw), zero_dpde, 16);
+                }
+                vk_bar0_wr32(gsp, 0xB830B0U, 0x80000043U);
+                usleep(50);
+                fprintf(stderr, "[vk-bar1] MMU pool BAR1 self-test mismatch: got 0x%016llx exp 0x%016llx (using PRAMIN fallback)\n",
+                        (unsigned long long)bar1_pd4_0, (unsigned long long)rm->mmu.pd4_va[0]);
+            }
+        }
+    }
     return true;
 
 fail_pd0:
@@ -3932,7 +4137,7 @@ void nvgpu_vk_diag_log_line(NVGPUContext *ctx) {
             "[diag] mode=%s dt=%.2f gpc_mhz=%.1f mclk_mhz=%.1f gpu%%=%d fb%%=%d pwr_w=%.1f temp=%dC "
             "pex_rc=%d(0x%x) pex_dtx=%u pex_drx=%u "
             "vram_used_mb=%.1f gart_used_mb=%.1f gart_allocs=%llu(%.1fMB) gart_binds=rw:%llu/ro:%llu/coh:%llu vram_allocs=%llu(%.1fMB) "
-            "bar1_slots=%u/peak=%u/ok=%llu/fail=%llu mmu_2m=%llu mmu_64k=%llu mmu_4k=%llu\n",
+            "bar1_slots=%u/peak=%u/ok=%llu/fail=%llu mmu_2m=%llu mmu_64k=%llu mmu_4k=%llu tlb_inv=%llu pt4k_rec=%llu\n",
             gmode == 0 ? "COH" : (gmode == 2 ? "ALL" : "SEL"), dt_s,
             ps.graphics_khz > 0 ? ps.graphics_khz / 1000.0 : -1.0,
             ps.memory_khz > 0 ? ps.memory_khz / 1000.0 : -1.0,
@@ -3954,6 +4159,8 @@ void nvgpu_vk_diag_log_line(NVGPUContext *ctx) {
             (unsigned long long)atomic_load(&st->bar1_alloc_fail),
             (unsigned long long)p2m,
             (unsigned long long)p64k,
-            (unsigned long long)p4k);
+            (unsigned long long)p4k,
+            (unsigned long long)rm->tlb_inv_count,
+            (unsigned long long)rm->pt4k_reclaim_count);
     fflush(stderr);
 }
