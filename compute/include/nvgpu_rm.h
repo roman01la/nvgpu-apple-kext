@@ -78,7 +78,7 @@ typedef struct NVGPUMmu {
 /* =========================================================================
  * GPFIFO + Pushbuffer Channel (used for Copy Engine and Compute Engine)
  * ========================================================================= */
-#define NVGPU_GPFIFO_ENTRIES 4096U
+#define NVGPU_GPFIFO_ENTRIES 16384U
 #define NVGPU_PB_SIZE        (512U * 1024U) /* 512 KB pushbuffer ring */
 
 #define NVGPU_CHANNEL_MAX_EXTRA_ENGINES 8U
@@ -179,6 +179,8 @@ typedef struct NVGPURm {
     uint32_t ce_rl_pri;
     uint32_t eng_chram_pri[32];
     uint32_t eng_rl_pri[32];
+    uint32_t ce_pce_mask[32];
+    uint16_t ce_caps[32];
 
     /* Usable GDDR7 VRAM region (FB region 0) + dynamically growing coalescing free-lists */
     uint64_t        vram_base;
@@ -329,6 +331,8 @@ void nvgpu_channel_free_dma(NVGPUClient *client, NVGPUChannel *ch);
 int  nvgpu_channel_push_gpfifo(NVGPURm *rm, NVGPUChannel *ch,
                                const NVGPUGpfifoEntry *entries, uint32_t count,
                                bool ring_doorbell);
+int  nvgpu_channel_gpfifo_try_reserve(NVGPURm *rm, NVGPUChannel *ch, uint32_t needed);
+void nvgpu_channel_dump_gpfifo_timeout(NVGPURm *rm, const NVGPUChannel *ch, uint32_t needed);
 int  nvgpu_channel_push_words(NVGPURm *rm, NVGPUChannel *ch,
                               const uint32_t *words, uint32_t nwords,
                               bool ring_doorbell);

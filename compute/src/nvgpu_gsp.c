@@ -1324,6 +1324,48 @@ void nvgpu_gsp_drain_events(NVGPUGsp *gsp) {
     free(rx_buf);
 }
 
+void nvgpu_gsp_dump_logs(NVGPUGsp *gsp, const char *tag) {
+    if (!gsp) return;
+    static bool dumped = false;
+    const char *lbl = tag ? tag : "fault";
+    if (gsp->bar0) {
+        fprintf(stderr,
+                "[gsp-log] (%s) MSGQ_HEAD=%u TAIL=%u rx_read=%u QUEUE_HEAD=%u TAIL=%u CPUCTL=0x%08x\n",
+                lbl,
+                bar0_rd32(gsp, REG_NV_PGSP_MSGQ_HEAD(0)),
+                bar0_rd32(gsp, REG_NV_PGSP_MSGQ_TAIL(0)),
+                gsp->rx_read_ptr,
+                bar0_rd32(gsp, REG_NV_PGSP_QUEUE_HEAD(0)),
+                bar0_rd32(gsp, REG_NV_PGSP_QUEUE_TAIL(0)),
+                bar0_rd32(gsp, REG_NV_PGSP_RISCV_CPUCTL));
+    }
+    const char *lnames[8] = {"LOGINIT","LOGINTR","LOGRM","LOGMNOC","LOGDBG","LOGROOT","LOGRMON","LOGKRNL"};
+    uint32_t n = gsp->num_dma_logs < 8U ? gsp->num_dma_logs : 8U;
+    for (uint32_t i = 0; i < n; i++) {
+        if (!gsp->dma_logs[i].mapped_ptr || gsp->dma_logs[i].mapped_size < 0x1000)
+            continue;
+        const size_t sz = gsp->dma_logs[i].mapped_size;
+        const size_t start = ((i <= 3 || i == 6) && sz > 0x3000) ? (0x3000 / 8) : 0;
+        const uint64_t *p = (const uint64_t *)gsp->dma_logs[i].mapped_ptr;
+        if (i == 1 || i == 2 || i == 4) {
+            fprintf(stderr, "[gsp-log] (%s) %-8s put=%llu mapped=%zu\n",
+                    lbl, lnames[i], (unsigned long long)p[start], sz);
+        }
+        if (!dumped && (i == 1 || i == 2)) {
+            char lpath[128];
+            snprintf(lpath, sizeof(lpath), "/tmp/nvgpu_fault_%s.bin", lnames[i]);
+            FILE *lf = fopen(lpath, "wb");
+            if (lf) {
+                fwrite(gsp->dma_logs[i].mapped_ptr, 1, sz, lf);
+                fclose(lf);
+                fprintf(stderr, "[gsp-log] (%s) saved %s (%zu B) -> %s\n", lbl, lnames[i], sz, lpath);
+            }
+        }
+    }
+    dumped = true;
+    fflush(stderr);
+}
+
 /* =========================================================================
  * Main Blackwell GB205/GB202 Cold-Boot Sequence
  * ========================================================================= */

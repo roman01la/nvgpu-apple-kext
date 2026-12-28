@@ -25,7 +25,7 @@
 #include <unistd.h>
 
 #define REMOTE_MAX_SLABS 128U
-#define REMOTE_MAX_SEMS  (NVGPU_VK_SHARED_IRQ_COUNT_OFFSET / REMOTE_SEM_STRIDE)
+#define REMOTE_MAX_SEMS  (NVGPU_VK_SEM_WAITERS_OFFSET / REMOTE_SEM_STRIDE)
 #define REMOTE_SEM_STRIDE 16U
 #define REMOTE_MAX_CHAN_SYNCS 32U
 
@@ -90,7 +90,12 @@ struct NVGPUVkRemoteCtx {
     volatile uint8_t *bar1_cpu;
     size_t            bar1_size;
     uint32_t          bar1_active_allocs;
+    int32_t           bar1_direct_allocs;
+    uint32_t          bar1_dirty;
     uint64_t          bar1_flush_off;
+    uint8_t           chan_is_copy_only[256];
+    bool              opt_lazy_bar1_flush;
+    bool              opt_batch_ring;
 
     /* Lock-free shared-memory submit ring (zero AF_UNIX syscalls on hot vkQueueSubmit & ctrl ops) */
     uint32_t          broker_caps;
@@ -99,6 +104,9 @@ struct NVGPUVkRemoteCtx {
     int               ring_fd;
     uint8_t          *ring_cpu;
     size_t            ring_size;
+    uint32_t          ring_batch_depth;
+    uint32_t          ring_staged_wp;
+    bool              ring_has_staged;
 
     /* Per-channel zero-RPC chan_sync timelines (ring submit + shared-memory sem_wait) */
     pthread_mutex_t   chan_sync_lock;
@@ -156,6 +164,30 @@ static int connect_broker_sock(void) {
     return s;
 }
 
+static void remote_ring_flush_locked(NVGPUVkRemoteCtx *r) {
+    if (!r->ring_cpu || !r->ring_has_staged)
+        return;
+    NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)r->ring_cpu;
+    /* Publish with SEQ_CST so Dekker handshake with consumer_sleeping is exact */
+    __atomic_store_n(&hdr->write_pos, r->ring_staged_wp, __ATOMIC_SEQ_CST);
+    r->ring_has_staged = false;
+    if (__atomic_load_n(&hdr->consumer_sleeping, __ATOMIC_ACQUIRE)) {
+        __atomic_fetch_add(&hdr->wake_syscalls, 1ULL, __ATOMIC_RELAXED);
+        os_sync_wake_by_address_any(&hdr->write_pos, sizeof(uint32_t),
+                                    OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    }
+}
+
+static void remote_ring_flush_if_staged(NVGPUVkRemoteCtx *r) {
+    if (!r || !r->ring_cpu || !r->submit_ring_lock_init)
+        return;
+    if (!__atomic_load_n(&r->ring_has_staged, __ATOMIC_ACQUIRE))
+        return;
+    pthread_mutex_lock(&r->submit_ring_lock);
+    remote_ring_flush_locked(r);
+    pthread_mutex_unlock(&r->submit_ring_lock);
+}
+
 static int remote_rpc(NVGPUVkRemoteCtx *r, uint32_t op,
                       const void *req, uint32_t req_len, int send_fd,
                       void *resp, uint32_t max_resp_len, uint32_t *out_resp_len,
@@ -163,6 +195,7 @@ static int remote_rpc(NVGPUVkRemoteCtx *r, uint32_t op,
     if (out_resp_len) *out_resp_len = 0;
     if (out_recv_fd)  *out_recv_fd  = -1;
 
+    remote_ring_flush_if_staged(r);
     pthread_mutex_lock(&r->rpc_lock);
     NVGPUBrokerHdr sh = {
         .magic       = NVGPU_BROKER_MAGIC,
@@ -436,6 +469,12 @@ int nvgpu_vk_remote_open(NVGPUContext **out_ctx) {
     uint32_t slot = (uint32_t)(hr.info.client_va_base / NVGPU_BROKER_VA_SIZE) - 1U;
     r->submit_error = (uint16_t *)(r->sem_cpu + NVGPU_VK_SUBMIT_ERROR_OFFSET(slot));
     r->sync_submit = getenv("NVGPU_SYNC_SUBMIT") != NULL;
+    {
+        const char *lb = getenv("NVGPU_OPT_LAZY_BAR1_FLUSH");
+        r->opt_lazy_bar1_flush = !(lb && lb[0] == '0' && lb[1] == '\0');
+        const char *br = getenv("NVGPU_BATCH_SUBMIT_RING");
+        r->opt_batch_ring = !(br && br[0] == '0' && br[1] == '\0');
+    }
 
     if (!r->sync_submit && (hr.caps & NVGPU_BROKER_CAP_SUBMIT_RING) && remote_submit_ring_enabled()) {
         (void)remote_setup_submit_ring(r);
@@ -861,6 +900,8 @@ void nvgpu_vk_remote_sem_signal_cpu(NVGPUContext *ctx, uint32_t sem_id, uint64_t
 static bool rem_sems_satisfied(NVGPUVkRemoteCtx *r, const uint32_t *ids,
                                const uint64_t *vals, uint32_t count, bool wait_any) {
     if (count == 0) return true;
+    if (count == 0) return 0;
+    remote_ring_flush_if_staged(r);
     for (uint32_t i = 0; i < count; i++) {
         uint64_t cur = nvgpu_vk_remote_sem_get((NVGPUContext *)r, ids[i]);
         bool done = (cur >= vals[i]);
@@ -877,6 +918,8 @@ int nvgpu_vk_remote_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
     if (!r || submit_failed(r)) return -EIO;
     if (count == 0) return 0;
     if (!sem_ids || !values) return -EINVAL;
+    if (count == 0) return 0;
+    remote_ring_flush_if_staged(r);
     for (uint32_t i = 0; i < count; i++)
         if (sem_ids[i] >= REMOTE_MAX_SEMS) return -EINVAL;
 
@@ -903,28 +946,36 @@ int nvgpu_vk_remote_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
 
     /* Event-driven cross-process futex wait on the shared MSI-X epoch in sem_pool
      * (woken directly by nvgpu-brokerd's MSI-X non-stall interrupt callback!).
-     * 2 ms safety-net chunk handles any rare missed edge without busy polling. */
+     * 250 us safety-net chunk guarantees prompt wakeup even when IRQs are coalesced. */
     uint32_t *irq_epoch = (r->sem_cpu && r->sem_size >= NVGPU_VK_IRQ_EPOCH_OFFSET + sizeof(uint32_t))
                           ? (uint32_t *)(r->sem_cpu + NVGPU_VK_IRQ_EPOCH_OFFSET)
                           : NULL;
+    uint32_t *waiters = (irq_epoch && r->sem_size >= NVGPU_VK_SEM_WAITERS_OFFSET + sizeof(uint32_t))
+                        ? (uint32_t *)(void *)(r->sem_cpu + NVGPU_VK_SEM_WAITERS_OFFSET)
+                        : NULL;
+    if (waiters)
+        __atomic_fetch_add(waiters, 1U, __ATOMIC_ACQ_REL);
+    int wret = 0;
     uint32_t sleep_us = 50;
     while (true) {
         uint32_t ep = irq_epoch ? __atomic_load_n(irq_epoch, __ATOMIC_ACQUIRE) : 0U;
-        if (submit_failed(r)) return -EIO;
-        if (rem_sems_satisfied(r, sem_ids, values, count, wait_any)) return 0;
+        if (submit_failed(r)) { wret = -EIO; break; }
+        if (rem_sems_satisfied(r, sem_ids, values, count, wait_any)) { wret = 0; break; }
         uint64_t now = rem_now_ns();
-        if (now >= dl) return ETIMEDOUT;
+        if (now >= dl) { wret = ETIMEDOUT; break; }
         /* Never hang forever on an orphaned shared mapping after broker exit. */
         if (now - start >= 2000000ULL) {
             /* Darwin only reports stream hangup with a read or write
              * event registered. Leave any queued RPC response untouched. */
             struct pollfd peer = { .fd = r->sock, .events = POLLIN };
-            if (poll(&peer, 1, 0) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL)))
-                return -EIO;
+            if (poll(&peer, 1, 0) > 0 && (peer.revents & (POLLHUP | POLLERR | POLLNVAL))) {
+                wret = -EIO;
+                break;
+            }
         }
         uint64_t rem_ns = dl - now;
         if (irq_epoch) {
-            uint64_t wait_ns = (rem_ns < 2000000ULL) ? rem_ns : 2000000ULL;
+            uint64_t wait_ns = (rem_ns < 250000ULL) ? rem_ns : 250000ULL;
             os_sync_wait_on_address_with_timeout(
                 irq_epoch, ep, sizeof(uint32_t),
                 OS_SYNC_WAIT_ON_ADDRESS_SHARED,
@@ -936,6 +987,9 @@ int nvgpu_vk_remote_sem_wait(NVGPUContext *ctx, const uint32_t *sem_ids,
             if (sleep_us < 400) sleep_us <<= 1;
         }
     }
+    if (waiters)
+        __atomic_fetch_sub(waiters, 1U, __ATOMIC_RELEASE);
+    return wret;
 }
 
 int nvgpu_vk_remote_chan_create(NVGPUContext *ctx, uint32_t engines_mask, NVGPUVkChannel **out_chan) {
@@ -944,6 +998,10 @@ int nvgpu_vk_remote_chan_create(NVGPUContext *ctx, uint32_t engines_mask, NVGPUV
     if (remote_rpc(r, NVGPU_BOP_CHAN_CREATE, &engines_mask, sizeof(engines_mask), -1,
                    &chan_id, sizeof(chan_id), NULL, NULL) != 0 || chan_id == 0)
         return -1;
+    if (chan_id < 256U) {
+        const uint32_t clean_mask = engines_mask & ~NVGPU_VK_CHAN_FLAG_NO_L2_COH;
+        r->chan_is_copy_only[chan_id] = (clean_mask == NVGPU_VK_ENG_COPY) ? 1U : 0U;
+    }
     *out_chan = (NVGPUVkChannel *)(uintptr_t)chan_id;
     return 0;
 }
@@ -995,7 +1053,8 @@ static int remote_ring_enqueue(NVGPUVkRemoteCtx *r, uint32_t chan_id, uint32_t c
         return -1;
     }
 
-    uint32_t wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_RELAXED);
+    uint32_t wp = r->ring_has_staged ? r->ring_staged_wp
+                                     : __atomic_load_n(&hdr->write_pos, __ATOMIC_RELAXED);
     uint32_t off = wp & mask;
     uint32_t tail_room = data_size - off;
     uint32_t pad_bytes = (tail_room < rec_bytes) ? tail_room : 0U;
@@ -1015,6 +1074,8 @@ static int remote_ring_enqueue(NVGPUVkRemoteCtx *r, uint32_t chan_id, uint32_t c
     /* Wait for ring space if backpressured (rare with 256 KB ring) */
     uint32_t rp = __atomic_load_n(&hdr->read_pos, __ATOMIC_ACQUIRE);
     if (data_size - (wp - rp) < need) {
+        /* Flush staged records first so the broker can drain and we never deadlock! */
+        remote_ring_flush_locked(r);
         uint64_t start = rem_now_ns();
         uint64_t spin_dl = start + 50000ULL;
         while (data_size - (wp - rp) < need) {
@@ -1088,16 +1149,48 @@ static int remote_ring_enqueue(NVGPUVkRemoteCtx *r, uint32_t chan_id, uint32_t c
         memcpy(dst, ctrl_payload, (size_t)ctrl_bytes);
     }
 
-    /* Publish with SEQ_CST so Dekker handshake with consumer_sleeping is exact */
-    __atomic_store_n(&hdr->write_pos, wp + need, __ATOMIC_SEQ_CST);
-    if (__atomic_load_n(&hdr->consumer_sleeping, __ATOMIC_ACQUIRE)) {
-        __atomic_fetch_add(&hdr->wake_syscalls, 1ULL, __ATOMIC_RELAXED);
-        os_sync_wake_by_address_any(&hdr->write_pos, sizeof(uint32_t),
-                                    OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+    r->ring_staged_wp = wp + need;
+    __atomic_store_n(&r->ring_has_staged, true, __ATOMIC_RELEASE);
+    if (!(r->opt_batch_ring && r->ring_batch_depth > 0U && chan_id != 0U)) {
+        remote_ring_flush_locked(r);
     }
 
     pthread_mutex_unlock(&r->submit_ring_lock);
     return submit_failed(r) ? -1 : 0;
+}
+
+void nvgpu_vk_remote_ring_batch_begin(NVGPUContext *ctx) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || !r->opt_batch_ring || !r->ring_cpu || !r->submit_ring_lock_init)
+        return;
+    pthread_mutex_lock(&r->submit_ring_lock);
+    r->ring_batch_depth++;
+    pthread_mutex_unlock(&r->submit_ring_lock);
+}
+
+void nvgpu_vk_remote_ring_batch_end(NVGPUContext *ctx) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || !r->opt_batch_ring || !r->ring_cpu || !r->submit_ring_lock_init)
+        return;
+    pthread_mutex_lock(&r->submit_ring_lock);
+    if (r->ring_batch_depth > 0U) {
+        r->ring_batch_depth--;
+        if (r->ring_batch_depth == 0U)
+            remote_ring_flush_locked(r);
+    }
+    pthread_mutex_unlock(&r->submit_ring_lock);
+}
+
+void nvgpu_vk_remote_bar1_adjust_direct(NVGPUContext *ctx, int32_t delta) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || delta == 0) return;
+    __atomic_fetch_add(&r->bar1_direct_allocs, delta, __ATOMIC_RELEASE);
+}
+
+void nvgpu_vk_remote_bar1_mark_dirty(NVGPUContext *ctx) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r) return;
+    __atomic_store_n(&r->bar1_dirty, 1U, __ATOMIC_RELEASE);
 }
 
 static int remote_submit_via_ring(NVGPUVkRemoteCtx *r, uint32_t chan_id,
@@ -1127,10 +1220,18 @@ int nvgpu_vk_remote_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
                     signal_count * sizeof(NVGPUVkSemOp);
     if (!r || !chan_id || submit_failed(r) || req_sz > (16U << 20)) return -1;
 
-    /* If this client has live WC BAR1 allocations, flush Apple Silicon's write-combining
-     * buffers and drain the USB4/PCIe posted-write queue via a BAR1 readback BEFORE the
-     * broker rings the GPU doorbell (prevents GPU reading stale data from BAR1 VRAM). */
-    if (r->bar1_mapped && __atomic_load_n(&r->bar1_active_allocs, __ATOMIC_ACQUIRE) > 0) {
+    /* Flush Apple Silicon's write-combining buffers and drain the USB4/PCIe posted-write
+     * queue via a BAR1 readback only when this submit can actually consume direct WC BAR1
+     * CPU writes (skips copy-only COPY5 GART->VRAM uploads and shadowed BAR1 allocations). */
+    const bool is_copy_only = (chan_id < 256U && r->chan_is_copy_only[chan_id] != 0U);
+    const bool need_bar1_flush =
+        r->bar1_mapped &&
+        (r->opt_lazy_bar1_flush
+            ? (!is_copy_only &&
+               (__atomic_load_n(&r->bar1_direct_allocs, __ATOMIC_ACQUIRE) > 0 ||
+                __atomic_exchange_n(&r->bar1_dirty, 0U, __ATOMIC_ACQ_REL) != 0U))
+            : (__atomic_load_n(&r->bar1_active_allocs, __ATOMIC_ACQUIRE) > 0));
+    if (need_bar1_flush) {
         __sync_synchronize();
         uint64_t foff = __atomic_load_n(&r->bar1_flush_off, __ATOMIC_RELAXED);
         if (foff + 4ULL <= r->bar1_size) {
@@ -1188,6 +1289,7 @@ int nvgpu_vk_remote_chan_sync(NVGPUContext *ctx, NVGPUVkChannel *chan, uint32_t 
     NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
     uint32_t chan_id = (uint32_t)(uintptr_t)chan;
     if (!r || !chan_id || submit_failed(r)) return -1;
+    remote_ring_flush_if_staged(r);
 
     if (remote_ring_ctrl_active(r) && r->sem_cpu != NULL && r->chan_sync_lock_init) {
         int slot = -1;
@@ -1441,6 +1543,7 @@ int nvgpu_vk_remote_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
     __atomic_store_n(&r->cached_vram_used_ns, 0ULL, __ATOMIC_RELEASE);
     __atomic_store_n(&r->bar1_flush_off, resp.bar1_off, __ATOMIC_RELEASE);
     __atomic_add_fetch(&r->bar1_active_allocs, 1U, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&r->bar1_direct_allocs, 1, __ATOMIC_RELEASE);
     *out_vram_pa = resp.vram_pa;
     *out_cpu_ptr = (void *)(r->bar1_cpu + resp.bar1_off);
     return 0;
@@ -1452,6 +1555,10 @@ void nvgpu_vk_remote_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t siz
     uint32_t prev = __atomic_load_n(&r->bar1_active_allocs, __ATOMIC_RELAXED);
     while (prev > 0 && !__atomic_compare_exchange_n(&r->bar1_active_allocs, &prev, prev - 1U,
                                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+    int32_t dprev = __atomic_load_n(&r->bar1_direct_allocs, __ATOMIC_RELAXED);
+    while (dprev > 0 && !__atomic_compare_exchange_n(&r->bar1_direct_allocs, &dprev, dprev - 1,
+                                                     false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
     }
     /* Fall back to permanently-mapped slot 0 so submit flush never reads a freed slot */
     __atomic_store_n(&r->bar1_flush_off, 0ULL, __ATOMIC_RELEASE);

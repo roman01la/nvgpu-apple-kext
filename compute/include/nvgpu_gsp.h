@@ -139,6 +139,9 @@ int nvgpu_gsp_shutdown(NVGPUGsp *gsp);
 /* Drain and log any pending asynchronous GSP-RM events */
 void nvgpu_gsp_drain_events(NVGPUGsp *gsp);
 
+/* Dump GSP-RM status queue pointers and save LOGINTR/LOGRM buffers on fault */
+void nvgpu_gsp_dump_logs(NVGPUGsp *gsp, const char *tag);
+
 /* Print human-readable summary of decoded static info */
 void nvgpu_gsp_print_info(const NVGPUGsp *gsp);
 

@@ -179,6 +179,14 @@ int  nvgpu_vk_chan_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
                           const NVGPUVkSemOp *waits, uint32_t wait_count,
                           const NVGPUGpfifoEntry *execs, uint32_t exec_count,
                           const NVGPUVkSemOp *signals, uint32_t signal_count);
+/* Non-blocking variant of nvgpu_vk_chan_submit: returns 0 on success,
+ * EAGAIN if the channel's hardware GPFIFO lacks space right now, or -1 on error. */
+int  nvgpu_vk_chan_try_submit(NVGPUContext *ctx, NVGPUVkChannel *chan,
+                              const NVGPUVkSemOp *waits, uint32_t wait_count,
+                              const NVGPUGpfifoEntry *execs, uint32_t exec_count,
+                              const NVGPUVkSemOp *signals, uint32_t signal_count);
+void nvgpu_vk_chan_dump_timeout_diag(NVGPUContext *ctx, NVGPUVkChannel *chan,
+                                     uint32_t needed);
 
 /* Synchronize all prior work on a Vulkan channel (MSI-X backed). */
 int  nvgpu_vk_chan_sync(NVGPUContext *ctx, NVGPUVkChannel *chan, uint32_t timeout_ms);
@@ -217,6 +225,11 @@ int      nvgpu_vk_alloc_bar1_ex(NVGPUContext *ctx, uint64_t size, uint64_t align
                                 uint64_t *out_vram_pa, uint64_t *out_bar1_off, void **out_cpu_ptr);
 void     nvgpu_vk_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size);
 uint64_t nvgpu_vk_get_bar1_used_active(void);
+void     nvgpu_vk_bar1_adjust_direct(NVGPUContext *ctx, int32_t delta);
+void     nvgpu_vk_bar1_mark_dirty(NVGPUContext *ctx);
+void     nvgpu_vk_ring_batch_begin(NVGPUContext *ctx);
+void     nvgpu_vk_ring_batch_end(NVGPUContext *ctx);
+void     nvgpu_vk_set_broker_mode(NVGPUContext *ctx, bool enabled);
 
 /* Direct CPU-to-VRAM / VRAM-to-CPU fallback helpers (via PRAMIN) for BAR1-less VRAM map if needed */
 void nvgpu_vk_vram_write_pramin(NVGPUContext *ctx, uint64_t vram_pa, const void *src, uint64_t size);

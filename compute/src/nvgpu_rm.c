@@ -10,6 +10,7 @@
 
 #include "nvgpu_rm.h"
 
+#include <errno.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,6 +30,8 @@
 #define CTRL_CMD_DMA_INVALIDATE_TLB          0x0080180CU
 #define CTRL_CMD_DMA_SET_PAGE_DIRECTORY      0x00801813U
 #define CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE  0x20801112U
+#define CTRL_CMD_CE_GET_CE_PCE_MASK          0x20802A02U
+#define CTRL_CMD_CE_GET_CAPS_V2              0x20802A03U
 #define CTRL_CMD_CE_GET_FAULT_MTHDBUF_SIZE   0x20802A08U
 #define CTRL_CMD_TSG_GPFIFO_SCHEDULE         0xA06C0101U
 #define CTRL_CMD_TSG_BIND                    0xA06C0102U
@@ -1868,10 +1871,11 @@ void nvgpu_rm_dump_chram(NVGPURm *rm, const NVGPUChannel *ch, const char *tag) {
                 (unsigned long long)ch->gp_total_put);
         return;
     }
-    uint32_t v = bar0_rd32(rm->gsp, base + ch->chid * 4U);
+    uint32_t hw_chid = ch->work_submit_token & 0xFFFFU;
+    uint32_t v = bar0_rd32(rm->gsp, base + hw_chid * 4U);
     fprintf(stderr,
-            "[fault-diag] %s chid=%u et=%u CHRAM(0x%x)=0x%08x [EN=%u NEXT=%u BUSY=%u PBDMA_FLT=%u ENG_FLT=%u ON_PBDMA=%u ON_ENG=%u PEND=%u CTX_RLD=%u PBDMA_BUSY=%u ENG_BUSY=%u ACQ_FAIL=%u] gp_done=%llu gp_put=%llu\n",
-            tag ? tag : "ch", ch->chid, ch->engine_type, base + ch->chid * 4U, v,
+            "[fault-diag] %s chid=%u hw_chid=%u et=%u CHRAM(0x%x)=0x%08x [EN=%u NEXT=%u BUSY=%u PBDMA_FLT=%u ENG_FLT=%u ON_PBDMA=%u ON_ENG=%u PEND=%u CTX_RLD=%u PBDMA_BUSY=%u ENG_BUSY=%u ACQ_FAIL=%u] gp_done=%llu gp_put=%llu\n",
+            tag ? tag : "ch", ch->chid, hw_chid, ch->engine_type, base + hw_chid * 4U, v,
             (v >> 1) & 1U, (v >> 2) & 1U, (v >> 3) & 1U, (v >> 4) & 1U,
             (v >> 5) & 1U, (v >> 6) & 1U, (v >> 7) & 1U, (v >> 8) & 1U,
             (v >> 9) & 1U, (v >> 10) & 1U, (v >> 11) & 1U, (v >> 12) & 1U,
@@ -1902,6 +1906,15 @@ void nvgpu_rm_dump_fault_diag(NVGPURm *rm, const NVGPUChannel *ch, const char *r
             (unsigned long long)fault_va, addr_lo, addr_hi,
             inst_hi, inst_lo, info, status,
             fb_lo, fb_hi, fb_get, fb_put, fb_sz);
+    fprintf(stderr,
+            "[fault-diag] PGRAPH STATUS=0x%08x INTR=0x%08x EXC=0x%08x CLASS_ERR=0x%08x TRAPPED_ADDR=0x%08x DATA=0x%08x_%08x\n",
+            bar0_rd32(gsp, 0x400700U),
+            bar0_rd32(gsp, 0x400100U),
+            bar0_rd32(gsp, 0x400108U),
+            bar0_rd32(gsp, 0x400110U),
+            bar0_rd32(gsp, 0x400704U),
+            bar0_rd32(gsp, 0x40070CU),
+            bar0_rd32(gsp, 0x400708U));
     if (ch) {
         uint64_t gp_done = gpfifo_read_completed(ch);
         uint32_t userd_put = ch->userd ? ch->userd[0x8C / 4U] : 0U;
@@ -1910,9 +1923,42 @@ void nvgpu_rm_dump_fault_diag(NVGPURm *rm, const NVGPUChannel *ch, const char *r
                 ch->chid, ch->engine_type, ch->gp_put, userd_put,
                 (unsigned long long)gp_done, (unsigned long long)ch->gp_total_put);
         nvgpu_rm_dump_chram(rm, ch, reason);
+        if (ch->gpfifo_cpu) {
+            uint32_t start = (uint32_t)(gp_done % NVGPU_GPFIFO_ENTRIES);
+            for (uint32_t i = 0; i < 16U; i++) {
+                uint32_t idx = (start + i) % NVGPU_GPFIFO_ENTRIES;
+                uint64_t e = ch->gpfifo_cpu[idx];
+                uint32_t e0 = (uint32_t)e;
+                uint32_t e1 = (uint32_t)(e >> 32);
+                uint64_t pb_va = ((uint64_t)(e1 & 0xFFU) << 32) | (e0 & ~3ULL);
+                uint32_t len_dw = (e1 >> 10) & 0x1FFFFFU;
+                bool is_ext = ((e0 & 0xFFU) == 0U && e1 == 4U);
+                fprintf(stderr,
+                        "[fault-diag]   gp[%u] raw=0x%016llx %s va=0x%010llx len_dw=%u\n",
+                        idx, (unsigned long long)e, is_ext ? "EXT" : "PB ",
+                        (unsigned long long)pb_va, len_dw);
+                if (!is_ext && ch->pb_cpu && len_dw >= 5U && len_dw <= 16U &&
+                    pb_va >= ch->pb_gpu_va &&
+                    pb_va - ch->pb_gpu_va <= (uint64_t)NVGPU_PB_SIZE - (uint64_t)len_dw * 4ULL) {
+                    const uint32_t *w = &ch->pb_cpu[(pb_va - ch->pb_gpu_va) >> 2];
+                    if (len_dw >= 6U && w[0] == ((1U << 29) | (5U << 16) | (0x005CU >> 2))) {
+                        uint64_t sva = ((uint64_t)w[2] << 32) | w[1];
+                        uint64_t sval = ((uint64_t)w[4] << 32) | w[3];
+                        uint32_t sop = w[5];
+                        const char *op_name = ((sop & 3U) == 2U) ? "ACQ_GEQ"
+                                            : (((sop & 3U) == 1U) ? "RELEASE" : "OTHER");
+                        fprintf(stderr,
+                                "[fault-diag]     HOST_SEM %s sva=0x%llx val=%llu (0x%llx) op=0x%08x\n",
+                                op_name, (unsigned long long)sva,
+                                (unsigned long long)sval, (unsigned long long)sval, sop);
+                    }
+                }
+            }
+        }
     }
     fflush(stderr);
     nvgpu_gsp_drain_events(gsp);
+    nvgpu_gsp_dump_logs(gsp, reason);
 }
 
 static int gpfifo_wait_space(NVGPURm *rm, NVGPUChannel *ch, uint32_t needed) {
@@ -1945,6 +1991,32 @@ static int gpfifo_wait_space(NVGPURm *rm, NVGPUChannel *ch, uint32_t needed) {
         }
         usleep(20);
     }
+}
+
+int nvgpu_channel_gpfifo_try_reserve(NVGPURm *rm, NVGPUChannel *ch, uint32_t needed) {
+    const uint64_t usable = (uint64_t)(NVGPU_GPFIFO_ENTRIES - NVGPU_GPFIFO_RESERVE);
+    if (!rm || !ch) return -1;
+    if ((uint64_t)needed >= usable) return 0;
+
+    __sync_synchronize();
+    uint64_t gp_done = gpfifo_read_completed(ch);
+    uint64_t used = (ch->gp_total_put >= gp_done) ? (ch->gp_total_put - gp_done) : 0ULL;
+    if (used + (uint64_t)needed <= usable) return 0;
+
+    if (ch->gp_total_put > ch->gp_last_marked_put) {
+        gpfifo_emit_gpget_marker(ch);
+    }
+    nvgpu_channel_kick(rm, ch);
+    return EAGAIN;
+}
+
+void nvgpu_channel_dump_gpfifo_timeout(NVGPURm *rm, const NVGPUChannel *ch, uint32_t needed) {
+    if (!rm || !ch) return;
+    uint64_t gp_done = gpfifo_read_completed(ch);
+    fprintf(stderr, "[ch] GPFIFO ring full timeout (chid=%u done=%llu total_put=%llu put=%u need=%u)\n",
+            ch->chid, (unsigned long long)gp_done, (unsigned long long)ch->gp_total_put,
+            ch->gp_put, needed);
+    nvgpu_rm_dump_fault_diag(rm, ch, "gpfifo_full_timeout");
 }
 
 void nvgpu_channel_kick(NVGPURm *rm, NVGPUChannel *ch) {
@@ -2289,6 +2361,42 @@ int nvgpu_rm_init(NVGPURm *rm, NVGPUGsp *gsp) {
             fprintf(stderr, "[rm] GET_DEVICE_INFO_TABLE failed: status=0x%x\n", st);
         }
         free(dt);
+    }
+
+    /* Query hardware LCE -> PCE mask and capability flags for each host-driven Copy Engine */
+    {
+        char map_buf[256];
+        size_t mpos = 0;
+        map_buf[0] = '\0';
+        for (uint32_t et = 9U; et <= 18U; et++) {
+            if (rm->eng_rl_pri[et] == 0U)
+                continue;
+            struct { uint32_t ceEngineType; uint32_t pceMask; } pm = { et, 0U };
+            struct { uint32_t ceEngineType; uint8_t capsTbl[2]; uint8_t pad[2]; } cp = { et, { 0U, 0U }, { 0U, 0U } };
+            uint32_t pst = 0U, cst = 0U;
+            int prc = nvgpu_rm_ctrl(rm, rm->h_subdevice, CTRL_CMD_CE_GET_CE_PCE_MASK,
+                                    &pm, sizeof(pm), &pst);
+            int crc = nvgpu_rm_ctrl(rm, rm->h_subdevice, CTRL_CMD_CE_GET_CAPS_V2,
+                                    &cp, sizeof(cp), &cst);
+            rm->ce_pce_mask[et] = (prc == 0 && pst == 0U) ? pm.pceMask : 0U;
+            rm->ce_caps[et]     = (crc == 0 && cst == 0U)
+                                  ? (uint16_t)(cp.capsTbl[0] | ((uint16_t)cp.capsTbl[1] << 8))
+                                  : 0U;
+            if (getenv("NVGPU_DUMP_ENGINES") != NULL) {
+                fprintf(stderr,
+                        "[ce-pce] et=%2u (COPY%u) rlPri=0x%x chram=0x%x pce_rc=%d st=0x%x pceMask=0x%x caps_rc=%d st=0x%x caps=0x%04x\n",
+                        et, et - 9U, rm->eng_rl_pri[et], rm->eng_chram_pri[et],
+                        prc, pst, rm->ce_pce_mask[et], crc, cst, rm->ce_caps[et]);
+            }
+            if (rm->ce_pce_mask[et] != 0U && mpos < sizeof(map_buf) - 48) {
+                int w = snprintf(map_buf + mpos, sizeof(map_buf) - mpos,
+                                 "%sCOPY%u(et=%u,rl=0x%x,pce=0x%x,caps=0x%04x)",
+                                 mpos ? " " : "", et - 9U, et,
+                                 rm->eng_rl_pri[et], rm->ce_pce_mask[et], rm->ce_caps[et]);
+                if (w > 0) mpos += (size_t)w;
+            }
+        }
+        printf("[rm] CE PCE map: %s\n", mpos ? map_buf : "(none)");
     }
 
     CtrlCeFaultMthdBufSizeParams mbs = { 0 };

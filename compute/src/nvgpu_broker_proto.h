@@ -41,6 +41,7 @@
  *   [1048576 - 80 .. 1048576 - 65]: IRQ count & VRAM used (tagged with TELEM_VALID_BIT)
  *   [1048576 - 64 .. 1048576 -  1]: cross-process MSI-X epoch + live BAR1/GART telemetry */
 #define NVGPU_VK_TELEM_VALID_BIT       (1ULL << 63)
+#define NVGPU_VK_SEM_WAITERS_OFFSET    (1048576U - 84U)
 #define NVGPU_VK_SHARED_IRQ_COUNT_OFFSET (1048576U - 80U)
 #define NVGPU_VK_SHARED_VRAM_USED_OFFSET (1048576U - 72U)
 #define NVGPU_VK_IRQ_EPOCH_OFFSET      (1048576U - 64U)

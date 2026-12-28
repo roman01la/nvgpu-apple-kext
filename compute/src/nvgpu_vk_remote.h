@@ -92,6 +92,10 @@ int  nvgpu_vk_remote_dup_sem_pool_fd(NVGPUContext *ctx, uint64_t *out_sem_size);
 int  nvgpu_vk_remote_alloc_bar1(NVGPUContext *ctx, uint64_t size, uint64_t align,
                                 uint64_t *out_vram_pa, void **out_cpu_ptr);
 void nvgpu_vk_remote_free_bar1(NVGPUContext *ctx, uint64_t vram_pa, uint64_t size);
+void nvgpu_vk_remote_bar1_adjust_direct(NVGPUContext *ctx, int32_t delta);
+void nvgpu_vk_remote_bar1_mark_dirty(NVGPUContext *ctx);
+void nvgpu_vk_remote_ring_batch_begin(NVGPUContext *ctx);
+void nvgpu_vk_remote_ring_batch_end(NVGPUContext *ctx);
 
 int  nvgpu_vk_remote_disp_probe(NVGPUContext *ctx, NVGPUDisplayInfo *out_info);
 int  nvgpu_vk_remote_disp_modeset(NVGPUContext *ctx, uint32_t display_id, uint32_t mode_index);

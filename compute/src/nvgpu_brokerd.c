@@ -97,7 +97,21 @@ static void drain_clients(void) {
 
 /* Per-client resource tracker for guaranteed crash-safe cleanup on EOF/SIGKILL */
 typedef struct TrackedRange { uint64_t addr, size; } TrackedRange;
-typedef struct TrackedChan  { uint32_t id; NVGPUVkChannel *ptr; } TrackedChan;
+typedef struct DeferredSubmit {
+    struct DeferredSubmit *next;
+    uint32_t wait_count;
+    uint32_t exec_count;
+    uint32_t signal_count;
+    uint8_t  data[];
+} DeferredSubmit;
+typedef struct TrackedChan {
+    uint32_t        id;
+    NVGPUVkChannel *ptr;
+    DeferredSubmit *def_head;
+    DeferredSubmit *def_tail;
+    uint32_t        def_cnt;
+    uint64_t        blocked_since_ns;
+} TrackedChan;
 
 typedef struct ClientState {
     int             sock;
@@ -146,6 +160,7 @@ typedef struct ClientState {
     bool            drain_sync_init;
     uint32_t        ring_completed_pos;
     uint32_t        drain_waiters;
+    uint32_t        deferred_total;
 } ClientState;
 
 static void track_range_add(TrackedRange **arr, uint32_t *cnt, uint32_t *cap, uint64_t addr, uint64_t size) {
@@ -249,11 +264,141 @@ static bool track_u64_del(uint64_t *arr, uint32_t *cnt, uint64_t v) {
     return false;
 }
 
-static NVGPUVkChannel *client_find_chan(ClientState *cs, uint32_t id) {
+static TrackedChan *client_find_tracked_chan(ClientState *cs, uint32_t id) {
     for (uint32_t i = 0; i < cs->chan_cnt; i++) {
-        if (cs->chans[i].id == id) return cs->chans[i].ptr;
+        if (cs->chans[i].id == id) return &cs->chans[i];
     }
     return NULL;
+}
+
+static NVGPUVkChannel *client_find_chan(ClientState *cs, uint32_t id) {
+    TrackedChan *tc = client_find_tracked_chan(cs, id);
+    return tc ? tc->ptr : NULL;
+}
+
+static void chan_free_deferred(ClientState *cs, TrackedChan *tc) {
+    if (!tc) return;
+    DeferredSubmit *ds = tc->def_head;
+    while (ds) {
+        DeferredSubmit *next = ds->next;
+        free(ds);
+        ds = next;
+    }
+    if (tc->def_cnt > 0U)
+        __atomic_sub_fetch(&cs->deferred_total, tc->def_cnt, __ATOMIC_RELEASE);
+    tc->def_head = NULL;
+    tc->def_tail = NULL;
+    tc->def_cnt = 0U;
+    tc->blocked_since_ns = 0ULL;
+}
+
+static int chan_enqueue_deferred(ClientState *cs, TrackedChan *tc,
+                                 const NVGPUVkSemOp *waits, uint32_t wait_count,
+                                 const NVGPUGpfifoEntry *execs, uint32_t exec_count,
+                                 const NVGPUVkSemOp *signals, uint32_t signal_count) {
+    if (!tc || tc->def_cnt >= 4096U) return -1;
+    uint64_t wait_b = (uint64_t)wait_count * sizeof(NVGPUVkSemOp);
+    uint64_t exec_b = (uint64_t)exec_count * sizeof(NVGPUGpfifoEntry);
+    uint64_t sig_b  = (uint64_t)signal_count * sizeof(NVGPUVkSemOp);
+    DeferredSubmit *ds = (DeferredSubmit *)malloc(sizeof(DeferredSubmit) + (size_t)(wait_b + exec_b + sig_b));
+    if (!ds) return -1;
+    ds->next = NULL;
+    ds->wait_count = wait_count;
+    ds->exec_count = exec_count;
+    ds->signal_count = signal_count;
+    uint8_t *dst = ds->data;
+    if (wait_count)   { memcpy(dst, waits,   (size_t)wait_b); dst += wait_b; }
+    if (exec_count)   { memcpy(dst, execs,   (size_t)exec_b); dst += exec_b; }
+    if (signal_count) { memcpy(dst, signals, (size_t)sig_b);  }
+    if (tc->def_tail) tc->def_tail->next = ds;
+    else tc->def_head = ds;
+    tc->def_tail = ds;
+    tc->def_cnt++;
+    uint32_t tot = __atomic_add_fetch(&cs->deferred_total, 1U, __ATOMIC_RELEASE);
+    if (tc->blocked_since_ns == 0ULL)
+        tc->blocked_since_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    static int s_diag_metro = -1;
+    if (s_diag_metro < 0) {
+        const char *e = getenv("NVGPU_DIAG_METRO");
+        s_diag_metro = (e && e[0] == '1') ? 1 : 0;
+    }
+    if (s_diag_metro && (tc->def_cnt == 1U || (tc->def_cnt % 100U) == 0U)) {
+        fprintf(stderr, "[broker-defer] client=%u chan=%u queued=%u total_deferred=%u\n",
+                cs->client_id, tc->id, tc->def_cnt, tot);
+    }
+    return 0;
+}
+
+static uint16_t *submit_status(int slot);
+
+static void client_flush_deferred_submits(ClientState *cs, NVGPUSubmitRingHdr *hdr) {
+    if (__atomic_load_n(&cs->deferred_total, __ATOMIC_ACQUIRE) == 0U ||
+        __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE) != 0U) {
+        return;
+    }
+    pthread_mutex_lock(&cs->chan_mtx);
+    for (uint32_t i = 0; i < cs->chan_cnt; i++) {
+        TrackedChan *tc = &cs->chans[i];
+        while (tc->def_head != NULL &&
+               __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE) == 0U) {
+            DeferredSubmit *ds = tc->def_head;
+            const uint8_t *p = ds->data;
+            const NVGPUVkSemOp *waits = ds->wait_count ? (const NVGPUVkSemOp *)p : NULL;
+            p += (size_t)ds->wait_count * sizeof(NVGPUVkSemOp);
+            const NVGPUGpfifoEntry *execs = ds->exec_count ? (const NVGPUGpfifoEntry *)p : NULL;
+            p += (size_t)ds->exec_count * sizeof(NVGPUGpfifoEntry);
+            const NVGPUVkSemOp *signals = ds->signal_count ? (const NVGPUVkSemOp *)p : NULL;
+            int rc = nvgpu_vk_chan_try_submit(g_ctx, tc->ptr, waits, ds->wait_count,
+                                              execs, ds->exec_count, signals, ds->signal_count);
+            if (rc == 0) {
+                tc->def_head = ds->next;
+                if (!tc->def_head) tc->def_tail = NULL;
+                free(ds);
+                tc->def_cnt--;
+                __atomic_sub_fetch(&cs->deferred_total, 1U, __ATOMIC_RELEASE);
+                tc->blocked_since_ns = 0ULL;
+                __atomic_fetch_add(&hdr->total_submits, 1ULL, __ATOMIC_RELAXED);
+                continue;
+            }
+            if (rc == EAGAIN) {
+                uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+                if (tc->blocked_since_ns == 0ULL) {
+                    tc->blocked_since_ns = now;
+                } else if (now - tc->blocked_since_ns >= 5000000000ULL) {
+                    fprintf(stderr, "[broker] Client #%u channel %u deferred GPFIFO full timeout (>5s, queued=%u), lease lost\n",
+                            cs->client_id, tc->id, tc->def_cnt);
+                    nvgpu_vk_chan_dump_timeout_diag(g_ctx, tc->ptr, ds->exec_count);
+                    __atomic_store_n(&cs->submit_errno, EIO, __ATOMIC_RELEASE);
+                    __atomic_store_n(submit_status(cs->va_slot), EIO, __ATOMIC_RELEASE);
+                    chan_free_deferred(cs, tc);
+                }
+                break;
+            }
+            __atomic_store_n(&cs->submit_errno, EIO, __ATOMIC_RELEASE);
+            __atomic_store_n(submit_status(cs->va_slot), EIO, __ATOMIC_RELEASE);
+            fprintf(stderr, "[broker] Client #%u channel %u deferred submit failed (EIO), lease lost\n",
+                    cs->client_id, tc->id);
+            chan_free_deferred(cs, tc);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&cs->chan_mtx);
+}
+
+static void client_drain_chan_deferred(ClientState *cs, uint32_t chan_id, uint32_t timeout_ms) {
+    if (__atomic_load_n(&cs->deferred_total, __ATOMIC_ACQUIRE) == 0U) return;
+    uint64_t dl = clock_gettime_nsec_np(CLOCK_MONOTONIC) + (uint64_t)timeout_ms * 1000000ULL;
+    while (true) {
+        pthread_mutex_lock(&cs->chan_mtx);
+        TrackedChan *tc = client_find_tracked_chan(cs, chan_id);
+        bool done = (!tc || tc->def_head == NULL ||
+                     __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE) != 0U ||
+                     __atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) || g_stop);
+        pthread_mutex_unlock(&cs->chan_mtx);
+        if (done) break;
+        if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= dl) break;
+        usleep(200);
+    }
 }
 
 static int send_reply(int sock, uint32_t op, int32_t status,
@@ -445,28 +590,33 @@ static void *submit_ring_thread_main(void *arg) {
     while (!__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
         uint32_t wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
         if (rp == wp) {
-            /* Short 80 us spin window so back-to-back frame submits incur
-             * zero wakeup syscalls on both producer and consumer. */
-            uint64_t spin_until = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 80000ULL;
-            while (rp == wp && !__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
-                if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= spin_until)
-                    break;
+            client_flush_deferred_submits(cs, hdr);
+            bool has_def = (__atomic_load_n(&cs->deferred_total, __ATOMIC_ACQUIRE) > 0U);
+            if (!has_def) {
+                /* Short 80 us spin window so back-to-back frame submits incur
+                 * zero wakeup syscalls on both producer and consumer. */
+                uint64_t spin_until = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 80000ULL;
+                while (rp == wp && !__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
+                    if (clock_gettime_nsec_np(CLOCK_MONOTONIC) >= spin_until)
+                        break;
 #if defined(__aarch64__)
-                __asm__ volatile("yield" ::: "memory");
+                    __asm__ volatile("yield" ::: "memory");
 #elif defined(__x86_64__)
-                __asm__ volatile("pause" ::: "memory");
+                    __asm__ volatile("pause" ::: "memory");
 #endif
-                wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+                    wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+                }
             }
             if (rp == wp) {
                 /* Dekker handshake with producer's SEQ_CST write_pos store */
                 __atomic_store_n(&hdr->consumer_sleeping, 1U, __ATOMIC_SEQ_CST);
                 wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
                 if (rp == wp && !__atomic_load_n(&cs->ring_stop, __ATOMIC_ACQUIRE) && !g_stop) {
+                    uint64_t wait_ns = has_def ? 100000ULL : 2000000ULL;
                     os_sync_wait_on_address_with_timeout(
                         &hdr->write_pos, wp, sizeof(uint32_t),
                         OS_SYNC_WAIT_ON_ADDRESS_SHARED,
-                        OS_CLOCK_MACH_ABSOLUTE_TIME, 2000000ULL);
+                        OS_CLOCK_MACH_ABSOLUTE_TIME, wait_ns);
                 }
                 __atomic_store_n(&hdr->consumer_sleeping, 0U, __ATOMIC_RELEASE);
                 continue;
@@ -548,19 +698,38 @@ static void *submit_ring_thread_main(void *arg) {
                         const NVGPUVkSemOp *signals = rec.signal_count ? (const NVGPUVkSemOp *)p : NULL;
 
                         pthread_mutex_lock(&cs->chan_mtx);
-                        NVGPUVkChannel *ch = client_find_chan(cs, rec.chan_id);
-                        int rc = (!ch || nvgpu_vk_chan_submit(g_ctx, ch, waits, rec.wait_count,
+                        TrackedChan *tc = client_find_tracked_chan(cs, rec.chan_id);
+                        uint16_t err = 0;
+                        if (!tc || !tc->ptr) {
+                            err = EINVAL;
+                        } else if (tc->def_head != NULL) {
+                            if (chan_enqueue_deferred(cs, tc, waits, rec.wait_count,
+                                                      execs, rec.exec_count,
+                                                      signals, rec.signal_count) != 0) {
+                                err = ENOMEM;
+                            }
+                        } else {
+                            int rc = nvgpu_vk_chan_try_submit(g_ctx, tc->ptr, waits, rec.wait_count,
                                                               execs, rec.exec_count,
-                                                              signals, rec.signal_count)) ? -1 : 0;
+                                                              signals, rec.signal_count);
+                            if (rc == 0) {
+                                __atomic_fetch_add(&hdr->total_submits, 1ULL, __ATOMIC_RELAXED);
+                            } else if (rc == EAGAIN) {
+                                if (chan_enqueue_deferred(cs, tc, waits, rec.wait_count,
+                                                          execs, rec.exec_count,
+                                                          signals, rec.signal_count) != 0) {
+                                    err = ENOMEM;
+                                }
+                            } else {
+                                err = EIO;
+                            }
+                        }
                         pthread_mutex_unlock(&cs->chan_mtx);
-                        if (rc != 0) {
-                            uint16_t err = ch ? EIO : EINVAL;
+                        if (err != 0) {
                             __atomic_store_n(&cs->submit_errno, err, __ATOMIC_RELEASE);
                             __atomic_store_n(submit_status(cs->va_slot), err, __ATOMIC_RELEASE);
                             fprintf(stderr, "[broker] Client #%u channel %u ring submit failed (%u), lease lost\n",
                                     cs->client_id, rec.chan_id, err);
-                        } else {
-                            __atomic_fetch_add(&hdr->total_submits, 1ULL, __ATOMIC_RELAXED);
                         }
                     }
                 }
@@ -575,6 +744,7 @@ static void *submit_ring_thread_main(void *arg) {
             wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
         }
 
+        client_flush_deferred_submits(cs, hdr);
         __atomic_store_n(&cs->ring_completed_pos, rp, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&cs->drain_waiters, __ATOMIC_ACQUIRE) > 0U) {
             pthread_mutex_lock(&cs->drain_mtx);
@@ -680,6 +850,9 @@ static void client_cleanup(ClientState *cs) {
                 cs->va_cnt, cs->sem_cnt, cs->ext_cnt);
     }
     /* 1. Sync & destroy surviving channels first so GPU stops accessing client buffers */
+    for (uint32_t i = 0; i < cs->chan_cnt; i++) {
+        chan_free_deferred(cs, &cs->chans[i]);
+    }
     for (uint32_t i = 0; i < cs->chan_cnt && !g_stop; i++) {
         if (cs->chans[i].ptr) nvgpu_vk_chan_destroy(g_ctx, cs->chans[i].ptr);
     }
@@ -1135,7 +1308,7 @@ static void *client_thread_main(void *arg) {
                     if (cs->chan_cnt < cs->chan_cap) {
                         if (g_profile.submits)
                             nvgpu_vk_profile_attach(ch, &g_profile, cs->client_id, cid);
-                        cs->chans[cs->chan_cnt++] = (TrackedChan){ cid, ch };
+                        cs->chans[cs->chan_cnt++] = (TrackedChan){ .id = cid, .ptr = ch };
                         added = true;
                     }
                     pthread_mutex_unlock(&cs->chan_mtx);
@@ -1152,10 +1325,12 @@ static void *client_thread_main(void *arg) {
             }
             case NVGPU_BOP_CHAN_DESTROY: {
                 uint32_t cid = *(uint32_t *)payload;
+                client_drain_chan_deferred(cs, cid, 5000U);
                 NVGPUVkChannel *ch_to_destroy = NULL;
                 pthread_mutex_lock(&cs->chan_mtx);
                 for (uint32_t i = 0; i < cs->chan_cnt; i++) {
                     if (cs->chans[i].id == cid) {
+                        chan_free_deferred(cs, &cs->chans[i]);
                         ch_to_destroy = cs->chans[i].ptr;
                         cs->chans[i] = cs->chans[--cs->chan_cnt];
                         break;
@@ -1182,6 +1357,7 @@ static void *client_thread_main(void *arg) {
                 const NVGPUGpfifoEntry *execs = req->exec_count ? (const NVGPUGpfifoEntry *)p : NULL;
                 p += req->exec_count * sizeof(NVGPUGpfifoEntry);
                 const NVGPUVkSemOp *signals = req->signal_count ? (const NVGPUVkSemOp *)p : NULL;
+                client_drain_chan_deferred(cs, req->chan_id, 5000U);
                 pthread_mutex_lock(&cs->chan_mtx);
                 NVGPUVkChannel *ch = client_find_chan(cs, req->chan_id);
                 int rc = (!ch || nvgpu_vk_chan_submit(g_ctx, ch, waits, req->wait_count,
@@ -1307,15 +1483,18 @@ static void *client_thread_main(void *arg) {
             }
             case NVGPU_BOP_CHAN_SYNC: {
                 NVGPUBrokerChanSyncReq *req = (NVGPUBrokerChanSyncReq *)payload;
+                uint32_t timeout = req->timeout_ms > 10000U ? 10000U : req->timeout_ms;
+                client_drain_chan_deferred(cs, req->chan_id, timeout);
                 pthread_mutex_lock(&cs->chan_mtx);
                 NVGPUVkChannel *ch = client_find_chan(cs, req->chan_id);
                 pthread_mutex_unlock(&cs->chan_mtx);
-                uint32_t timeout = req->timeout_ms > 10000U ? 10000U : req->timeout_ms;
                 uint16_t cur_err = __atomic_load_n(&cs->submit_errno, __ATOMIC_ACQUIRE);
                 int rc = cur_err ? -(int)cur_err : !ch ? -EINVAL : 0;
                 if (!rc && nvgpu_vk_chan_sync(g_ctx, ch, timeout) != 0) {
-                    fprintf(stderr, "[broker] Client #%u channel %u sync failed (timeout %u ms)\n",
-                            cs->client_id, req->chan_id, timeout);
+                    if (timeout >= 100U) {
+                        fprintf(stderr, "[broker] Client #%u channel %u sync failed (timeout %u ms)\n",
+                                cs->client_id, req->chan_id, timeout);
+                    }
                     rc = -ETIMEDOUT;
                 }
                 /* After a failed full drain, route frees through ordered
@@ -1554,6 +1733,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "[broker] Shared semaphore pool unavailable\n");
         goto cleanup;
     }
+    nvgpu_vk_set_broker_mode(g_ctx, true);
     g_sem_cpu = mmap(NULL, g_sem_size, PROT_READ | PROT_WRITE, MAP_SHARED, g_sem_fd, 0);
     if (g_sem_cpu == MAP_FAILED) {
         perror("[broker] Map shared semaphore pool");
