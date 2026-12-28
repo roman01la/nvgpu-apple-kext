@@ -6,7 +6,7 @@ Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `0x10de:0x2f04`, 12
 
 This repository is the **main entry point** for the three-repo stack:
 
-* **`nvgpu-apple-kext`** *(this repo)* — `NVGPUDirect.kext` v1.2.3 (`didTerminate` PCI provider close fix for hot-unplug watchdog timeout), GSP-RM firmware loader, compute/RT/media/display runtime (`libnvgpu_compute.dylib`), and multi-process broker (`nvgpu-brokerd`).
+* **`nvgpu-apple-kext`** *(this repo)* — `NVGPUDirect.kext` v1.2.4 (dynamic PCIe Resizable BAR up to 4096 MB + `didTerminate` hot-unplug fix), GSP-RM firmware loader, compute/RT/media/display runtime (`libnvgpu_compute.dylib`), and multi-process broker (`nvgpu-brokerd`).
 * **[`mesa-nvk-macos`](https://github.com/roman01la/mesa-nvk-macos)** — macOS port of Mesa NVK + NAK producing Universal (`arm64` + `x86_64`) `libvulkan_nouveau.dylib`.
 * **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, DXVK/VKD3D-Proton/NVAPI layout, and Wine 11 builtin PE `nvcuda.dll` + `x86_64-unix/nvcuda.so` CUDA shim.
 
@@ -32,11 +32,11 @@ flowchart TB
     NVK_APP --> NVK_DYLIB
     DX --> NVK_DYLIB
 
-    BROKER["nvgpu-brokerd (multi-process GPU broker)<br/>/tmp/nvgpu_rtx5070.sock + zero-copy shm sem_pool"]
+    BROKER["nvgpu-brokerd (multi-process GPU broker)<br/>/tmp/nvgpu_rtx5070.sock + 256 KiB shm submit ring & sem_pool"]
     NVK_DYLIB --> BROKER
     CUDA_PE -->|"libnvgpu_compute.dylib (0xCAB5 CE DMA)"| BROKER
 
-    KEXT["NVGPUDirect.kext v1.2.3 (arm64e)<br/>BAR0/BAR1/BAR3, DART DMA, primary ISR, FLR"]
+    KEXT["NVGPUDirect.kext v1.2.4 (arm64e)<br/>BAR0/ReBAR BAR1 (up to 4 GB)/BAR3, DART DMA, primary ISR, FLR"]
     BROKER --> KEXT
 
     HW["USB4 / TB4 PCIe Gen4 x4 (e.g. ADT-Link UT4G)<br/>→ RTX 5070 (Blackwell GB205, 12 GB GDDR7)"]
@@ -54,7 +54,7 @@ flowchart TB
 |---|---|---|
 | Active DMA pool ceiling | ~1.5 GB / ~64k maps | Direct kernel `IODMACommand` + device `IODARTMapper` (no DriverKit 1.5 GB cap) |
 | Interrupt latency | Userspace GCD dispatch | Primary hardware ISR (`IOFilterInterruptEventSource`) + lock-free shared telemetry page + optional in-ISR MMIO ack |
-| BAR & ROM mapping | Limited by `dext` ABI | Direct zero-copy mapping of BAR0 (64 MB MMIO), BAR1 (256 MB WC VRAM), BAR3 (32 MB RAMIN), ROM (512 KB VBIOS) |
+| BAR & ROM mapping | Limited by `dext` ABI | Direct zero-copy mapping of BAR0 (64 MB MMIO), BAR1 (256 MB–4096 MB ReBAR WC VRAM), BAR3 (32 MB RAMIN), ROM (512 KB VBIOS) |
 | Userspace zero-copy DMA | Bounce/descriptor limits | Arbitrary `mmap`/`malloc` buffer pinning via `IOMemoryDescriptor::withAddressRange` + full 64-bit IOVA scatter-gather lists |
 | PCIe config & resets | Restricted | Full 4 KB extended config space (`0x000..0xFFF`), Function-Level Reset (FLR), Hot Reset |
 
@@ -138,7 +138,7 @@ git clone https://github.com/roman01la/mesa-nvk-macos.git
 git clone https://github.com/roman01la/win-stack.git
 ```
 
-#### Step B: Build & Install `NVGPUDirect.kext` v1.2.3
+#### Step B: Build & Install `NVGPUDirect.kext` v1.2.4
 ```bash
 cd "$HOME/egpu/nvgpu-apple-kext"
 make clean && make && make verify
@@ -303,8 +303,12 @@ python3 tests/run_dx.py nvapi --launcher sikarugir-rtx5070
 | `SIKARUGIR_APP` | `$HOME/Applications/Sikarugir/Steam.app` | Path to Sikarugir Steam wrapper |
 | `WINEPREFIX` | `$SIKARUGIR_APP/Contents/SharedSupport/prefix` | Wine prefix directory |
 | `DLL_ROOT` | `./sikarugir-rtx5070-dlls` | Directory holding `x86_64-windows`, `x86_64-unix`, and `i386-windows` overrides |
+| `NVGPU_REBAR_MB` | `auto` (up to `4096`) | Target BAR1 Resizable BAR size in MiB (`auto` tries `4096 → 2048 → 1024 → 512`; set `0` to keep firmware default) |
 | `NVGPU_NO_BAR1` | unset | Disable WC BAR1 with `1`. Explicit BAR1 requests no longer switch to GART on failure. |
-| `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote 176 MiB WC BAR1 pool is enabled by default; set `0` (or `NVGPU_NO_BAR1=1`) to disable. An auxiliary IOKit client crash can reset the shared GPU. |
+| `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote multi-PD0 WC BAR1 pool (scales with ReBAR size, 176–240 MiB on 256 MiB BAR1) is enabled by default; set `0` (or `NVGPU_NO_BAR1=1`) to disable. An auxiliary IOKit client crash can reset the shared GPU. |
+| `NVGPU_WSI_DEDICATED_CE` | enabled (`1`) | Routes `wsi_blit_queue` onto hardware-verified disjoint async `COPY4` (`et=13`, `pce=0x3`) discovered via `CE_GET_CE_PCE_MASK`, leaving uploads on `COPY5` (`et=14`, `pce=0xc`); set `0` to share `COPY5`. |
+| `NVGPU_OPT_LAZY_BAR1_FLUSH` | enabled (`1`) | Skips synchronous USB4 BAR1 MMIO readbacks on copy-only channels and shadowed BAR1 allocations; set `0` to force per-submit readbacks. |
+| `NVGPU_BATCH_SUBMIT_RING` | enabled (`1`) | Coalesces `COPY5` upload + `GR0` exec submits into one shared-memory submit-ring publish and wake; set `0` to publish each enqueue immediately. |
 | `NVGPU_DUAL_CE` | unset | Set on broker startup to `1` to lend the secondary COPY0 channel when free. Assignment alone cannot prove overlap. |
 | `NVK_EXPERIMENTAL` | `dlss,dlss_backwards_compat` | Comma-separated experimental NVK feature flags |
 | `DXVK_NVAPI_GPU_ARCH` | `GB200` | Architecture reported by DXVK-NVAPI |
@@ -351,7 +355,7 @@ See [SETUP.md](SETUP.md) for restoring SIP and Full Security.
 * `kext/` — `arm64e` IOKit kernel extension (`NVGPUDriver`, `NVGPUUserClient`, `Info.plist`).
 * `userspace/` — Universal C client library (`libnvgpudirect.dylib`), CLI tool (`nvgpu-ctl`), and Python `ctypes` bindings (`nvgpudirect.py`).
 * `compute/` — Userspace Blackwell GPU driver & runtime stack (see [compute/README.md](compute/README.md)):
-  * **GSP-RM & MMU (`compute/src/nvgpu_gsp.c`, `nvgpu_rm.c`):** FSP Chain-of-Trust boot, GSP-RM RPCs, 57-bit MMU v3 page tables, BAR1 WC aperture, and DART-safe shutdown/FLR guards.
+  * **GSP-RM & MMU (`compute/src/nvgpu_gsp.c`, `nvgpu_rm.c`):** FSP Chain-of-Trust boot, GSP-RM RPCs, 57-bit MMU v3 page tables (`2 MiB` / `64 KiB` / `4 KiB`, WC BAR1 page-table pool, pure HW HubMMU TLB invalidation), `CE_GET_CE_PCE_MASK` hardware LCE→PCE discovery, multi-PD0 ReBAR BAR1 WC aperture, and DART-safe shutdown/FLR guards.
   * **Compute, 3D, Tensor & 4th-Gen RT Cores (`compute/src/nvgpu_compute.c`, `compute/kernels.py`, `compute/rt_bvh.py`):** Blackwell QMD rings, async Copy Engine, TTU ray-tracing BVH traversal, and NAK/SASS optimization helpers.
   * **Hardware Media (`compute/video_codecs.py`):** NVDEC0 (H.264/HEVC/AV1), NVENC0, and NVJPEG engines.
   * **Display diagnostics** probe HDMI/DisplayPort. Scanout and VRR return unsupported.

@@ -1,6 +1,8 @@
 # Build outputs & binaries
 build/
 compute/build/
+compute/tests/ttu/host_test
+compute/tests/ttu/ttu
 *.o
 *.a
 *.so
