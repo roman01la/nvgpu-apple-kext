@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/nvgpudirect-banner.png" alt="NVGPUDirect — NVIDIA eGPU Stack for Apple Silicon macOS" width="100%" />
+</p>
+
 # NVGPUDirect — macOS Apple Silicon Kernel Extension, GSP-RM Compute Stack & Vulkan KMD Bridge for NVIDIA eGPUs
 
 Native macOS `arm64e` kernel extension (`NVGPUDirect.kext`), Universal (`arm64` + `x86_64`) userspace SDK, Blackwell GSP-RM compute/RT/media stack, and multi-process Vulkan KMD bridge (`nvgpu-brokerd`) for external NVIDIA PCIe GPUs on Apple Silicon.

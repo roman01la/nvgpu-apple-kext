@@ -28,6 +28,7 @@ __pycache__/
 .DS_Store
 *.log
 *.png
+!assets/*.png
 *.ppm
 *.h264
 *.hevc
