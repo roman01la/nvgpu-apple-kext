@@ -8,11 +8,12 @@ Native macOS `arm64e` kernel extension (`NVGPUDirect.kext`), Universal (`arm64` 
 
 Verified on an **NVIDIA GeForce RTX 5070 (Blackwell `GB205`, `0x10de:0x2f04`, 12 GB GDDR7)** connected over **USB4 / PCIe Gen4 x4** on macOS 15.6 Apple Silicon.
 
-This repository is the **main entry point** for the three-repo stack:
+This repository is the **main entry point** for the four-repo stack:
 
 * **`nvgpu-apple-kext`** *(this repo)* — `NVGPUDirect.kext` v1.2.4 (dynamic PCIe Resizable BAR up to 4096 MB + `didTerminate` hot-unplug fix), GSP-RM firmware loader, compute/RT/media/display runtime (`libnvgpu_compute.dylib`), and multi-process broker (`nvgpu-brokerd`).
-* **[`mesa-nvk-macos`](https://github.com/roman01la/mesa-nvk-macos)** — macOS port of Mesa NVK + NAK producing Universal (`arm64` + `x86_64`) `libvulkan_nouveau.dylib`.
-* **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, DXVK/VKD3D-Proton/NVAPI layout, and Wine 11 builtin PE `nvcuda.dll` + `x86_64-unix/nvcuda.so` CUDA shim.
+* **[`nvidia-linux-icd`](https://github.com/roman01la/nvidia-linux-icd)** — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) + `nvbridge.ko` running the official NVIDIA 620.85.02 ARM64 Vulkan ICD and native ARM64 VKD3D-Proton 3.2 (default `NVK_BACKEND=nvidia-linux-d3d12` backend for Windows DX12 gaming, with DLSS 4 + 2×–4× Multi-Frame Generation + Reflex + 75 Vulkan extensions).
+* **[`mesa-nvk-macos`](https://github.com/roman01la/mesa-nvk-macos)** — Native macOS port of open-source Mesa NVK + NAK producing Universal (`arm64` + `x86_64`) `libvulkan_nouveau.dylib` (`NVK_BACKEND=nvk`).
+* **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, DXVK/VKD3D-Proton/NVAPI layout, and Wine 11 builtin PE `nvcuda.dll` + `x86_64-unix/nvcuda.so` CUDA shim.
 
 ---
 
@@ -26,27 +27,34 @@ flowchart TB
 
     subgraph Win["Windows x86_64 (Rosetta 2 + Sikarugir / Wine 11)"]
         GAME["Steam / DX11 / DX12 / Vulkan / CUDA Games"]
+        D3D12_VM["d3d12-vm-proxy (Default: NVK_BACKEND=nvidia-linux-d3d12)<br/>d3d12.dll / d3d12core.dll → d3d12core.so"]
         DX["DXVK 3.2.1 · VKD3D-Proton 3.2 · DXVK-NVAPI v0.9.3"]
         CUDA_PE["nvcuda.dll (Wine builtin PE, nvcuda=b)<br/>→ x86_64-unix/nvcuda.so"]
+        GAME --> D3D12_VM
         GAME --> DX
         GAME --> CUDA_PE
     end
 
+    NV_VM["nv-vm (nvidia-linux-icd · ARM64 Linux Micro-VM)<br/>Official NVIDIA 620.85.02 ARM64 ICD + Native ARM64 VKD3D-Proton 3.2"]
     NVK_DYLIB["Universal libvulkan_nouveau.dylib<br/>(Mesa NVK + NAK, arm64 + x86_64)"]
     NVK_APP --> NVK_DYLIB
-    DX --> NVK_DYLIB
+    D3D12_VM -->|"Direct shm rings + sem_pool"| NV_VM
+    DX -->|"NVK_BACKEND=nvk"| NVK_DYLIB
+    DX -->|"NVK_BACKEND=nvidia-linux"| NV_VM
 
     BROKER["nvgpu-brokerd (multi-process GPU broker)<br/>/tmp/nvgpu_rtx5070.sock + 256 KiB shm submit ring & sem_pool"]
     NVK_DYLIB --> BROKER
     CUDA_PE -->|"libnvgpu_compute.dylib (0xCAB5 CE DMA)"| BROKER
 
-    KEXT["NVGPUDirect.kext v1.2.4 (arm64e)<br/>BAR0/ReBAR BAR1 (up to 4 GB)/BAR3, DART DMA, primary ISR, FLR"]
+    KEXT["NVGPUDirect.kext v1.2.4 (arm64e)<br/>BAR0/ReBAR BAR1 (up to 4 GB)/BAR2, DART DMA, primary ISR, FLR"]
+    NV_VM -->|"Stage-2 BAR0/BAR1/BAR2 passthrough"| KEXT
     BROKER --> KEXT
 
     HW["USB4 / TB4 PCIe Gen4 x4 (e.g. ADT-Link UT4G)<br/>→ RTX 5070 (Blackwell GB205, 12 GB GDDR7)"]
     KEXT --> HW
 
-    NVK_DYLIB -.->|"Shared buffer + Metal blit<br/>(Mac display)"| DISP["Built-in / macOS Display"]
+    NV_VM -.->|"2:1 YCoCg-422 compute readback + Metal blit"| DISP["Built-in / macOS Display"]
+    NVK_DYLIB -.->|"YCoCg-422 COPY4 + Metal blit"| DISP
     HW -.->|"Connector probe only"| EXT_DISP["External HDMI / DP Monitor"]
 ```
 
@@ -132,12 +140,13 @@ Because `NVGPUDirect.kext` is an ad-hoc/self-signed `arm64e` kernel extension, y
 
 ### 3. Step-by-Step Software Setup
 
-#### Step A: Clone All Three Companion Repos Side-by-Side
-Keep all three repositories as sibling directories so default relative paths (`../nvgpu-apple-kext`, `../mesa-nvk-macos`) work without extra flags:
+#### Step A: Clone All Four Companion Repos Side-by-Side
+Keep all four repositories as sibling directories so default relative paths (`../nvgpu-apple-kext`, `../nvidia-linux-icd`, `../mesa-nvk-macos`) work without extra flags:
 
 ```bash
 mkdir -p "$HOME/egpu" && cd "$HOME/egpu"
 git clone https://github.com/roman01la/nvgpu-apple-kext.git
+git clone https://github.com/roman01la/nvidia-linux-icd.git
 git clone https://github.com/roman01la/mesa-nvk-macos.git
 git clone https://github.com/roman01la/win-stack.git
 ```
@@ -251,9 +260,15 @@ grep "CPUCTL=" /tmp/nvgpu_broker.log
      * *(Optional, user-supplied proprietary)* `nvngx.dll`, `_nvngx.dll` (and `nvngx_dlss*.dll`) for real DLSS titles
    * `i386-windows/`:
      * **DXVK 3.2.1**, **VKD3D-Proton 3.2**, and **DXVK-NVAPI v0.9.3** (`nvapi.dll`)
-4. **Build and install the zero-TCP Wine 11 builtin CUDA shim + tests:**
+4. **Build `nvidia-linux-icd` (default official NVIDIA 620.85.02 VM + native ARM64 VKD3D-Proton backend) and `win-stack` shims/tests:**
    ```bash
+   # Build Hypervisor.framework VM + guest NVIDIA/VKD3D-Proton initrd (see nvidia-linux-icd/README.md for guest blobs)
+   cd "$HOME/egpu/nvidia-linux-icd"
+   make build/nv-vm daemon-assets
+
+   # Build D3D12-in-VM proxy, Wine builtin CUDA shim, and verification tests
    cd "$HOME/egpu/win-stack"
+   make -C d3d12-vm-proxy install
    make shim && make install-shim && make tests
    ```
    `make install-shim` installs both:
@@ -304,9 +319,11 @@ python3 tests/run_dx.py nvapi --launcher sikarugir-rtx5070
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `NVK_BACKEND` | `nvidia-linux-d3d12` | Backend selector: `nvidia-linux-d3d12` (default: official NVIDIA 620.85.02 VM + native ARM64 VKD3D-Proton 3.2), `nvidia-linux` (NVIDIA VM via Vulkan thunk), or `nvk` (open-source Mesa NVK+NAK) |
+| `NV_GLCACHE_FILE` | `~/.cache/nvidia-linux-icd/glcache.pack` | Persistent NVIDIA `GLCache` + `vkd3d-proton` shader cache pack for `nvidia-linux*` backends |
 | `SIKARUGIR_APP` | `$HOME/Applications/Sikarugir/Steam.app` | Path to Sikarugir Steam wrapper |
 | `WINEPREFIX` | `$SIKARUGIR_APP/Contents/SharedSupport/prefix` | Wine prefix directory |
-| `DLL_ROOT` | `./sikarugir-rtx5070-dlls` | Directory holding `x86_64-windows`, `x86_64-unix`, and `i386-windows` overrides |
+| `DLL_ROOT` | `./d3d12-vm-dlls` (`nvidia-linux-d3d12`) or `./sikarugir-rtx5070-dlls` | Directory holding `x86_64-windows`, `x86_64-unix`, and `i386-windows` overrides |
 | `NVGPU_REBAR_MB` | `auto` (up to `4096`) | Target BAR1 Resizable BAR size in MiB (`auto` tries `4096 → 2048 → 1024 → 512`; set `0` to keep firmware default) |
 | `NVGPU_NO_BAR1` | unset | Disable WC BAR1 with `1`. Explicit BAR1 requests no longer switch to GART on failure. |
 | `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote multi-PD0 WC BAR1 pool (scales with ReBAR size, 176–240 MiB on 256 MiB BAR1) is enabled by default; set `0` (or `NVGPU_NO_BAR1=1`) to disable. An auxiliary IOKit client crash can reset the shared GPU. |
@@ -325,7 +342,7 @@ python3 tests/run_dx.py nvapi --launcher sikarugir-rtx5070
 ### 5. Safe Shutdown, Troubleshooting & Rollback
 
 #### Safe Shutdown Rule (DART Protection)
-* **Never run `kill -9` on `nvgpu-brokerd`.** Always terminate with `SIGTERM` (e.g., `kill -TERM <pid>` or `Ctrl+C` in `sikarugir-rtx5070`) so GSP-RM halts cleanly and DMA mappings are torn down before exit.
+* **Never run `kill -9` on `nv-vm` or `nvgpu-brokerd`.** Always terminate with `SIGTERM` (e.g., `kill -TERM <pid>`, `wineserver -k`, or `Ctrl+C` in `sikarugir-rtx5070`) so GSP-RM halts cleanly and DMA mappings are torn down before exit.
 * Verify the suspend acknowledgement and clean exit in the broker log. On GB205, `CPUCTL=0x000002a0` can occur before firmware has processed the suspend request. Rebuild the broker and launcher together.
   ```bash
   grep -E "CPUCTL=|Exited cleanly" /tmp/nvgpu_broker_sikarugir.log
