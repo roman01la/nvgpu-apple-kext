@@ -10,30 +10,25 @@ The optional [native ARM64 CUDA runtime and cuBLAS client](cuda/README.md) conne
 |---|---|---|
 | **GSP-RM Boot, RPC & DART Safety** | `include/nvgpu_gsp.h`, `src/nvgpu_gsp.c` | FSP Chain-of-Trust (COT v2) cold boot, WPR2 bring-up, MSGQ v2.0 `GMCAPI_CMD_GSP_INIT` / `RM_RPC`, and **Apple Silicon DART-safe teardown** (`GMCAPI_CMD_GSP_SUSPEND` + PCIe FLR + BusMaster=0 quiesce before unmapping host DMA, preventing `AppleT8110DART` panics even after GPU channel faults/timeouts) |
 | **MMU v3, VRAM & Multi-CE Copy Engines** | `include/nvgpu_rm.h`, `src/nvgpu_rm.c` | 57-bit Blackwell MMU v3 page tables (`PD4..PT4K`, `2 MiB` & `64 KiB` big pages, WC BAR1 page-table pool, pure HW HubMMU TLB invalidation), unbounded coalescing VRAM + VA free-list allocator + MMU unmap, GSP-RM `CE_GET_CE_PCE_MASK` LCE→PCE discovery, **multi-CE async Copy Engine channels** (`COPY5` `pce=0xc`, `COPY4` `pce=0x3` for dedicated WSI blit, `COPY0` `pce=0x3`, `BLACKWELL_DMA_COPY_B` `0xCAB5`), zero-copy `PinUserDMA` host mapping |
-| **Compute, Video Engines & Telemetry** | `include/nvgpu_compute.h`, `src/nvgpu_compute.c` | Golden GR context + `PROMOTE_CTX`, `BLACKWELL_COMPUTE_B` (`0xCEC0`) on GR0, 64-slot async QMD v5.00 ring, homogeneous & **heterogeneous hardware QMD chaining** (`DEPENDENT_QMD0`), GPU-side cross-channel hardware semaphores (`CE5 ↔ GR0`, `NVDEC0 → GR0`), **all 4 Blackwell media engines** — 6th-Gen `NVDEC0` (`0xCFB0`, 17-slot DPB + codec aux methods), 9th-Gen `NVENC0` (`0xCFB7`), `NVJPEG0` (`0xCFD1`), `OFA0` (`0xCFFA`) — plus live GSP-RM + **RUSD (`0x00DE`) PMU telemetry** |
-| **Native ARM64 `sm_120` Compiler + SASS Optimizer** | `compiler/nvgpu_nak.py`, `compiler/sass_opt.py`, `compiler/libtinymesa.dylib` | Native macOS ARM64 compiler targeting `sm_120` SASS via Mesa NIR + NAK + deterministic 128-bit SASS post-pass: **`LDSM.16.{M88,MT88}.{4,2}`**, **`LDGSTS.E.BYPASS.LTC128B.128` + `LDGDEPBAR` + `DEPBAR.LE`**, **5th-Gen Dense & 2:4 Sparse Tensor Cores** (`OMMA.SF[.SP].16864/168128` MXFP4/NVFP4, `QMMA[.SP].16832/16864` FP8, `HMMA.16816` FP16/BF16, `HMMA.1688` TF32, `IMMA.16832` INT8), **Blackwell TMA** (`UBLKCP.G.S`, `UBLKCP.S.G`, `SYNCS`, `FENCE.VIEW.ASYNC.S`, `UTMACMDFLUSH`), **4th-Gen RT Core `TTU`** (`TTUOPEN` / `TTUMACROFUSE` / `TTUST` / `TTUGO` / `TTULD[.CLOSE]`) including continuation loops (`resume=True` + `pair_swap`) |
-| **4th-Gen RT Core Hardware BVH Builder** | `rt_bvh.py` | Standalone Python + NumPy Blackwell `sm_120` 12-wide quantized **Triangle BLAS** (arbitrary depth, uncompressed `0x20007FFF` leaf blocks), **Procedural AABB Leaf BLAS**, multi-instance affine-transformed **TLAS**, GPU-side BLAS layout descriptors, and CPU Möller–Trumbore reference |
-| **Hardware Media Codecs** | `video_codecs.py` | Pure-Python + NumPy parsers & Blackwell hardware drivers for **6th-Gen `NVDEC0` multi-frame H.264 CABAC DPB**, **6th-Gen `NVDEC0` multi-frame HEVC (H.265) Main 8-bit DPB**, and **`NVJPEG0` baseline JPEG decode** |
-| **High-Utilization Kernel Library** | `kernels.py` | Dense & **2:4 Sparse** Tensor Core GEMMs (`MXFP4`, `NVFP4`, `FP8→FP16`, `FP8→FP32`, `INT8`, `FP16`, `BF16`, `TF32`), **Persistent Stream-K TC GEMM**, Split-K + `.ef` reduction, arbitrary-shape `NN`/`NT` TC GEMM, **FP64 `DGEMM` (`DFMA`)**, `+4`-padded `LDS.128` & dual-issue FP32 `SGEMM`, **Blackwell TMA bulk copy (`UBLKCP.G.S` / `UBLKCP.S.G`)**, `.ef` GDDR7 streaming `vecadd`/copy, **GPU-side 1/2/3-level BVH builder (`GR0 → TTU`)**, **4th-Gen RT Core ray-query, primary+shadow, Any-Hit cutout, and procedural AABB ray-sphere kernels**, and **NVDEC0 KBL 16Bx1 / 16Bx2 unswizzle kernels** |
-| **Python Compute SDK** | `nvgpu_compute.py` | Clean `ctypes` + `numpy` wrapper (`Device`, `Buffer`, `PinnedBuffer`, `Kernel`, `telemetry()`, `vram_stats()`, `pin_host()`, `memcpy_async(..., ce=0|1)`, `gr_wait_ce()`, `ce_wait_gr()`, `video_init()`, `video_sync_nop()`, `nvdec_decode()`, `nvjpg_execute()`, `nvenc_encode()`, `launch_chain()`, `launch_batch()`, `launch_async()`) |
-| **Benchmarks & Tests** | `src/nvgpu_boot_test.c`, `src/nvgpu_ce_test.c`, `src/nvgpu_compute_test.c`, `benchmarks/bench_rtx5070.py`, `benchmarks/bench_tensor_cores.py`, `benchmarks/bench_peak_utilization.py`, `benchmarks/bench_video_and_rt.py`, `benchmarks/bench_section_a.py` | End-to-end live hardware verification suites across every engine and microarchitecture feature |
+| **Compute, Video Engines & Telemetry** | `include/nvgpu_compute.h`, `src/nvgpu_compute.c` | Golden GR context + `PROMOTE_CTX`, `BLACKWELL_COMPUTE_B` (`0xCEC0`) on GR0, `PinUserDMA` host pinning, double-buffered CE DMA, GPU-side cross-channel hardware semaphores (`CE5 ↔ GR0`), Falcon media channel creation (`NVDEC0` `0xCFB0`, `NVENC0` `0xCFB7`, `OFA0` `0xCFFA` for `nvgpu_vk.c`), plus live GSP-RM + **RUSD (`0x00DE`) PMU telemetry** |
+| **Native CUDA 13 & Tensor Core Kernels** | `cuda/`, `cuda/kernels/nvgpu_tc_sm120.cubin`, `cuda/kernels/nvgpu_tc_sm120.h` | Bare-metal macOS ARM64 `libcudart.dylib` + `libcublas.dylib` over `nvgpu-brokerd` with pre-compiled 5th-Gen Blackwell `sm_120` Tensor Core `.cubin` kernels (`HMMA.16816` FP16/BF16, `HMMA.1688` TF32, `QMMA.16832` FP8, `IMMA.16832` INT8, `OMMA.SF` MXFP4/NVFP4, Stream-K) |
+| **Vulkan KMD Bridge & Broker** | `include/nvgpu_vk.h`, `src/nvgpu_vk.c`, `src/nvgpu_vk_remote.c`, `src/nvgpu_brokerd.c` | Multi-process `AF_UNIX` + shared-memory GPU broker (`nvgpu-brokerd`) serving native macOS Mesa NVK and bare-metal CUDA 13 clients |
+| **Tests & Verification** | `src/nvgpu_boot_test.c`, `src/nvgpu_ce_test.c`, `tests/broker_test.c`, `tests/gart_test.c`, `tests/profile_test.c`, `benchmarks/vk_rtx5070_*` | Host/offline broker + profiler tests and live RTX 5070 Vulkan / CUDA verification suites |
 
 ## Verification
 
 Build the parent userspace SDK first. Native verification uses sibling Mesa headers, the Homebrew Vulkan loader, glslangValidator and spirv-val. From the repository root run
 
 ```sh
-make -C compute verify-build verify-host
-python3 compute/compiler/fetch_tinymesa.py --check
-python3 -B -m unittest compute.benchmarks.test_media_validation
-python3 -B compute/benchmarks/bench_media_codecs.py --cpu-only
+make -C compute verify-build verify-host profile-host cuda-check
 ```
 
-See [restoring the compiler](compiler/TINYMESA.md) for the pinned ARM64 dependency. The live runner requires exclusive ownership, retains logs under `compute/build`, verifies the firmware halt and fails on reset fallback.
+The live runners require exclusive GPU ownership, retain logs under `compute/build`, verify the firmware halt and fail on reset fallback.
 
 ```sh
 compute/tests/run_vulkan.sh
 compute/tests/run_vulkan.sh gaps multi aaa
+make -C compute cuda-hardware
 ```
 
 Run `compute/tests/run_vulkan.sh upload` to isolate the shader upload test from the default suite. It specializes and executes 8,192 compute pipelines in eight batches. Each batch forces a zero-initialized device-local allocation after shader uploads, checks the shader writes and the entire untouched region on readback, then dirties the VRAM before freeing it. The graphics queue waits on a signal from the separate compute queue. A host timeline gate holds both queues pending while the next pipeline grows shader scratch memory and each queue receives a replacement submission. The size exercises both whole rows and a partial row in the copy engine.
@@ -44,31 +39,23 @@ The default tests check memory accounting, concurrent devices, NVX indices, comp
 
 Opaque FDs refer to allocations within a single live owner. They cannot cross broker restarts or act as Linux DMA-BUF handles. Each live token consumes an observer descriptor. Synchronize access separately. Memory budget estimates cannot reserve contiguous DART space.
 
-Run standalone media with the broker stopped. `python3 -B compute/benchmarks/bench_media_codecs.py --live --case hevc` checks five decoded frames against ffmpeg. Native AV1 decode and encode probes have known firmware failures. Keep failed encoders isolated. Benchmark tables below are workload-specific historical measurements. The native GPU BLAS builder supports 1–1,728 triangles per BLAS. Run `python3 -B compute/tests/test_bvh.py` with NumPy to validate all GPU layout sizes and CPU-built triangle records through 20,737 triangles offline.
+Benchmark tables below are workload-specific historical measurements captured on the RTX 5070 over USB4.
 
 ## Build & Run
 
 Run from the repository root (`nvgpu-apple-kext/`):
 
 ```sh
-# Build libnvgpu_compute.dylib and C test binaries
+# Build libnvgpu_compute.dylib, nvgpu-brokerd, and C smoke tests
 make -C compute
 
-# 1. C smoke tests (GSP-RM boot, 64 MB CE DMA, Blackwell Compute 0xCEC0)
+# 1. C smoke tests (GSP-RM boot, 64 MB CE DMA)
 ./compute/build/nvgpu-boot compute/firmware
 ./compute/build/nvgpu-ce-test compute/firmware
-./compute/build/nvgpu-compute-test compute/firmware
 
-# 2. Peak Compute & Memory Utilization Suite (telemetry, PinUserDMA, CE5<->GR0 overlap,
-#    dense Tensor Cores MXFP4/FP8/INT8/FP16/BF16/TF32/NN/Split-K, LDS.128 SGEMM, .ef GDDR7)
-python3 compute/benchmarks/bench_peak_utilization.py
-
-# 3. Tier 1/2 & 4th-Gen RT Core Suite (RUSD PMU, NVFP4, LDGSTS, NVDEC->GR0 sem, 3-Gear TLAS)
-python3 compute/benchmarks/bench_video_and_rt.py
-
-# 4. Full Section A Suite (Multi-CE full-duplex DMA, 2:4 Sparse TC, FP64 DGEMM, Stream-K, TMA,
-#    GPU-side BVH builder, Any-Hit cutout, Procedural AABB spheres, NVJPEG0, H.264 & HEVC DPB, OFA0)
-python3 compute/benchmarks/bench_section_a.py
+# 2. Native macOS CUDA 13 runtime + cuBLAS offline check & live hardware test
+make -C compute cuda-check
+make -C compute cuda-hardware
 ```
 
 ## Verified Live Hardware Results (RTX 5070 over USB4 on M2 MacBook Pro)

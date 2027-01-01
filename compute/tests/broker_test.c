@@ -111,6 +111,8 @@ static void mock_sem_free(NVGPUContext *ctx, uint32_t id) {
 #define nvgpu_vk_chan_create fake_channel
 #define nvgpu_vk_chan_destroy(ctx, ch) ((void)0)
 #define nvgpu_vk_chan_submit fail_submit
+#define nvgpu_vk_chan_try_submit fail_submit
+#define nvgpu_vk_chan_dump_timeout_diag(ctx, ch, ne) ((void)0)
 static _Atomic bool timeout_sync;
 #define nvgpu_vk_chan_sync(ctx, ch, ms) ((ms) > 10000U || timeout_sync ? -1 : 0)
 #define nvgpu_vk_device_lost(ctx) (++health_checks == 2)

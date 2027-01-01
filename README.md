@@ -195,9 +195,9 @@ This populates `compute/firmware/` with:
 cd "$HOME/egpu/nvgpu-apple-kext"
 make -C compute
 
-# Smoke test GSP-RM boot and compute execution
+# Smoke test GSP-RM boot and native CUDA 13 runtime (offline check)
 ./compute/build/nvgpu-boot
-./compute/build/nvgpu-compute-test
+make -C compute cuda-check
 ```
 Rebuild the library, broker and sibling clients together. Protocol v3 assigns up to 14 disjoint 64 GiB VA windows. Pressure probes do not reserve a window. Device loss requires restarting the broker and affected clients.
 
@@ -383,8 +383,7 @@ See [SETUP.md](SETUP.md) for restoring SIP and Full Security.
 * `userspace/` — Universal C client library (`libnvgpudirect.dylib`), CLI tool (`nvgpu-ctl`), and Python `ctypes` bindings (`nvgpudirect.py`).
 * `compute/` — Userspace Blackwell GPU driver & runtime stack (see [compute/README.md](compute/README.md)):
   * **GSP-RM & MMU (`compute/src/nvgpu_gsp.c`, `nvgpu_rm.c`):** FSP Chain-of-Trust boot, GSP-RM RPCs, 57-bit MMU v3 page tables (`2 MiB` / `64 KiB` / `4 KiB`, WC BAR1 page-table pool, pure HW HubMMU TLB invalidation), `CE_GET_CE_PCE_MASK` hardware LCE→PCE discovery, multi-PD0 ReBAR BAR1 WC aperture, and DART-safe shutdown/FLR guards.
-  * **Compute, 3D, Tensor & 4th-Gen RT Cores (`compute/src/nvgpu_compute.c`, `compute/kernels.py`, `compute/rt_bvh.py`):** Blackwell QMD rings, async Copy Engine, TTU ray-tracing BVH traversal, and NAK/SASS optimization helpers.
-  * **Hardware Media (`compute/video_codecs.py`):** NVDEC0 (H.264/HEVC/AV1), NVENC0, and NVJPEG engines.
+  * **Compute Runtime & Native CUDA 13 (`compute/src/nvgpu_compute.c`, `compute/cuda/`):** Golden GR context, async Copy Engine, RUSD PMU telemetry, Falcon media channel helpers, and bare-metal ARM64 CUDA 13 (`libcudart.dylib`, `libcublas.dylib`, `compute/cuda/kernels/nvgpu_tc_sm120.cubin`).
   * **Display diagnostics** probe HDMI/DisplayPort. Scanout and VRR return unsupported.
   * **Vulkan KMD Bridge & Multi-Process Broker (`compute/src/nvgpu_vk.c`, `nvgpu_vk_remote.c`, `nvgpu_brokerd.c`):** Backend library (`libnvgpu_compute.dylib`) powering Mesa NVK on macOS, plus a zero-copy `AF_UNIX` + shared-memory GPU broker daemon for concurrent processes.
 * `scripts/` — `verify_kext.sh` (`kmutil` symbol & diagnostics check) and `install_kext.sh`.

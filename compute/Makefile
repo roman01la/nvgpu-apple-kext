@@ -8,7 +8,7 @@ BUILD   := build
 
 .PHONY: all clean
 
-all: $(BUILD)/libnvgpu_compute.dylib $(BUILD)/nvgpu-boot $(BUILD)/nvgpu-ce-test $(BUILD)/nvgpu-compute-test $(BUILD)/nvgpu-3d-test $(BUILD)/nvgpu-brokerd
+all: $(BUILD)/libnvgpu_compute.dylib $(BUILD)/nvgpu-boot $(BUILD)/nvgpu-ce-test $(BUILD)/nvgpu-brokerd
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -45,14 +45,6 @@ $(BUILD)/nvgpu-boot: src/nvgpu_boot_test.c $(BUILD)/nvgpu_gsp.o | $(BUILD)
 
 $(BUILD)/nvgpu-ce-test: src/nvgpu_ce_test.c $(BUILD)/nvgpu_gsp.o $(BUILD)/nvgpu_rm.o | $(BUILD)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
-	codesign --force --sign - --timestamp=none $@
-
-$(BUILD)/nvgpu-compute-test: src/nvgpu_compute_test.c $(BUILD)/libnvgpu_compute.dylib | $(BUILD)
-	$(CC) $(CFLAGS) src/nvgpu_compute_test.c -L$(BUILD) -lnvgpu_compute $(LDFLAGS) -Wl,-rpath,@executable_path -o $@
-	codesign --force --sign - --timestamp=none $@
-
-$(BUILD)/nvgpu-3d-test: src/nvgpu_3d_test.c $(BUILD)/libnvgpu_compute.dylib | $(BUILD)
-	$(CC) $(CFLAGS) src/nvgpu_3d_test.c -L$(BUILD) -lnvgpu_compute $(LDFLAGS) -Wl,-rpath,@executable_path -o $@
 	codesign --force --sign - --timestamp=none $@
 
 clean:
