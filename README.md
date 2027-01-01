@@ -23,6 +23,20 @@ This repository is the **main entry point** for the five-repo stack:
 
 ---
 
+## Tested Games
+
+Measured on **Apple M2 Max** (macOS 15.6, Rosetta 2 + Wine 11) + **GeForce RTX 5070 (`12 GB GDDR7`)** over **USB4 (`PCIe Gen4 x4`)** with internal display loopback (`VSync Off`, raw native rendering with no upscaling or frame generation unless noted):
+
+| Game (DirectX 12) | Resolution & Preset | FPS |
+|---|---|---|
+| *Grand Theft Auto V Enhanced* | `1728×1080` High, Native `1:1` TAA | **87.3 avg** (`43.8` 1% low, 5-pass bench) |
+| *Metro Exodus Enhanced Edition* | `1920×1200` Extreme (Hardware RT), Native `1:1` | **76.1 avg** (`40.5` 1% low, built-in bench) |
+| *Red Dead Redemption 2* | `1728×1080` High / Ultra Textures, Native `1:1` TAA | **59.7 avg** (`40.9–78.8` across 5 passes) |
+| *S.T.A.L.K.E.R. 2: Heart of Chornobyl* | `1728×1117` Epic, Native `100%` TAA | **56–59** (**97–101** with DLSS Quality + 2× FG) |
+| *Cyberpunk 2077* | `1728×1117` Ray Tracing: Ultra, DLSS Quality (no FG) | **57–59 avg** (`41.3` min / `77.6` max, built-in bench) |
+
+---
+
 ## Stack Architecture
 
 ```mermaid
