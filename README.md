@@ -16,9 +16,9 @@ This repository is the **main entry point** for the five-repo stack:
 * **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, DXVK/VKD3D-Proton/NVAPI layout, and Wine 11 builtin PE `nvcuda.dll` + `x86_64-unix/nvcuda.so` CUDA shim.
 * **[`nvgpu-installer`](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app (auto-detected Wine Steam wrappers & games, IOKit sleep protection, and live MetalFX / Laptop 2× FG / HUD controls).
 
-> **Quick Install (`.pkg` Release — Zero Toolchain Required):** Download **[`NVGPU-macOS-1.2.4-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-apple-kext/releases/latest)** to install everything without Homebrew, Xcode, or Rust:
+> **Quick Install (`.pkg` Release — Zero Toolchain Required):** Download **[`NVGPU-macOS-1.2.5-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-apple-kext/releases/latest)** to install everything without Homebrew, Xcode, or Rust:
 > 1. One-time Recovery OS setup: **Reduced Security** (allow user-managed kexts) + `csrutil disable`.
-> 2. Install `NVGPU-macOS-1.2.4-macOS15-arm64.pkg` and reboot once to load `NVGPUDirect.kext`.
+> 2. Install `NVGPU-macOS-1.2.5-macOS15-arm64.pkg` and reboot once to load `NVGPUDirect.kext`.
 > 3. From **NVGPU Monitor** in the macOS menu bar, click **Install / Update NVIDIA Runtime & Firmware…** once, then click **Launch Steam on eGPU** or **Launch Game on eGPU ▸** (with live menu-bar toggles for MetalFX Upscaling, Laptop 2× Frame Generation, and the HUD overlay).
 
 ---
