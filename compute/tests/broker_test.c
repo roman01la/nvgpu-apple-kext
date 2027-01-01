@@ -324,6 +324,28 @@ static void check_submit_ring(void) {
     NVGPUSubmitRingHdr *hdr = (NVGPUSubmitRingHdr *)p.client.ring_cpu;
     assert(__atomic_load_n(&hdr->total_submits, __ATOMIC_ACQUIRE) == 4000ULL);
 
+    /* Exercise implicit short-tail wrap (tail_room = 8 B < sizeof(NVGPUSubmitRingRec)):
+     * place a synthetic pad record leaving an 8-byte tail, then enqueue a submit. */
+    {
+        uint32_t data_size = hdr->data_size;
+        uint32_t wp = __atomic_load_n(&hdr->write_pos, __ATOMIC_ACQUIRE);
+        uint32_t off = wp & (data_size - 1U);
+        uint32_t fill = (data_size - 8U >= off) ? (data_size - 8U - off)
+                                                : (data_size - off + data_size - 8U);
+        uint8_t *ring_data = p.client.ring_cpu + NVGPU_SUBMIT_RING_HDR_BYTES;
+        if (fill >= sizeof(NVGPUSubmitRingRec) && off + fill <= data_size) {
+            NVGPUSubmitRingRec pad = { .rec_bytes = fill, .pad = NVGPU_RING_OP_PAD };
+            memcpy(ring_data + off, &pad, sizeof(pad));
+            NVGPUSubmitRingRec rec = { .rec_bytes = sizeof(NVGPUSubmitRingRec), .chan_id = 1U };
+            memcpy(ring_data, &rec, sizeof(rec));
+            __atomic_store_n(&hdr->write_pos, wp + fill + 8U + sizeof(NVGPUSubmitRingRec), __ATOMIC_SEQ_CST);
+            os_sync_wake_by_address_any(&hdr->write_pos, sizeof(uint32_t), OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+            assert(ping(&p.client) == 0);
+            assert(*p.client.submit_error == 0);
+            assert(ok_submit_count == 4001);
+        }
+    }
+
     /* Now force submit failure through the ring and verify sticky error propagation */
     allow_submit = false;
     assert(nvgpu_vk_remote_chan_submit(ctx, ch, NULL, 0, NULL, 0, NULL, 0) == 0);

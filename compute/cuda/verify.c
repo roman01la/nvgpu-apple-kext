@@ -1,9 +1,11 @@
-// Exercise public CUDA entry points, including compiler registration and tensor GEMM.
+// Exercise public CUDA 13 + cuBLAS + cuBLASLt entry points, resident graphs, and sm_120 TC GEMMs.
 #include <cuda_runtime_api.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include "tinynv.h"
 #include "cubin.h"
 #include "qmd.h"
+#include "kernels/nvgpu_tc_sm120.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +14,7 @@
 #include <compression.h>
 #include <zstd.h>
 #include <stdbool.h>
+
 extern unsigned char copy1d_cubin[], gemm_cubin[];
 extern unsigned int copy1d_cubin_len, gemm_cubin_len;
 extern void **__cudaRegisterFatBinary(void *);
@@ -21,6 +24,10 @@ extern void __cudaRegisterFunction(void **, const char *, char *, const char *, 
                                    void *, void *, int *);
 extern int tinycudart_extract_cubin(const void *, const void **, size_t *);
 extern size_t checked_cubin(const void *, size_t);
+extern cublasStatus_t nvgpu_cublas_fp4_gemm_nt(void *stream, int nvfp4, uint32_t M, uint32_t N,
+                                               uint32_t K, const void *A, const void *B, float *C,
+                                               uint32_t sf_a, uint32_t sf_b);
+
 #define CHECK(expr)                                                                                \
     do {                                                                                           \
         int r = (expr);                                                                            \
@@ -36,6 +43,7 @@ extern size_t checked_cubin(const void *, size_t);
             exit(2);                                                                               \
         }                                                                                          \
     } while (0)
+
 static void host_stub(void) {}
 static void put(void *p, uint64_t v, size_t n) {
     memcpy(p, &v, n);
@@ -45,8 +53,8 @@ struct wrapper {
     const void *blob;
     void *filename;
 };
+
 static unsigned char *container(bool zstd) {
-    // A mismatched record first, followed by compressed Blackwell code.
     size_t n = copy1d_cubin_len;
     unsigned char *p = calloc(1, 16 + 64 + n + 64 + 2 * n);
     REQUIRE(p);
@@ -75,8 +83,7 @@ static unsigned char *container(bool zstd) {
     put(p + 8, 128 + n + ((z + 7) & ~7ULL), 8);
     return p;
 }
-// Decode real nvcc output with two different address bases. A 64-bit constant
-// relocation and both halves of SASS immediates must follow the device VA.
+
 static unsigned relocated(const void *file, size_t size, const char *kernel, bool copy_kernel) {
     tinynv_cubin_t elf;
     CHECK(tinynv_cubin_parse(file, size, &elf));
@@ -110,12 +117,11 @@ static unsigned relocated(const void *file, size_t size, const char *kernel, boo
     tinynv_cubin_free(&elf);
     return mask;
 }
+
 static void offline(void) {
     unsigned mask = relocated(copy1d_cubin, copy1d_cubin_len, "tinycudart_copy1d", true);
     mask |= relocated(gemm_cubin, gemm_cubin_len, "tinyblas_gemm_f32", false);
     REQUIRE(mask & 1);
-    // nvcc left the SASS relocation sections empty in these kernels. Check
-    // split immediates separately on a synthetic four-instruction buffer.
     uint8_t code[64] = {0};
     tinynv_reloc_t pair[] = {{.at = 0, .target = 0x123456, .type = 0x38, .addend = -4},
                              {.at = 16, .target = 0x123456, .type = 0x39, .addend = -4}};
@@ -130,6 +136,45 @@ static void offline(void) {
     REQUIRE(!memcmp(cb + 216, block, 12) && !memcmp(cb + 220, grid, 12));
     puts("PASS sm_120 bank 0 geometry, bank 2 and ELF 64-bit and synthetic split immediate "
          "relocations");
+
+    /* Validate precompiled sm_120 5th-Gen Tensor Core cubin bundle */
+    REQUIRE(checked_cubin(nvgpu_tc_sm120_cubin, nvgpu_tc_sm120_cubin_len));
+    tinynv_cubin_t tc_elf;
+    CHECK(tinynv_cubin_parse(nvgpu_tc_sm120_cubin, nvgpu_tc_sm120_cubin_len, &tc_elf));
+    REQUIRE(tc_elf.sm_arch == 120 && tc_elf.nkernels == 12);
+    for (int i = 0; i < tc_elf.nkernels; i++) {
+        REQUIRE(tc_elf.kernels[i].param_base == 0x380 && tc_elf.kernels[i].regs > 0);
+        tinynv_image_t tim = {0};
+        CHECK(tinynv_cubin_image(&tc_elf, tc_elf.kernels[i].name, 0, &tim));
+        REQUIRE(!tim.unresolved && tim.len > 0);
+        tinynv_image_free(&tim);
+    }
+    tinynv_cubin_free(&tc_elf);
+    puts("PASS embedded nvgpu_tc_sm120.cubin (12 sm_120 Tensor Core kernels)");
+
+    /* Validate cuBLASLt descriptor & version API offline */
+    int major = 0;
+    REQUIRE(cublasLtGetVersion() == 130000);
+    CHECK(cublasLtGetProperty(MAJOR_VERSION, &major));
+    REQUIRE(major == 13);
+    cublasLtMatrixLayout_t lay = NULL;
+    CHECK(cublasLtMatrixLayoutCreate(&lay, CUDA_R_16F, 256, 128, 256));
+    int32_t ord = CUBLASLT_ORDER_ROW, got_ord = -1;
+    CHECK(cublasLtMatrixLayoutSetAttribute(lay, CUBLASLT_MATRIX_LAYOUT_ORDER, &ord, sizeof(ord)));
+    CHECK(cublasLtMatrixLayoutGetAttribute(lay, CUBLASLT_MATRIX_LAYOUT_ORDER, &got_ord,
+                                           sizeof(got_ord), NULL));
+    REQUIRE(got_ord == CUBLASLT_ORDER_ROW);
+    CHECK(cublasLtMatrixLayoutDestroy(lay));
+    cublasLtMatmulDesc_t mdesc = NULL;
+    CHECK(cublasLtMatmulDescCreate(&mdesc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t ta = CUBLAS_OP_T, got_ta = CUBLAS_OP_N;
+    CHECK(cublasLtMatmulDescSetAttribute(mdesc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof(ta)));
+    CHECK(cublasLtMatmulDescGetAttribute(mdesc, CUBLASLT_MATMUL_DESC_TRANSA, &got_ta,
+                                         sizeof(got_ta), NULL));
+    REQUIRE(got_ta == CUBLAS_OP_T);
+    CHECK(cublasLtMatmulDescDestroy(mdesc));
+    puts("PASS libcublasLt offline descriptors and version checks");
+
     const void *q = NULL;
     size_t n = 0;
     REQUIRE(checked_cubin(copy1d_cubin, copy1d_cubin_len));
@@ -161,8 +206,7 @@ static void offline(void) {
     REQUIRE(count == 0);
     puts("PASS bounded sm_120 selection, LZ4, Zstd, malformed lengths, absent broker");
 }
-// Each grid consumes only its predecessor's output. Check all intermediate
-// tiles too, so skipping a grid cannot be hidden by a later overwrite.
+
 static cudaGraph_t capture_chain(cudaStream_t s, unsigned char *base, unsigned char *seed,
                                  size_t width, unsigned depth, bool reverse, bool mixed) {
     cudaGraph_t graph = NULL;
@@ -211,21 +255,88 @@ static void graphs_test(cudaStream_t s, unsigned char *x, unsigned char *src, un
     REQUIRE(!memcmp(dst, src, 241));
     puts("PASS 538 dependent grids, changed inputs, exec update, 131 replays and in-flight destroy");
 
-    for (unsigned mixed = 0; mixed <= 1; mixed++) {
-        unsigned depth = mixed ? 5 : 1025;
-        size_t bytes = (depth + 1) * 123;
-        graph = capture_chain(s, x, src, 123, depth, false, mixed);
+    /* N-segment resident graph across 2,050 grids (3 hardware QMD chains: 1024 + 1024 + 2) */
+    {
+        unsigned depth = 2050;
+        size_t w = 61, bytes = (depth + 1) * w;
+        graph = capture_chain(s, x, src, w, depth, false, false);
         CHECK(cudaGraphInstantiate(&exec, graph, 0));
         CHECK(cudaGraphDestroy(graph));
-        CHECK(cudaMemsetAsync(x, 0xff, bytes, s));
-        CHECK(cudaGraphLaunch(exec, s));
-        CHECK(cudaMemcpyAsync(dst, x, bytes, cudaMemcpyDeviceToHost, s));
-        CHECK(cudaStreamSynchronize(s));
-        for (size_t i = 0; i < bytes; i++)
-            REQUIRE(dst[i] == (mixed && i >= 246 ? 0x5a : src[i % 123]));
+        for (unsigned pass = 0; pass < 2; pass++) {
+            for (unsigned i = 0; i < w; i++)
+                src[i] = (unsigned char)(i * 7 + pass * 13 + 3);
+            CHECK(cudaMemsetAsync(x, 0xff, bytes, s));
+            CHECK(cudaGraphLaunch(exec, s));
+            CHECK(cudaMemcpyAsync(dst, x, bytes, cudaMemcpyDeviceToHost, s));
+            CHECK(cudaStreamSynchronize(s));
+            for (size_t i = 0; i < bytes; i++)
+                REQUIRE(dst[i] == src[i % w]);
+        }
         CHECK(cudaGraphExecDestroy(exec));
+        puts("PASS 3-segment resident CUDA Graph across 2,050 grids (1024 + 1024 + 2)");
     }
-    puts("PASS oversized graph fallback and interleaved fill ordering");
+
+    /* Copy/memset-segmented resident graph (2 launches -> async CE memset -> 4 launches), run twice */
+    {
+        unsigned depth = 6;
+        size_t w = 123, bytes = (depth + 1) * w;
+        graph = capture_chain(s, x, src, w, depth, false, true);
+        CHECK(cudaGraphInstantiate(&exec, graph, 0));
+        CHECK(cudaGraphDestroy(graph));
+        for (unsigned pass = 0; pass < 2; pass++) {
+            for (unsigned i = 0; i < w; i++)
+                src[i] = (unsigned char)(i * 5 + pass * 29 + 1);
+            CHECK(cudaMemsetAsync(x, 0xff, bytes, s));
+            CHECK(cudaGraphLaunch(exec, s));
+            CHECK(cudaMemcpyAsync(dst, x, bytes, cudaMemcpyDeviceToHost, s));
+            CHECK(cudaStreamSynchronize(s));
+            for (size_t i = 0; i < bytes; i++)
+                REQUIRE(dst[i] == (i >= 2 * w ? 0x5a : src[i % w]));
+        }
+        CHECK(cudaGraphExecDestroy(exec));
+        puts("PASS copy/memset-segmented resident CUDA Graph (both compute segments resident)");
+    }
+}
+
+static void streams_and_memset_test(cudaStream_t s1) {
+    cudaStream_t s2 = NULL;
+    CHECK(cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking));
+    unsigned char *d1 = NULL, *d2 = NULL, *h1 = NULL, *h2 = NULL;
+    const size_t sz = 4096;
+    CHECK(cudaMalloc((void **)&d1, sz));
+    CHECK(cudaMalloc((void **)&d2, sz));
+    CHECK(cudaHostAlloc((void **)&h1, sz, cudaHostAllocMapped));
+    CHECK(cudaHostAlloc((void **)&h2, sz, cudaHostAllocMapped));
+    void *dev_h1 = NULL;
+    CHECK(cudaHostGetDevicePointer(&dev_h1, h1, 0));
+    REQUIRE(dev_h1 != NULL);
+
+    /* Exercise inline hardware CE memset with unaligned offsets and odd byte lengths */
+    CHECK(cudaMemsetAsync(d1, 0x11, sz, s1));
+    CHECK(cudaMemsetAsync(d1 + 1, 0x22, 3, s1));
+    CHECK(cudaMemsetAsync(d1 + 7, 0x33, 19, s1));
+    CHECK(cudaMemsetAsync(d2, 0x44, sz, s2));
+
+    cudaEvent_t ev = NULL;
+    CHECK(cudaEventCreate(&ev));
+    CHECK(cudaEventRecord(ev, s1));
+    CHECK(cudaStreamWaitEvent(s2, ev, 0));
+    CHECK(cudaMemcpyAsync(h1, d1, sz, cudaMemcpyDeviceToHost, s2));
+    CHECK(cudaMemcpyAsync(h2, d2, sz, cudaMemcpyDeviceToHost, s2));
+    CHECK(cudaStreamSynchronize(s2));
+
+    for (size_t i = 0; i < sz; i++) {
+        unsigned char want = (i >= 1 && i < 4) ? 0x22 : (i >= 7 && i < 26) ? 0x33 : 0x11;
+        REQUIRE(h1[i] == want);
+        REQUIRE(h2[i] == 0x44);
+    }
+    CHECK(cudaEventDestroy(ev));
+    CHECK(cudaFreeHost(h1));
+    CHECK(cudaFreeHost(h2));
+    CHECK(cudaFree(d1));
+    CHECK(cudaFree(d2));
+    CHECK(cudaStreamDestroy(s2));
+    puts("PASS inline CE memset (unaligned/odd), cudaHostGetDevicePointer, and non-blocking dual-CE stream wait");
 }
 
 static void registration(cudaStream_t s) {
@@ -263,6 +374,348 @@ static void registration(cudaStream_t s) {
     CHECK(cudaFreeHost(dst));
     __cudaUnregisterFatBinary(m);
 }
+
+static uint16_t float_to_bf16(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    return (uint16_t)(u >> 16);
+}
+static float bf16_to_float(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+/* Encode small exact integers/halves in FP8 E4M3 (bias=7): 0, +-0.5, +-1, +-1.5, +-2 */
+static uint8_t encode_e4m3_simple(int v) {
+    /* v in {-2, -1, 0, 1, 2} */
+    if (v == 0) return 0x00;
+    uint8_t s = v < 0 ? 0x80u : 0x00u;
+    int a = v < 0 ? -v : v;
+    if (a == 1) return s | (7u << 3);      /* 1.0 = 2^(7-7) * 1.0 */
+    return s | (8u << 3);                  /* 2.0 = 2^(8-7) * 1.0 */
+}
+static float decode_e2m1_nib(uint8_t nib) {
+    static const float lut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+    float v = lut[nib & 7u];
+    return (nib & 8u) ? -v : v;
+}
+
+static void tc_sm120_and_cublaslt_test(cudaStream_t s) {
+    cublasHandle_t h;
+    CHECK(cublasCreate(&h));
+    CHECK(cublasSetStream(h, s));
+
+    /* 1. sm_120 Tensor Core TN 256 x 256 x 128 across FP16->FP16, FP16->FP32, BF16->FP32, TF32, FP8, INT8 */
+    const int M = 256, N = 256, K = 128;
+    float *af = malloc((size_t)M * K * 4), *bf = malloc((size_t)K * N * 4), *cf = malloc((size_t)M * N * 4);
+    _Float16 *ah = malloc((size_t)M * K * 2), *bh = malloc((size_t)K * N * 2), *ch = malloc((size_t)M * N * 2);
+    uint16_t *abf = malloc((size_t)M * K * 2), *bbf = malloc((size_t)K * N * 2);
+    uint8_t *af8 = malloc((size_t)M * K), *bf8 = malloc((size_t)K * N);
+    int8_t *ai8 = malloc((size_t)M * K), *bi8 = malloc((size_t)K * N);
+    int32_t *ci32 = malloc((size_t)M * N * 4);
+    float *ref_f = calloc((size_t)M * N, 4);
+    int32_t *ref_i = calloc((size_t)M * N, 4);
+
+    /* Column-major A(K, M) and B(K, N) for opA=T, opB=N */
+    for (int col = 0; col < M; col++) {
+        for (int row = 0; row < K; row++) {
+            int idx = col * K + row;
+            int iv = ((col * 3 + row * 5) % 5) - 2; /* -2..2 exact in FP16, BF16, TF32, FP8 E4M3, INT8 */
+            af[idx] = (float)iv;
+            ah[idx] = (_Float16)iv;
+            abf[idx] = float_to_bf16((float)iv);
+            af8[idx] = encode_e4m3_simple(iv);
+            ai8[idx] = (int8_t)iv;
+        }
+    }
+    for (int col = 0; col < N; col++) {
+        for (int row = 0; row < K; row++) {
+            int idx = col * K + row;
+            int iv = ((col * 7 + row * 2) % 5) - 2;
+            bf[idx] = (float)iv;
+            bh[idx] = (_Float16)iv;
+            bbf[idx] = float_to_bf16((float)iv);
+            bf8[idx] = encode_e4m3_simple(iv);
+            bi8[idx] = (int8_t)iv;
+        }
+    }
+    for (int j = 0; j < N; j++) {
+        for (int i = 0; i < M; i++) {
+            int32_t acc = 0;
+            for (int p = 0; p < K; p++)
+                acc += (int32_t)ai8[i * K + p] * (int32_t)bi8[j * K + p];
+            ref_i[j * M + i] = acc;
+            ref_f[j * M + i] = (float)acc;
+        }
+    }
+
+    void *dA, *dB, *dC, *dD;
+    CHECK(cudaMalloc(&dA, (size_t)M * K * 4));
+    CHECK(cudaMalloc(&dB, (size_t)K * N * 4));
+    CHECK(cudaMalloc(&dC, (size_t)M * N * 4));
+    CHECK(cudaMalloc(&dD, (size_t)M * N * 4));
+    float alpha = 1.0f, beta = 0.0f;
+    _Float16 alpha16 = (_Float16)1.0f, beta16 = (_Float16)0.0f;
+    int32_t alpha32i = 1, beta32i = 0;
+
+    /* FP16 -> FP16 (HMMA.16816.F16) */
+    CHECK(cudaMemcpy(dA, ah, (size_t)M * K * 2, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dB, bh, (size_t)K * N * 2, cudaMemcpyHostToDevice));
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha16, dA, CUDA_R_16F, K, dB,
+                       CUDA_R_16F, K, &beta16, dC, CUDA_R_16F, M, CUBLAS_COMPUTE_16F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CHECK(cudaMemcpy(ch, dC, (size_t)M * N * 2, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < M * N; i++)
+        REQUIRE(fabsf((float)ch[i] - ref_f[i]) < 1e-2f);
+
+    /* FP16 -> FP32 (HMMA.16816.F32) */
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha, dA, CUDA_R_16F, K, dB,
+                       CUDA_R_16F, K, &beta, dC, CUDA_R_32F, M, CUBLAS_COMPUTE_32F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CHECK(cudaMemcpy(cf, dC, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < M * N; i++)
+        REQUIRE(cf[i] == ref_f[i]);
+
+    /* BF16 -> FP32 (HMMA.16816.F32.BF16) */
+    CHECK(cudaMemcpy(dA, abf, (size_t)M * K * 2, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dB, bbf, (size_t)K * N * 2, cudaMemcpyHostToDevice));
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha, dA, CUDA_R_16BF, K, dB,
+                       CUDA_R_16BF, K, &beta, dC, CUDA_R_32F, M, CUBLAS_COMPUTE_32F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CHECK(cudaMemcpy(cf, dC, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < M * N; i++)
+        REQUIRE(cf[i] == ref_f[i]);
+
+    /* TF32 -> FP32 (HMMA.1688.F32.TF32) */
+    CHECK(cudaMemcpy(dA, af, (size_t)M * K * 4, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dB, bf, (size_t)K * N * 4, cudaMemcpyHostToDevice));
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha, dA, CUDA_R_32F, K, dB,
+                       CUDA_R_32F, K, &beta, dC, CUDA_R_32F, M, CUBLAS_COMPUTE_32F_FAST_TF32,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CHECK(cudaMemcpy(cf, dC, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < M * N; i++)
+        REQUIRE(cf[i] == ref_f[i]);
+
+    /* FP8 E4M3 -> FP32 & FP16 (QMMA.16832) */
+    CHECK(cudaMemcpy(dA, af8, (size_t)M * K, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dB, bf8, (size_t)K * N, cudaMemcpyHostToDevice));
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha, dA, CUDA_R_8F_E4M3, K, dB,
+                       CUDA_R_8F_E4M3, K, &beta, dC, CUDA_R_32F, M, CUBLAS_COMPUTE_32F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CHECK(cudaMemcpy(cf, dC, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < M * N; i++)
+        REQUIRE(cf[i] == ref_f[i]);
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha16, dA, CUDA_R_8F_E4M3, K, dB,
+                       CUDA_R_8F_E4M3, K, &beta16, dC, CUDA_R_16F, M, CUBLAS_COMPUTE_16F,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CHECK(cudaMemcpy(ch, dC, (size_t)M * N * 2, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < M * N; i++)
+        REQUIRE(fabsf((float)ch[i] - ref_f[i]) < 1e-2f);
+
+    /* INT8 -> INT32 (IMMA.16832) */
+    CHECK(cudaMemcpy(dA, ai8, (size_t)M * K, cudaMemcpyHostToDevice));
+    CHECK(cudaMemcpy(dB, bi8, (size_t)K * N, cudaMemcpyHostToDevice));
+    CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, K, &alpha32i, dA, CUDA_R_8I, K, dB,
+                       CUDA_R_8I, K, &beta32i, dC, CUDA_R_32I, M, CUBLAS_COMPUTE_32I,
+                       CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    CHECK(cudaMemcpy(ci32, dC, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+    for (int i = 0; i < M * N; i++)
+        REQUIRE(ci32[i] == ref_i[i]);
+
+    puts("PASS sm_120 5th-Gen Tensor Core cublasGemmEx (FP16/BF16/TF32/FP8/INT8 exact)");
+
+    /* 2. Persistent Stream-K FP16 -> FP32 (M=256, N=256, K=512: 4 tiles < 48 SMs, 16 k-tiles) */
+    {
+        const int SK = 512;
+        _Float16 *sah = malloc((size_t)M * SK * 2), *sbh = malloc((size_t)SK * N * 2);
+        void *sdA, *sdB;
+        CHECK(cudaMalloc(&sdA, (size_t)M * SK * 2));
+        CHECK(cudaMalloc(&sdB, (size_t)SK * N * 2));
+        for (int i = 0; i < M * SK; i++) sah[i] = (_Float16)(((i * 3) % 5) - 2);
+        for (int i = 0; i < SK * N; i++) sbh[i] = (_Float16)(((i * 7) % 5) - 2);
+        CHECK(cudaMemcpy(sdA, sah, (size_t)M * SK * 2, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(sdB, sbh, (size_t)SK * N * 2, cudaMemcpyHostToDevice));
+        CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, M, N, SK, &alpha, sdA, CUDA_R_16F, SK, sdB,
+                           CUDA_R_16F, SK, &beta, dC, CUDA_R_32F, M, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CHECK(cudaMemcpy(cf, dC, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+        for (int j = 0; j < N; j += 31) {
+            for (int i = 0; i < M; i += 29) {
+                float acc = 0;
+                for (int p = 0; p < SK; p++)
+                    acc += (float)sah[i * SK + p] * (float)sbh[j * SK + p];
+                REQUIRE(fabsf(cf[j * M + i] - acc) < 1e-3f);
+            }
+        }
+        CHECK(cudaFree(sdA));
+        CHECK(cudaFree(sdB));
+        free(sah);
+        free(sbh);
+        puts("PASS sm_120 Persistent Stream-K FP16->FP32 GEMM");
+    }
+
+    /* 3. 5th-Gen Blackwell OMMA.SF MXFP4 & NVFP4 GEMM (256 x 256 x 256) */
+    {
+        const uint32_t FM = 256, FN = 256, FK = 256;
+        uint8_t *pa = malloc((size_t)FM * FK / 2), *pb = malloc((size_t)FN * FK / 2);
+        for (size_t i = 0; i < (size_t)FM * FK / 2; i++) {
+            uint8_t lo = (uint8_t)((i * 3) & 7u), hi = (uint8_t)(((i * 5) & 7u) | ((i & 1u) << 3));
+            pa[i] = lo | (hi << 4);
+        }
+        for (size_t i = 0; i < (size_t)FN * FK / 2; i++) {
+            uint8_t lo = (uint8_t)((i * 7) & 7u), hi = (uint8_t)(((i * 11) & 7u) | (((i >> 1) & 1u) << 3));
+            pb[i] = lo | (hi << 4);
+        }
+        CHECK(cudaMemcpy(dA, pa, (size_t)FM * FK / 2, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(dB, pb, (size_t)FN * FK / 2, cudaMemcpyHostToDevice));
+        for (int mode = 0; mode < 2; mode++) {
+            uint32_t sf = mode ? 0x38383838u : 0x7F7F7F7Fu;
+            CHECK(nvgpu_cublas_fp4_gemm_nt(s, mode, FM, FN, FK, dA, dB, (float *)dC, sf, sf));
+            CHECK(cudaMemcpy(cf, dC, (size_t)FM * FN * 4, cudaMemcpyDeviceToHost));
+            for (uint32_t r = 0; r < FM; r += 37) {
+                for (uint32_t c = 0; c < FN; c += 41) {
+                    float acc = 0.0f;
+                    for (uint32_t p = 0; p < FK; p++) {
+                        uint8_t ba = pa[(r * FK + p) >> 1];
+                        uint8_t bb = pb[(c * FK + p) >> 1];
+                        uint8_t na = (p & 1u) ? (ba >> 4) : (ba & 0xfu);
+                        uint8_t nb = (p & 1u) ? (bb >> 4) : (bb & 0xfu);
+                        acc += decode_e2m1_nib(na) * decode_e2m1_nib(nb);
+                    }
+                    REQUIRE(cf[r * FN + c] == acc);
+                }
+            }
+        }
+        free(pa);
+        free(pb);
+        puts("PASS 5th-Gen Blackwell OMMA.SF MXFP4 and NVFP4 GEMM (bit-exact)");
+    }
+
+    /* 4. libcublasLt (COL order, ROW order, out-of-place D != C with beta=0.5) */
+    {
+        cublasLtHandle_t lt = NULL;
+        cublasLtMatmulDesc_t desc = NULL;
+        cublasLtMatrixLayout_t lA = NULL, lB = NULL, lC = NULL, lD = NULL;
+        cublasLtMatmulPreference_t pref = NULL;
+        cublasLtMatmulHeuristicResult_t heur;
+        int nheur = 0;
+        CHECK(cublasLtCreate(&lt));
+        CHECK(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+        cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
+        CHECK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
+        CHECK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN)));
+        CHECK(cublasLtMatrixLayoutCreate(&lA, CUDA_R_16F, K, M, K));
+        CHECK(cublasLtMatrixLayoutCreate(&lB, CUDA_R_16F, K, N, K));
+        CHECK(cublasLtMatrixLayoutCreate(&lC, CUDA_R_32F, M, N, M));
+        CHECK(cublasLtMatrixLayoutCreate(&lD, CUDA_R_32F, M, N, M));
+        CHECK(cublasLtMatmulPreferenceCreate(&pref));
+        CHECK(cublasLtMatmulAlgoGetHeuristic(lt, desc, lA, lB, lC, lD, pref, 1, &heur, &nheur));
+        REQUIRE(nheur == 1 && heur.state == CUBLAS_STATUS_SUCCESS);
+
+        CHECK(cudaMemcpy(dA, ah, (size_t)M * K * 2, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(dB, bh, (size_t)K * N * 2, cudaMemcpyHostToDevice));
+        for (int i = 0; i < M * N; i++) cf[i] = 4.0f;
+        CHECK(cudaMemcpy(dC, cf, (size_t)M * N * 4, cudaMemcpyHostToDevice));
+        CHECK(cudaMemsetAsync(dD, 0, (size_t)M * N * 4, s));
+        float lt_beta = 0.5f;
+        CHECK(cublasLtMatmul(lt, desc, &alpha, dA, lA, dB, lB, &lt_beta, dC, lC, dD, lD,
+                             &heur.algo, NULL, 0, s));
+        CHECK(cudaMemcpy(cf, dD, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < M * N; i++)
+            REQUIRE(fabsf(cf[i] - (ref_f[i] + 2.0f)) < 1e-3f);
+
+        /* Row-major cublasLtMatmul: D_rm[N, M] = B_rm[N, K] @ A_rm[M, K]^T */
+        int32_t row_ord = CUBLASLT_ORDER_ROW;
+        CHECK(cublasLtMatrixLayoutDestroy(lA));
+        CHECK(cublasLtMatrixLayoutDestroy(lB));
+        CHECK(cublasLtMatrixLayoutDestroy(lD));
+        CHECK(cublasLtMatrixLayoutCreate(&lA, CUDA_R_16F, N, K, K));
+        CHECK(cublasLtMatrixLayoutCreate(&lB, CUDA_R_16F, M, K, K));
+        CHECK(cublasLtMatrixLayoutCreate(&lD, CUDA_R_32F, N, M, M));
+        CHECK(cublasLtMatrixLayoutSetAttribute(lA, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_ord, sizeof(row_ord)));
+        CHECK(cublasLtMatrixLayoutSetAttribute(lB, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_ord, sizeof(row_ord)));
+        CHECK(cublasLtMatrixLayoutSetAttribute(lD, CUBLASLT_MATRIX_LAYOUT_ORDER, &row_ord, sizeof(row_ord)));
+        CHECK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opN, sizeof(opN)));
+        CHECK(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &opT, sizeof(opT)));
+        CHECK(cublasLtMatmul(lt, desc, &alpha, dB, lA, dA, lB, &beta, dD, lD, dD, lD,
+                             NULL, NULL, 0, s));
+        CHECK(cudaMemcpy(cf, dD, (size_t)M * N * 4, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < M * N; i++)
+            REQUIRE(cf[i] == ref_f[i]);
+
+        CHECK(cublasLtMatmulPreferenceDestroy(pref));
+        CHECK(cublasLtMatrixLayoutDestroy(lA));
+        CHECK(cublasLtMatrixLayoutDestroy(lB));
+        CHECK(cublasLtMatrixLayoutDestroy(lC));
+        CHECK(cublasLtMatrixLayoutDestroy(lD));
+        CHECK(cublasLtMatmulDescDestroy(desc));
+        CHECK(cublasLtDestroy(lt));
+        puts("PASS libcublasLt COL/ROW/out-of-place matmul and heuristic checks");
+    }
+
+    /* 5. Split-K GEMM captured & replayed inside a CUDA Graph (m=256, n=32, k=1024) */
+    {
+        const int SM = 256, SN = 32, SK = 1024;
+        _Float16 *ka = malloc((size_t)SM * SK * 2), *kb = malloc((size_t)SK * SN * 2);
+        float *kc = malloc((size_t)SM * SN * 4);
+        for (int i = 0; i < SM * SK; i++) ka[i] = (_Float16)(((i * 5) % 5) - 2);
+        for (int i = 0; i < SK * SN; i++) kb[i] = (_Float16)(((i * 3) % 5) - 2);
+        void *kdA, *kdB, *kdC;
+        CHECK(cudaMalloc(&kdA, (size_t)SM * SK * 2));
+        CHECK(cudaMalloc(&kdB, (size_t)SK * SN * 2));
+        CHECK(cudaMalloc(&kdC, (size_t)SM * SN * 4));
+        CHECK(cudaMemcpy(kdA, ka, (size_t)SM * SK * 2, cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(kdB, kb, (size_t)SK * SN * 2, cudaMemcpyHostToDevice));
+        /* Trigger lazy split-K workspace allocation outside capture */
+        CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, SM, SN, SK, &alpha, kdA, CUDA_R_16F, SK,
+                           kdB, CUDA_R_16F, SK, &beta, kdC, CUDA_R_32F, SM, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CHECK(cudaStreamSynchronize(s));
+        cudaGraph_t kg = NULL;
+        cudaGraphExec_t ke = NULL;
+        CHECK(cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed));
+        CHECK(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, SM, SN, SK, &alpha, kdA, CUDA_R_16F, SK,
+                           kdB, CUDA_R_16F, SK, &beta, kdC, CUDA_R_32F, SM, CUBLAS_COMPUTE_32F,
+                           CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        CHECK(cudaStreamEndCapture(s, &kg));
+        CHECK(cudaGraphInstantiate(&ke, kg, 0));
+        CHECK(cudaGraphDestroy(kg));
+        CHECK(cudaMemsetAsync(kdC, 0, (size_t)SM * SN * 4, s));
+        CHECK(cudaGraphLaunch(ke, s));
+        CHECK(cudaMemcpyAsync(kc, kdC, (size_t)SM * SN * 4, cudaMemcpyDeviceToHost, s));
+        CHECK(cudaStreamSynchronize(s));
+        for (int j = 0; j < SN; j++) {
+            for (int i = 0; i < SM; i += 17) {
+                float acc = 0.0f;
+                for (int p = 0; p < SK; p++)
+                    acc += (float)ka[i * SK + p] * (float)kb[j * SK + p];
+                REQUIRE(fabsf(kc[j * SM + i] - acc) < 1e-2f);
+            }
+        }
+        CHECK(cudaGraphExecDestroy(ke));
+        CHECK(cudaFree(kdA));
+        CHECK(cudaFree(kdB));
+        CHECK(cudaFree(kdC));
+        free(ka);
+        free(kb);
+        free(kc);
+        puts("PASS Split-K cuBLAS GEMM inside CUDA Graph capture/replay");
+    }
+
+    CHECK(cublasDestroy(h));
+    CHECK(cudaFree(dA));
+    CHECK(cudaFree(dB));
+    CHECK(cudaFree(dC));
+    CHECK(cudaFree(dD));
+    free(af); free(bf); free(cf);
+    free(ah); free(bh); free(ch);
+    free(abf); free(bbf);
+    free(af8); free(bf8);
+    free(ai8); free(bi8); free(ci32);
+    free(ref_f); free(ref_i);
+}
+
 static void gemm(cudaStream_t s) {
     enum { M = 71, N = 65, K = 96 };
     float a[M * K], b[K * N], c[M * N], ref[M * N];
@@ -324,6 +777,7 @@ static void gemm(cudaStream_t s) {
     CHECK(cudaFree(y));
     CHECK(cudaFree(z));
 }
+
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     if (argc == 2 && !strcmp(argv[1], "offline")) {
@@ -355,10 +809,12 @@ int main(int argc, char **argv) {
     puts("PASS pageable multichunk round trip");
     cudaStream_t s;
     CHECK(cudaStreamCreate(&s));
+    streams_and_memset_test(s);
     registration(s);
     gemm(s);
+    tc_sm120_and_cublaslt_test(s);
     CHECK(cudaStreamDestroy(s));
     CHECK(cudaDeviceSynchronize());
-    puts("PASS native CUDA on nvgpu-brokerd");
+    puts("PASS native CUDA 13 + cuBLAS + cuBLASLt on nvgpu-brokerd");
     return 0;
 }

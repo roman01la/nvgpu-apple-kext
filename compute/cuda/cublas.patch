@@ -1,0 +1,77 @@
+--- cublas.c
++++ cublas.c
+@@ -22,5 +22,10 @@
+ extern tinynv_device_t tinycudart_device(void);       // provided by libtinycudart
+ extern tinynv_stream_t tinycudart_default_stream(void);
+ extern int tinycudart_trace(void); extern void tinycudart_count_launch(const char*); extern void tinycudart_time_launch(const char*, double); extern double tinycudart_now_ns(void);   // the runtime's trace/stats, so cuBLAS launches are seen too
++extern int nvgpu_cublas_sm_count(void);
++extern cublasStatus_t nvgpu_tc_try_gemm(tinynv_stream_t s, cublasOperation_t opA, cublasOperation_t opB,
++    int m, int n, int k, float alpha, const void *A, cudaDataType Atype, int lda, long long sA,
++    const void *B, cudaDataType Btype, int ldb, long long sB, float beta, void *C,
++    cudaDataType Ctype, int ldc, long long sC, int batch, cublasComputeType_t ct);
+ extern unsigned char gemm_cubin[]; extern unsigned int gemm_cubin_len;   // gemm.cubin embedded by the Makefile (xxd -i)
+ static tinynv_module_t g_mod; static int g_mod_tried;
+@@ -60,6 +68,7 @@
+ int tinycublas_splitk_plan(int m, int n, int k, int batch){
+   if (m <= 0 || n <= 0 || k <= 0 || batch <= 0) return 1;
+   long long gx=(m+63)/64, gy=(n+63)/64;
+   if (gy != 1) return 1;                                       // n > 64: never split (gx >= 170 leaves S at 1 below)
+-  int S=1; while (gx*S < 170 && S < 16) S*=2;                  // smallest power of two reaching 170 blocks, at most 16
++  int sm=nvgpu_cublas_sm_count();
++  int S=1; while (gx*S < sm && S < 16) S*=2;                   // smallest power of two reaching sm_count blocks, at most 16
+   while (S > 1 && k < 128*S) S/=2;                             // every slice keeps at least 4 k-tiles of 32
+@@ -96,2 +105,2 @@
+-static int dtype_code(cudaDataType t){ return t==CUDA_R_32F?0 : t==CUDA_R_16F?1 : t==CUDA_R_16BF?2 : -1; }
++static int dtype_code(cudaDataType t){ return t==CUDA_R_32F?0 : t==CUDA_R_16F?1 : t==CUDA_R_16BF?2 : t==CUDA_R_8F_E4M3?3 : t==CUDA_R_8I?4 : t==CUDA_R_32I?5 : -1; }
+ // cublas alpha/beta are in the COMPUTE type: CUBLAS_COMPUTE_16F means they are __half, not float. ggml's f16 matmul uses
+@@ -106,2 +116,2 @@
+-static float cublas_scalar(const void* p, cublasComputeType_t ct){ return (ct==CUBLAS_COMPUTE_16F || ct==CUBLAS_COMPUTE_16F_PEDANTIC) ? half_bits_to_float(*(const uint16_t*)p) : *(const float*)p; }
++static float cublas_scalar(const void* p, cublasComputeType_t ct){ return (ct==CUBLAS_COMPUTE_16F || ct==CUBLAS_COMPUTE_16F_PEDANTIC) ? half_bits_to_float(*(const uint16_t*)p) : (ct==CUBLAS_COMPUTE_32I || ct==CUBLAS_COMPUTE_32I_PEDANTIC) ? (float)(*(const int32_t*)p) : *(const float*)p; }
+ // THE TYPE CONTRACT these entry points serve (G's review of the bf16 fix, 2026-09-21). A and B must be ONE type, the compute
+@@ -119,6 +129,9 @@
+   int c32 = ct==CUBLAS_COMPUTE_32F || ct==CUBLAS_COMPUTE_32F_PEDANTIC;
+   int c16 = ct==CUBLAS_COMPUTE_16F || ct==CUBLAS_COMPUTE_16F_PEDANTIC;
++  int c32i = ct==CUBLAS_COMPUTE_32I || ct==CUBLAS_COMPUTE_32I_PEDANTIC;
+   if (*in == 0) return (c32 || ct==CUBLAS_COMPUTE_32F_FAST_TF32 || ct==CUBLAS_COMPUTE_32F_FAST_16F || ct==CUBLAS_COMPUTE_32F_FAST_16BF) ? 0 : -1;
+   if (*in == 1) return c32 || (c16 && *out == 1) ? 0 : -1;
++  if (*in == 3) return (c32 || c16) && (*out == 0 || *out == 1) ? 0 : -1;
++  if (*in == 4) return (c32i && *out == 5) ? 0 : -1;
+   return c32 ? 0 : -1;
+ }
+@@ -137,3 +150,3 @@
+     long long blocks128 = (long long)((m+127)/128) * ((n+127)/128) * batch;
+-    int small = blocks128 < 2LL * 170;
++    int small = blocks128 < 2LL * nvgpu_cublas_sm_count();
+     int S = (small && h && splitk_enabled()) ? tinycublas_splitk_plan(m, n, k, batch) : 1;
+@@ -155,3 +168,3 @@
+       tinycudart_count_launch(kname); double t0=tinycudart_now_ns();
+-      tinynv_status_t st = tinynv_launch(h->stream, kk, gx,gy,gz, 128,1,1, 0, &q2, sizeof(q2));
++      tinynv_status_t st = blas_launch(h->stream, kk, kname, gx,gy,gz, 128,1,1, &q2, sizeof(q2));
+       tinycudart_time_launch(kname, tinycudart_now_ns()-t0);
+@@ -234,7 +247,13 @@
+ cublasStatus_t cublasGemmEx(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,int n,int k,
+     const void* alpha, const void* A, cudaDataType Atype,int lda, const void* B, cudaDataType Btype,int ldb,
+     const void* beta, void* C, cudaDataType Ctype,int ldc, cublasComputeType_t ct, cublasGemmAlgo_t algo){
+   (void)algo; int in, out; if (gemm_contract(Atype, Btype, Ctype, ct, &in, &out)) return CUBLAS_STATUS_NOT_SUPPORTED;
+-  return launch_gemm((struct tinyblas_handle*)h, ta,tb, m,n,k, cublas_scalar(alpha,ct),A,lda,B,ldb,cublas_scalar(beta,ct),C,ldc, in, out);
++  float al=cublas_scalar(alpha,ct), be=cublas_scalar(beta,ct);
++  struct tinyblas_handle* th=(struct tinyblas_handle*)h;
++  cublasStatus_t tc_st = nvgpu_tc_try_gemm(th?th->stream:tinycudart_default_stream(), ta, tb, m, n, k, al,
++                                           A, Atype, lda, 0, B, Btype, ldb, 0, be, C, Ctype, ldc, 0, 1, ct);
++  if (tc_st != CUBLAS_STATUS_NOT_SUPPORTED) return tc_st;
++  if (in > 2 || out > 2) return CUBLAS_STATUS_NOT_SUPPORTED;
++  return launch_gemm(th, ta,tb, m,n,k, al,A,lda,B,ldb,be,C,ldc, in, out);
+ }
+ // strided/batched: loop the single-GEMM launch (correctness-first; a batched kernel comes with the tensor-core version)
+@@ -242,6 +261,11 @@
+     const void* beta, void* C, cudaDataType Ct,int ldc, long long sC, int batch, cublasComputeType_t ct, cublasGemmAlgo_t algo){
+   (void)algo; int in, out; if (gemm_contract(At, Bt, Ct, ct, &in, &out)) return CUBLAS_STATUS_NOT_SUPPORTED;
+   float al=cublas_scalar(alpha,ct), be=cublas_scalar(beta,ct);
++  struct tinyblas_handle* th=(struct tinyblas_handle*)h;
++  cublasStatus_t tc_st = nvgpu_tc_try_gemm(th?th->stream:tinycudart_default_stream(), ta, tb, m, n, k, al,
++                                           A, At, lda, sA, B, Bt, ldb, sB, be, C, Ct, ldc, sC, batch, ct);
++  if (tc_st != CUBLAS_STATUS_NOT_SUPPORTED) return tc_st;
++  if (in > 2 || out > 2) return CUBLAS_STATUS_NOT_SUPPORTED;
+   int esz = in==0?4:2, osz = out==0?4:2;   // A/B stride in input elements, C stride in output elements
+   if ((in==1 || in==0) && tc_enabled() && (in==0 ? tinycublas_gemm_tf32_kernel() : tinycublas_gemm_tc_kernel()))
+     return launch_gemm_tc((struct tinyblas_handle*)h, ta,tb, m,n,k, al, A,lda,sA, B,ldb,sB, be, C,ldc,sC, batch, in, out);

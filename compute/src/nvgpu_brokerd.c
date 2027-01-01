@@ -637,12 +637,20 @@ static void *submit_ring_thread_main(void *arg) {
             uint32_t off = rp & mask;
             uint32_t tail_room = data_size - off;
             if (tail_room < sizeof(NVGPUSubmitRingRec)) {
-                fprintf(stderr, "[broker] Client #%u submit ring EPROTO (reason=2 rp=%u wp=%u off=%u tail=%u avail=%u rec_bytes=%u)\n",
-                        cs->client_id, rp, wp, off, tail_room, avail, 0U);
-                __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
-                __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
-                rp = wp;
-                break;
+                /* Producer publishes implicit short-tail padding together with
+                 * the next record at offset 0; never consume a lone short tail. */
+                if (avail < tail_room + sizeof(NVGPUSubmitRingRec)) {
+                    fprintf(stderr, "[broker] Client #%u submit ring EPROTO (reason=2 rp=%u wp=%u off=%u tail=%u avail=%u rec_bytes=%u)\n",
+                            cs->client_id, rp, wp, off, tail_room, avail, 0U);
+                    __atomic_store_n(&cs->submit_errno, EPROTO, __ATOMIC_RELEASE);
+                    __atomic_store_n(submit_status(cs->va_slot), EPROTO, __ATOMIC_RELEASE);
+                    rp = wp;
+                    break;
+                }
+                rp += tail_room;
+                avail -= tail_room;
+                off = 0U;
+                tail_room = data_size;
             }
 
             NVGPUSubmitRingRec rec;

@@ -1,11 +1,17 @@
 --- cudart_api.c
 +++ cudart_api.c
-@@ -12,2 +12,4 @@
+@@ -12,2 +12,5 @@
  #include "tinynv.h"
 +extern int nvgpu_copy_kind(const void *, const void *);
 +extern int nvgpu_threads_per_sm(void);
++extern void nvgpu_stream_set_nonblocking(tinynv_stream_t, int);
  #include "hostpool.h"
-@@ -123,3 +125,3 @@
+@@ -117,7 +120,7 @@
+-cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned flags) { (void)flags; tinynv_stream_t t = NULL; tinynv_status_t r = tinynv_stream_create(tinycudart_device(), &t); *s = (cudaStream_t)t; return S(r); }
++cudaError_t cudaStreamCreateWithFlags(cudaStream_t *s, unsigned flags) { tinynv_stream_t t = NULL; tinynv_status_t r = tinynv_stream_create(tinycudart_device(), &t); if (r == TINYNV_OK && (flags & cudaStreamNonBlocking)) nvgpu_stream_set_nonblocking(t, 1); *s = (cudaStream_t)t; return S(r); }
+ cudaError_t cudaStreamDestroy(cudaStream_t s) { return (uintptr_t)s > 2 ? S(tinynv_stream_destroy((tinynv_stream_t)s)) : E(cudaSuccess); }
+ cudaError_t cudaStreamSynchronize(cudaStream_t s) { if (tinycudart_capturing_nv(st(s))) return tinycudart_capture_refuse(); double _t0=tinycudart_now_ns(); cudaError_t _r; { tinycudart_count_sync(); TRACE("streamSynchronize %p", (void *)s); if (!tinynv_stream_needs_wait(st(s))) { tinycudart_count_sync_flushed(); _r=S(tinynv_stream_flush(st(s))); } else _r=S(tinynv_stream_sync(st(s))); } tinycudart_time_api(3, tinycudart_now_ns()-_t0); return _r; }
+ cudaError_t cudaStreamWaitEvent(cudaStream_t s, cudaEvent_t e, unsigned flags) { if (tinycudart_capturing_nv(st(s))) return E(cudaSuccess); double _t0=tinycudart_now_ns(); cudaError_t _r; { (void)flags; _r=S(tinynv_stream_wait_event(st(s), (tinynv_event_t)e)); } tinycudart_time_api(5, tinycudart_now_ns()-_t0); return _r; }
  cudaError_t cudaEventCreateWithFlags(cudaEvent_t *e, unsigned flags) { (void)flags; tinynv_event_t t = NULL; tinynv_status_t r = tinynv_event_create(tinycudart_device(), &t); *e = (cudaEvent_t)t; return S(r); }
 -cudaError_t cudaEventDestroy(cudaEvent_t e) { (void)e; return E(cudaSuccess); } // the contract has no event destroy; a timeline value is a few bytes, kept for the process lifetime
 +cudaError_t cudaEventDestroy(cudaEvent_t e) { return S(tinynv_event_destroy((tinynv_event_t)e)); }

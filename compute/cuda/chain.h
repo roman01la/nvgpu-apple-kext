@@ -1,7 +1,9 @@
-// A chain fits either a ticketed ring slot or a dedicated VRAM allocation.
-// The broker appends a WFI timeline release after the one head dispatch.
-#define MAX_GRAPH_GRIDS 1024u
-#define MAX_GRAPH_BYTES (16u << 20)
+// A chain fits either a ticketed ring slot or a dedicated VRAM/BAR1 allocation.
+// The broker appends a WFI timeline release after each head dispatch.
+#define MAX_CHAIN_GRIDS 1024u
+#define MAX_GRAPH_SEGS 16u
+#define MAX_GRAPH_GRIDS (MAX_CHAIN_GRIDS * MAX_GRAPH_SEGS)
+#define MAX_GRAPH_BYTES (64u << 20)
 #define MAX_BATCH_GRIDS 32u
 #define DISPATCH_WORDS 6
 
@@ -16,7 +18,7 @@ typedef struct {
     uint64_t va;
     unsigned char *cpu;
     size_t used, tail_off;
-    unsigned count;
+    unsigned count, prev_shmem;
     tinynv_qmd_t tail;
 } Chain;
 
@@ -37,13 +39,15 @@ static Status append_grid(Chain *c, Grid *g) {
     if (c->count) {
         // Only the tail crosses the device boundary. Keep the per-grid
         // invalidations and device ordering for producer/consumer pairs.
+        // Prefetch the next QMD when both grids stay within <= 16 KiB SMEM.
         tinynv_qmd_t prev = c->tail;
-        if (tinynv_qmd_chain(&prev, addr, 0) || prev.overlaps ||
-            tinynv_qmd_link_check(&prev, 0, 0, addr, NULL) ||
+        if (tinynv_qmd_chain(&prev, addr, c->prev_shmem <= 16384 && g->prog.shmem <= 16384) ||
+            prev.overlaps || tinynv_qmd_link_check(&prev, 0, 0, addr, NULL) ||
             tinynv_qmd_membar(&prev, TINYNV_QMD_MEMBAR_GPU))
             return TINYNV_ERR_LAUNCH;
         memcpy(c->cpu + c->tail_off, prev.b, sizeof prev.b);
     }
+    c->prev_shmem = g->prog.shmem;
     c->tail = q;
     c->tail_off = c->used;
     c->used += g->bytes;
@@ -63,6 +67,10 @@ static Status seal_chain(Chain *c, uint32_t *pb) {
 }
 
 static Chain pending;
+static unsigned char pending_shadow[PB_OFF] __attribute__((aligned(64)));
+static unsigned char *pending_slot_cpu;
+static tinynv_stream_t pending_stream;
+static uint32_t pending_slot_idx;
 static unsigned batch_limit = MAX_BATCH_GRIDS;
 static bool resident = true;
 static struct {
@@ -72,26 +80,50 @@ static struct {
 static Status flush_batch(void) {
     if (!pending.count)
         return OK;
-    uint32_t *pb = (void *)(pending.cpu + PB_OFF);
-    if (!READY(&gpu) || seal_chain(&pending, pb) ||
-        submit_pb(pending.va + PB_OFF, DISPATCH_WORDS)) {
+    uint32_t pb_words[DISPATCH_WORDS];
+    tinynv_stream_t st = pending_stream;
+    uint32_t slot_idx = pending_slot_idx;
+    unsigned ngrids = pending.count;
+    size_t used = pending.used;
+    unsigned char *slot_cpu = pending_slot_cpu;
+    if (!READY(&gpu) || seal_chain(&pending, pb_words)) {
+        gpu.failed = true;
+        pending.count = 0;
+        pending_stream = NULL;
+        return DRIVER;
+    }
+    if (gpu.ring.mem_kind == BUF_BAR1) {
+        wc_copy(slot_cpu, pending_shadow, used);
+        wc_copy(slot_cpu + PB_OFF, pb_words, sizeof(pb_words));
+        nvgpu_vk_bar1_mark_dirty(gpu.ctx);
+    } else {
+        memcpy(slot_cpu + PB_OFF, pb_words, sizeof(pb_words));
+    }
+    pending.count = 0;
+    pending_stream = NULL;
+    if (submit_pb_chan(st, gpu.chan, pending.va + PB_OFF, DISPATCH_WORDS, slot_idx)) {
         gpu.failed = true;
         return DRIVER;
     }
     stats.batches++;
-    stats.grids += pending.count;
-    pending.count = 0;
+    stats.grids += ngrids;
     return OK;
 }
 
-static Status enqueue(Grid *grid) {
-    if (pending.count && grid->bytes > PB_OFF - pending.used && flush_batch())
+static Status enqueue(tinynv_stream_t s, Grid *grid) {
+    tinynv_stream_t st = resolve_stream(s);
+    if (pending.count && (pending_stream != st || grid->bytes > PB_OFF - pending.used) &&
+        flush_batch())
         return DRIVER;
     if (!pending.count) {
         Slot slot;
         if (reserve(&slot))
             return DRIVER;
-        pending = (Chain){.va = slot.va, .cpu = slot.cpu};
+        pending_slot_cpu = slot.cpu;
+        pending = (Chain){.va = slot.va,
+                          .cpu = (gpu.ring.mem_kind == BUF_BAR1) ? pending_shadow : slot.cpu};
+        pending_stream = st;
+        pending_slot_idx = slot.idx;
     }
     Status r = append_grid(&pending, grid);
     if (r)

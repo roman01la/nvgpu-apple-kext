@@ -7,9 +7,10 @@ typedef struct {
 
 struct tinynv_graph {
     Buffer image;
-    uint64_t last;
-    unsigned count, cap;
-    size_t bytes;
+    uint32_t last_sem_id;
+    uint64_t last_seq;
+    unsigned count, cap, nchains;
+    size_t bytes, pb_off;
     RecordedGrid *nodes;
     tinynv_stream_t stream;
     pthread_t owner;
@@ -19,12 +20,13 @@ struct tinynv_graph {
 static tinynv_graph_t recording, graphs;
 
 static bool capturing(tinynv_stream_t s) {
-    return recording && recording->stream == s && pthread_equal(recording->owner, pthread_self());
+    return recording && recording->stream == resolve_stream(s) &&
+           pthread_equal(recording->owner, pthread_self());
 }
 
 static void destroy_graph(tinynv_graph_t g) {
-    if (g->last)
-        wait_for(g->last);
+    if (g->last_seq)
+        wait_sem(g->last_sem_id, g->last_seq);
     release(&g->image);
     for (unsigned i = 0; i < g->count; i++) {
         free((void *)g->nodes[i].grid.params);
@@ -79,17 +81,33 @@ Status tinynv_graph_begin(tinynv_stream_t s) {
     recording = calloc(1, sizeof(*recording));
     if (!recording)
         return OOM;
-    recording->stream = s;
+    recording->stream = resolve_stream(s);
     recording->owner = pthread_self();
     return OK;
 }
 
-static Status replay(tinynv_graph_t g) {
-    if (!READY(&gpu) || flush_batch() || submit_pb(g->image.va + g->bytes, DISPATCH_WORDS))
+static Status replay(tinynv_stream_t s, tinynv_graph_t g) {
+    tinynv_stream_t st = resolve_stream(s);
+    if (!READY(&gpu) || !st || flush_batch())
         return DRIVER;
-    g->last = gpu.seq;
-    stats.launches++;
-    stats.resident_grids += g->count;
+    bool batched = g->nchains > 1;
+    if (batched)
+        nvgpu_vk_ring_batch_begin(gpu.ctx);
+    for (unsigned c = 0; c < g->nchains; c++) {
+        uint64_t addr = g->image.va + g->pb_off + (uint64_t)c * DISPATCH_WORDS * sizeof(uint32_t);
+        if (submit_pb_chan(st, gpu.chan, addr, DISPATCH_WORDS, UINT32_MAX)) {
+            if (batched)
+                nvgpu_vk_ring_batch_end(gpu.ctx);
+            return DRIVER;
+        }
+        g->last_sem_id = st->timeline.id;
+        g->last_seq = st->seq;
+        unsigned rem = g->count - c * MAX_CHAIN_GRIDS;
+        stats.launches++;
+        stats.resident_grids += rem > MAX_CHAIN_GRIDS ? MAX_CHAIN_GRIDS : rem;
+    }
+    if (batched)
+        nvgpu_vk_ring_batch_end(gpu.ctx);
     return OK;
 }
 
@@ -98,14 +116,40 @@ static Status upload_graph(tinynv_graph_t g) {
         tinynv_fail("resident graph refused after %u grids", g->count);
         return g->rejected ? g->rejected : UNSUPPORTED;
     }
-    size_t bytes = g->bytes + DISPATCH_WORDS * sizeof(uint32_t);
-    Status r = allocate(&g->image, bytes, false);
+    unsigned nchains = (g->count + MAX_CHAIN_GRIDS - 1u) / MAX_CHAIN_GRIDS;
+    if (nchains > MAX_GRAPH_SEGS)
+        return UNSUPPORTED;
+    g->nchains = nchains;
+    g->pb_off = (g->bytes + 15u) & ~15u;
+    size_t bytes = g->pb_off + (size_t)nchains * DISPATCH_WORDS * sizeof(uint32_t);
+
+    /* Prefer ReBAR BAR1 direct WC VRAM so QMD/CB0 upload needs zero staging DMA
+     * and replays incur zero USB4 reads; fall back cleanly to VRAM + CE copy. */
+    Status r = allocate_bar1(&g->image, bytes);
+    if (r)
+        r = allocate(&g->image, bytes, BUF_VRAM);
     if (r)
         return r;
-    Chain chain = {.va = g->image.va, .cpu = calloc(1, bytes)};
-    if (!chain.cpu)
+
+    unsigned char *buf = calloc(1, bytes);
+    if (!buf)
         return OOM;
+
+    Chain chain = {.va = g->image.va, .cpu = buf};
+    uint32_t *pb = (uint32_t *)(buf + g->pb_off);
     for (unsigned i = 0; i < g->count && !r; i++) {
+        if (i > 0 && (i % MAX_CHAIN_GRIDS) == 0) {
+            r = seal_chain(&chain, pb);
+            if (r)
+                break;
+            pb += DISPATCH_WORDS;
+            chain.va += chain.used;
+            chain.cpu += chain.used;
+            chain.used = 0;
+            chain.tail_off = 0;
+            chain.count = 0;
+            chain.prev_shmem = 0;
+        }
         Grid *grid = &g->nodes[i].grid;
         grid->prog.slm_per_thread = gpu.stack;
         r = append_grid(&chain, grid);
@@ -113,10 +157,17 @@ static Status upload_graph(tinynv_graph_t g) {
         grid->params = NULL;
     }
     if (!r)
-        r = seal_chain(&chain, (void *)(chain.cpu + g->bytes));
-    if (!r)
-        r = transfer(NULL, g->image.va, chain.cpu, bytes, true, false, 0);
-    free(chain.cpu);
+        r = seal_chain(&chain, pb);
+    if (!r) {
+        if (g->image.mem_kind == BUF_BAR1) {
+            wc_copy(g->image.cpu, buf, bytes);
+            atomic_thread_fence(memory_order_seq_cst);
+            nvgpu_vk_bar1_mark_dirty(gpu.ctx);
+        } else {
+            r = transfer(g->stream, g->image.va, buf, bytes, true, false, 0);
+        }
+    }
+    free(buf);
     return r;
 }
 
@@ -135,7 +186,7 @@ Status tinynv_graph_end(tinynv_stream_t s, tinynv_graph_t *out) {
     }
     Status r = READY(&gpu) ? upload_graph(g) : DRIVER;
     if (!r)
-        r = replay(g);
+        r = replay(s, g);
     if (r) {
         destroy_graph(g);
         return gpu.failed ? DRIVER : r;
@@ -151,11 +202,12 @@ Status tinynv_graph_launch(tinynv_stream_t s, tinynv_graph_t g) {
     LOCK;
     for (tinynv_graph_t p = graphs; p; p = p->next)
         if (p == g)
-            return replay(g);
+            return replay(s, g);
     return INVALID;
 }
 
 void tinynv_graph_free(tinynv_stream_t s, tinynv_graph_t g) {
+    (void)s;
     LOCK;
     for (tinynv_graph_t *p = &graphs; *p; p = &(*p)->next)
         if (*p == g) {

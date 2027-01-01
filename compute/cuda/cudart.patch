@@ -4,10 +4,11 @@
  #include <stdio.h>
 +#include <pthread.h>
  #include <ctype.h>
-@@ -9,2 +10,4 @@
+@@ -9,2 +10,5 @@
  #include "tinynv.h"
 +extern int nvgpu_copy_kind(const void *, const void *);
 +extern int nvgpu_threads_per_sm(void);
++extern int nvgpu_host_devptr(const void *, uint64_t *);
  #include "hostpool.h"
 @@ -42,3 +45,3 @@
 
@@ -125,8 +126,11 @@
 +cudaError_t cudaSetDevice(int d){ensure_init(); return g_lasterr=(d || !g_dev ? 10 : cudaSuccess);}
 +cudaError_t cudaGetDevice(int* d){ensure_init(); if(!d || !g_dev) return g_lasterr=cudaErrorInvalidValue; *d=0; return cudaSuccess;}
  cudaError_t cudaGetDeviceCount(int* n){
-@@ -276,3 +281,3 @@
+@@ -276,5 +282,5 @@
  cudaError_t cudaHostAlloc(void** p, size_t n, unsigned flags){ (void)flags; return cudaMallocHost(p,n); } // Mapped is accepted; GetDevicePointer says no
 -cudaError_t cudaFreeHost(void* p){ ensure_init(); return g_lasterr=(tinycudart_host_free(p)==0?cudaSuccess:cudaErrorInvalidValue); }
 +cudaError_t cudaFreeHost(void* p){ ensure_init(); if(tinynv_stream_sync(g_default_stream)) return g_lasterr=cudaErrorUnknown; return g_lasterr=(tinycudart_host_free(p)==0?cudaSuccess:cudaErrorInvalidValue); }
  cudaError_t cudaHostRegister(void* p, size_t n, unsigned flags){ (void)p;(void)n;(void)flags; return g_lasterr=cudaErrorNotSupported; } // ggml falls back to unpinned
+ cudaError_t cudaHostUnregister(void* p){ (void)p; return cudaSuccess; }
+-cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned flags){ (void)d;(void)h;(void)flags; return g_lasterr=cudaErrorNotSupported; }
++cudaError_t cudaHostGetDevicePointer(void** d, void* h, unsigned flags){ (void)flags; ensure_init(); uint64_t va=0; if(!d||!h||nvgpu_host_devptr(h,&va)!=0) return g_lasterr=cudaErrorInvalidValue; *d=(void*)va; return g_lasterr=cudaSuccess; }

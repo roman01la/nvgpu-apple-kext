@@ -25,19 +25,21 @@ It starts a private broker and waits for each client before terminating the brok
 
 The dynamic client checks device discovery, memory transfers, LZ4 multi-image registration, a multi-block launch, events, ring reuse and two matrix products against every CPU result. The static client uses the copy1d.cu host source and matching upstream sm_120 cubin, with Clang emitting its own Mach-O registration and launch stubs. The offline suite checks architecture selection, packed and aligned lengths, LZ4 and Zstd containers, invalid lengths, bank 0 and 2 metadata, real 64-bit ELF relocations, synthetic split-immediate relocations and absent-broker behavior.
 
-## CUDA graphs and batching
+## CUDA graphs, ReBAR BAR1, Dual-CE streams, and sm_120 Tensor Core BLAS
 
-The first execution packs the grid descriptors (QMD v5), argument banks and head dispatch into VRAM and submits the chain. Later executions submit the same GPU address once per launch suffix. Each dependent QMD schedules the next grid. Intermediate grids use a device barrier, the tail retains its system barrier, and the broker appends a wait-for-idle timeline signal. Update, destruction and shutdown retire the last use before releasing the image. As with normal launches, keep all referenced device buffers alive.
-
-Leading copies and fills run on every replay. Graphs with interleaved transfers, over 1,024 grids, over 16 MiB of descriptors and banks, or unavailable resident storage use ordered host replay. A rejected recording issues no kernels. A channel failure stops replay to avoid duplicate execution. Ordinary launches share one ring slot per batch of up to 32 grids, flushing at capacity, transfers, graph submission, event recording, queries, synchronization and resource retirement. A small pending batch may wait for one of these boundaries. Logical streams still share the same channel.
+- **ReBAR BAR1 Arenas:** The 128-slot QMD v5 / `CB0` / pushbuffer ring and VRAM-resident CUDA Graph descriptors allocate directly from `NVGPUDirect.kext`'s 4096 MB Write-Combining BAR1 aperture using ARM64 WC-safe aligned 64-bit streaming writes (falling back to GART/VRAM when BAR1 is disabled or exhausted).
+- **Multi-Stream & Dual-CE Async DMA:** Independent `cudaStream_t` instances own dedicated hardware timeline semaphores and execute across `GR0` compute + disjoint `COPY5` (H2D) + `COPY4` (D2H) engines with GPU-side hardware semaphore ordering (`cudaStreamWaitEvent`, `cudaStreamNonBlocking`). Device `cudaMemsetAsync` runs 100% asynchronously via Blackwell `0xCAB5` inline constant fill (`SET_REMAP_CONST_A`), and pageable transfers use 2 × 8 MiB double-buffered ping-pong staging.
+- **Generalized Resident CUDA Graphs:** Supports early next-QMD prefetch (`<= 16 KiB` SMEM), arbitrary `N`-segment hardware QMD chains (`16 × 1,024 = 16,384` grids per segment), and copy/memset-segmented resident graphs (`[QMD Chain_0] -> [CE Copy/Memset] -> [QMD Chain_1]`), all published in a single broker ring batch.
+- **5th-Gen Blackwell Tensor Core `libcublas.dylib` + `libcublasLt.dylib`:** Embeds `kernels/nvgpu_tc_sm120.cubin` (`HMMA.16816` FP16/BF16, `HMMA.1688` TF32, `QMMA.16832` FP8, `IMMA.16832` INT8, `OMMA.SF` MXFP4/NVFP4, Persistent Stream-K) with dynamic SM-count Split-K planning and full CUDA 13 `libcublasLt.dylib` support.
+- **Hybrid `CUDA0 + MTL0`:** `hybrid-metal` verifies single-process simultaneous RTX 5070 `CUDA0` Tensor Core compute + Apple Silicon `MTL0` Metal compute over zero-copy shared pinned memory (`build_llama_hybrid.sh` wires `llama.cpp` with `-dev CUDA0,MTL0`).
 
 Use the following environment settings before starting a client.
 
-* `TINYCUDART_STATS=1` prints broker submissions, ordinary batches and grids, resident recordings, resident submissions (including the first execution) and resident grids at shutdown.
+* `TINYCUDART_STATS=1` prints broker submissions, ordinary batches and grids, resident recordings, resident submissions, ring placement (`bar1`/`gart`), and dual-CE status at shutdown.
 * `TINYNV_GRAPH_RESIDENT=0` disables residency while retaining ordinary batching.
-* `TINYNV_CHAIN_DEPTH=1` disables ordinary batching. Values from 1 to 32 set the maximum. Set both controls for the single-grid comparison.
-
-The hardware suite explicitly enables both paths and checks the submission counters. It compares every tile in a 538-grid copy chain, changes the input, reverses the chain by updating the executable, queues 131 replays and destroys the executable while work is outstanding. It also checks oversized recordings and a fill between launches.
+* `TINYNV_CHAIN_DEPTH=1` disables ordinary batching. Values from 1 to 32 set the maximum.
+* `NVGPU_TC_SM120=0` disables the precompiled `sm_120` Tensor Core fast path in `libcublas.dylib`.
+* `TINYNV_NO_BAR1=1` forces GART/VRAM fallback for the QMD ring and resident graphs.
 
 ## Link an application
 

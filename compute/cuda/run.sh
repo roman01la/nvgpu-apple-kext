@@ -4,9 +4,9 @@ set -eu
 N=${COMPUTE:-"$(cd "$(dirname "$0")/.." && pwd)"}
 D=${OUT:-"$N/build/cuda"}
 cd "$N"
-test -x build/nvgpu-brokerd && test -x "$D/verify" && test -x "$D/compiler" || exit 2
-if pgrep -x nvgpu-brokerd >/dev/null || test -S /tmp/nvgpu_rtx5070.sock; then
-  echo 'A broker is already running. This test requires an idle GPU.' >&2
+test -x build/nvgpu-brokerd && test -x "$D/verify" && test -x "$D/compiler" && test -x "$D/hybrid-metal" || exit 2
+if pgrep -x nvgpu-brokerd >/dev/null || pgrep -x nv-vm >/dev/null || test -S /tmp/nvgpu_rtx5070.sock; then
+  echo 'A GPU owner (nvgpu-brokerd or nv-vm) is already running. This test requires an idle GPU.' >&2
   exit 2
 fi
 export DYLD_FALLBACK_LIBRARY_PATH="$N/build:$N/../build:/usr/lib"
@@ -41,7 +41,7 @@ for _ in {1..160}; do
     sleep .25
 done
 grep -q 'READY on' "$log" || exit 3
-for name in verify compiler; do
+for name in verify compiler hybrid-metal; do
     TINYCUDART_STATS=1 TINYNV_GRAPH_RESIDENT=1 TINYNV_CHAIN_DEPTH=32 "$D/$name" >"$tmp/$name.log" 2>&1 &
     client=$!
     rc=0
@@ -51,18 +51,24 @@ for name in verify compiler; do
     if ((rc)); then exit "$rc"; fi
     grep -q '^PASS ' "$tmp/$name.log"
 done
-# The copy-chain test uses two recordings, four initial launches and
-# 131 queued replays. Require actual GPU residency even if fallback is correct.
+# Verify resident execution evidence across:
+#   - 2 records for 538-grid graph (135 submits, 72,630 grids)
+#   - 1 record for 2,050-grid 3-segment graph (6 submits, 4,100 grids)
+#   - 2 records for copy/memset-segmented graph (4 submits, 12 grids)
+#   - 1 record for Split-K cuBLAS graph (1 submit, 1 grid)
+# Total: records == 6, resident_submits == 146, resident_grids == 76,743, plus BAR1 ring & dual CE.
 awk '
   /^\[nvgpu-cuda\]/ {
     for (i = 2; i <= NF; i++) {
       split($i, field, "=")
+      val[field[1]] = field[2]
       count[field[1]] = field[2] + 0
     }
-    if (count["records"] == 2 && count["resident_submits"] == 135 &&
-        count["resident_grids"] == 135 * 538 && count["batches"] > 0 &&
-        count["grids"] > count["batches"]) verified = 1
+    if (count["records"] == 6 && count["resident_submits"] == 146 &&
+        count["resident_grids"] == 135 * 538 + 2 * 2050 + 2 * 6 + 1 &&
+        count["batches"] > 0 && count["grids"] > count["batches"] &&
+        val["ring"] == "bar1" && count["dual_ce"] == 1) verified = 1
   }
   END { exit !verified }
-' "$tmp/verify.log" || { echo "FAIL missing GPU replay or batching evidence" >&2; exit 5; }
-echo "PASS 72630 resident grids in 135 submissions and batched ordinary launches"
+' "$tmp/verify.log" || { echo "FAIL missing GPU replay, BAR1 ring, dual-CE, or batching evidence" >&2; exit 5; }
+echo "PASS 76,743 resident grids in 146 submissions (BAR1 ring + dual-CE + N-segment + copy-segmented graphs)"

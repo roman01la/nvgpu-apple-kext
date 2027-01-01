@@ -1058,15 +1058,10 @@ static int remote_ring_enqueue(NVGPUVkRemoteCtx *r, uint32_t chan_id, uint32_t c
     uint32_t off = wp & mask;
     uint32_t tail_room = data_size - off;
     uint32_t pad_bytes = (tail_room < rec_bytes) ? tail_room : 0U;
-    if (pad_bytes > 0U && pad_bytes < sizeof(NVGPUSubmitRingRec)) {
-        /* Defensive guard: should never happen once invariant holds. */
-        pthread_mutex_unlock(&r->submit_ring_lock);
-        return 1;
-    }
     uint32_t post_tail = (pad_bytes > 0U) ? data_size : tail_room;
     uint32_t rem = post_tail - rec_bytes;
     if (rem > 0U && rem < sizeof(NVGPUSubmitRingRec)) {
-        /* Absorb 8 or 16 trailing bytes so wp never leaves tail_room < 24. */
+        /* Absorb 8 or 16 trailing bytes so wp normally never leaves tail_room < 24. */
         rec_bytes += rem;
     }
     uint32_t need = pad_bytes + rec_bytes;
@@ -1127,7 +1122,10 @@ static int remote_ring_enqueue(NVGPUVkRemoteCtx *r, uint32_t chan_id, uint32_t c
             .signal_count = 0U,
             .pad          = NVGPU_RING_OP_PAD,
         };
-        memcpy(ring_data + off, &pad_rec, sizeof(pad_rec));
+        /* A short tail (< sizeof(pad_rec)) is implicit padding published together
+         * with the record at offset 0; never write beyond the ring data mapping. */
+        if (pad_bytes >= sizeof(pad_rec))
+            memcpy(ring_data + off, &pad_rec, sizeof(pad_rec));
         off = 0U;
     }
 
