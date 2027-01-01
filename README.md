@@ -29,7 +29,8 @@ Measured on **Apple M2 Max** (macOS 15.6, Rosetta 2 + Wine 11) + **GeForce RTX 5
 
 | Game (DirectX 12) | Resolution & Preset | FPS |
 |---|---|---|
-| *Grand Theft Auto V Enhanced* | `1728×1080` High, Native `1:1` TAA | **87.3 avg** (`43.8` 1% low, 5-pass bench) |
+| *Grand Theft Auto V Enhanced* | `1728×1080` High, Native `1:1` TAA | **95.9 avg** (`90.3–125.2` across 5 passes, `43.0` 1% low) |
+| *Grand Theft Auto V Enhanced* | `1728×1080` Very High RT (Hardware RT), Native `1:1` TAA | **61.8 avg** (`55.0–82.8` across 5 passes, `28.9` 1% low) |
 | *Metro Exodus Enhanced Edition* | `1920×1200` Extreme (Hardware RT), Native `1:1` | **76.1 avg** (`40.5` 1% low, built-in bench) |
 | *Red Dead Redemption 2* | `1728×1080` High / Ultra Textures, Native `1:1` TAA | **59.7 avg** (`40.9–78.8` across 5 passes) |
 | *S.T.A.L.K.E.R. 2: Heart of Chornobyl* | `1728×1117` Epic, Native `100%` TAA | **56–59** (**97–101** with DLSS Quality + 2× FG) |
