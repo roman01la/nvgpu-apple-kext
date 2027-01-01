@@ -33,20 +33,20 @@ flowchart TB
 
     subgraph Win["Windows x86_64 (Rosetta 2 + Sikarugir / Wine 11)"]
         GAME["Steam / DX11 / DX12 / Vulkan / CUDA Games"]
-        D3D12_VM["d3d12-vm-proxy (Default: NVK_BACKEND=nvidia-linux-d3d12)<br/>d3d12.dll / d3d12core.dll → d3d12core.so"]
-        DX["DXVK 3.2.1 · VKD3D-Proton 3.2 · DXVK-NVAPI v0.9.3"]
+        D3D12_VM["d3d12-vm-proxy (Wine builtin PE)<br/>d3d12.dll / d3d12core.dll → d3d12core.so"]
+        DX["DXVK 3.2.1 · DXVK-NVAPI v0.9.3 · Open-Source Authenticode nvngx"]
+        THUNK["vk-arm64-thunk + hags-shim<br/>MetalFX SpatialScaler · 2× Mac-FG · NV_HUD · Rosetta P-Core QoS"]
         CUDA_PE["nvcuda.dll (Wine builtin PE, nvcuda=b)<br/>→ x86_64-unix/nvcuda.so"]
         GAME --> D3D12_VM
-        GAME --> DX
+        GAME --> DX --> THUNK
         GAME --> CUDA_PE
     end
 
     NV_VM["nv-vm (nvidia-linux-icd · ARM64 Linux Micro-VM)<br/>Official NVIDIA 620.85.02 ARM64 ICD + Native ARM64 VKD3D-Proton 3.2"]
     NVK_DYLIB["Universal libvulkan_nouveau.dylib<br/>(Mesa NVK + NAK, arm64 + x86_64)"]
     NVK_APP --> NVK_DYLIB
-    D3D12_VM -->|"Direct shm rings + sem_pool"| NV_VM
-    DX -->|"NVK_BACKEND=nvk"| NVK_DYLIB
-    DX -->|"NVK_BACKEND=nvidia-linux"| NV_VM
+    D3D12_VM -->|"256 KiB ping-pong shm rings + sem_pool"| NV_VM
+    THUNK -->|"Direct shm RPCs + WSI"| NV_VM
 
     BROKER["nvgpu-brokerd (multi-process GPU broker)<br/>/tmp/nvgpu_rtx5070.sock + 256 KiB shm submit ring & sem_pool"]
     NVK_DYLIB --> BROKER
@@ -102,8 +102,8 @@ flowchart TB
 * **External GPU connectors** support probing only. Direct scanout and VRR are unavailable.
 
 #### Hardware Safety Rules
-* **Never hot-unplug** the USB4 cable while `nvgpu-brokerd` or any DMA transfer is active.
-* **Avoid macOS sleep/wake** while the eGPU is initialized (`nvgpu-brokerd` running); shut down `nvgpu-brokerd` cleanly with `SIGTERM` before sleeping or disconnecting.
+* **Never hot-unplug** the USB4 cable while `nv-vm`, `nvgpu-brokerd`, or any DMA transfer is active.
+* **Avoid macOS sleep/wake** while the eGPU is initialized (`NVGPU Monitor.app` intercepts sleep via `IORegisterForSystemPower` and halts `nv-vm` / `nvgpu-brokerd` cleanly with `SIGTERM`; if running manually, stop sessions with `SIGTERM` before sleeping or disconnecting).
 
 ---
 
@@ -146,8 +146,8 @@ Because `NVGPUDirect.kext` is an ad-hoc/self-signed `arm64e` kernel extension, y
 
 ### 3. Step-by-Step Software Setup
 
-#### Step A: Clone All Four Companion Repos Side-by-Side
-Keep all four repositories as sibling directories so default relative paths (`../nvgpu-apple-kext`, `../nvidia-linux-icd`, `../mesa-nvk-macos`) work without extra flags:
+#### Step A: Clone All Five Repositories Side-by-Side
+Keep all five repositories as sibling directories so default relative paths (`../nvgpu-apple-kext`, `../nvidia-linux-icd`, `../mesa-nvk-macos`, `../win-stack`) work without extra flags:
 
 ```bash
 mkdir -p "$HOME/egpu" && cd "$HOME/egpu"
@@ -155,6 +155,7 @@ git clone https://github.com/roman01la/nvgpu-apple-kext.git
 git clone https://github.com/roman01la/nvidia-linux-icd.git
 git clone https://github.com/roman01la/mesa-nvk-macos.git
 git clone https://github.com/roman01la/win-stack.git
+git clone https://github.com/roman01la/nvgpu-installer.git
 ```
 
 #### Step B: Build & Install `NVGPUDirect.kext` v1.2.4
@@ -258,30 +259,30 @@ grep "CPUCTL=" /tmp/nvgpu_broker.log
 #### Step F: Set Up `win-stack` (Windows Steam / DX11 / DX12 / Vulkan / CUDA)
 1. **Universal Vulkan-Loader:** Ensure a Universal (`arm64` + `x86_64`) Khronos Vulkan-Loader is available for Rosetta 2 `x86_64` processes (e.g., `/usr/local/lib/libvulkan.dylib`).
 2. **Sikarugir Steam wrapper:** Install Sikarugir and Steam at `$HOME/Applications/Sikarugir/Steam.app` (the `sikarugir-rtx5070` launcher is **non-destructive** and never edits the app bundle).
-3. **Populate third-party runtime DLLs** under `win-stack/sikarugir-rtx5070-dlls/` (excluded from git):
+3. **Populate third-party runtime DLLs** under `win-stack/d3d12-vm-dlls/` (excluded from git):
    * `x86_64-windows/`:
      * **DXVK 3.2.1:** `d3d8.dll`, `d3d9.dll`, `d3d10core.dll`, `d3d11.dll`, `dxgi.dll`
-     * **VKD3D-Proton 3.2:** `d3d12.dll`, `d3d12core.dll`
      * **DXVK-NVAPI v0.9.3:** `nvapi64.dll`, `nvofapi64.dll`
-     * *(Optional, user-supplied proprietary)* `nvngx.dll`, `_nvngx.dll` (and `nvngx_dlss*.dll`) for real DLSS titles
    * `i386-windows/`:
-     * **DXVK 3.2.1**, **VKD3D-Proton 3.2**, and **DXVK-NVAPI v0.9.3** (`nvapi.dll`)
-4. **Build `nvidia-linux-icd` (default official NVIDIA 620.85.02 VM + native ARM64 VKD3D-Proton backend) and `win-stack` shims/tests:**
+     * **DXVK 3.2.1** (`d3d8.dll`, `d3d9.dll`, `d3d10core.dll`, `d3d11.dll`, `dxgi.dll`) and **DXVK-NVAPI v0.9.3** (`nvapi.dll`)
+4. **Build `nvidia-linux-icd` (official NVIDIA 620.85.02 VM + native ARM64 VKD3D-Proton 3.2) and `win-stack` components:**
    ```bash
    # Build Hypervisor.framework VM + guest NVIDIA/VKD3D-Proton initrd (see nvidia-linux-icd/README.md for guest blobs)
    cd "$HOME/egpu/nvidia-linux-icd"
    make build/nv-vm daemon-assets
 
-   # Build D3D12-in-VM proxy, Wine builtin CUDA shim, and verification tests
+   # Build Vulkan thunk, D3D12-in-VM proxy, HAGS/QoS shim, Authenticode NGX loader, CUDA shim, and tests
    cd "$HOME/egpu/win-stack"
-   make -C d3d12-vm-proxy install
-   make shim && make install-shim && make tests
+   make thunk && make install-d3d12-proxy
+   make shim && make install-shim
+   make hags ngx tests
    ```
-   `make install-shim` installs both:
-   * `sikarugir-rtx5070-dlls/x86_64-windows/nvcuda.dll` (Wine 11 builtin PE, loaded via `nvcuda=b`)
-   * `sikarugir-rtx5070-dlls/x86_64-unix/nvcuda.so` (macOS `x86_64` Unix-callout library linking `@rpath/libnvgpu_compute.dylib` over zero-copy `shm` + `/tmp/nvgpu_rtx5070.sock`)
+   This installs into `d3d12-vm-dlls/`:
+   * `x86_64-windows/d3d12.dll`, `d3d12core.dll` + `x86_64-unix/d3d12core.so` (`d3d12-vm-proxy`)
+   * `x86_64-windows/nvngx.dll`, `_nvngx.dll`, `ngx_root.cer` (Authenticode-signed open-source NGX core loader)
+   * `x86_64-windows/nvcuda.dll` + `x86_64-unix/nvcuda.so` (Wine 11 builtin PE CUDA shim linking `libnvgpu_compute.dylib`)
 
-*(See [`win-stack/README.md`](https://github.com/roman01la/win-stack#readme) for standalone Wine Staging and Rosetta 2 probe details.)*
+*(See [`win-stack/README.md`](https://github.com/roman01la/win-stack#readme) and [`nvgpu-installer/README.md`](https://github.com/roman01la/nvgpu-installer#readme) for `.pkg` packaging details.)*
 
 ---
 
@@ -302,8 +303,8 @@ export VK_LOADER_DRIVERS_SELECT="*nouveau*"
 /path/to/native-vulkan-app
 ```
 
-#### Windows Steam / DX11 / DX12 / Vulkan / CUDA (via `win-stack`)
-`sikarugir-rtx5070` automatically starts (or reuses) `nvgpu-brokerd`, sets all Wine/Vulkan/DLL overrides without modifying `Steam.app`, waits for `wineserver -w`, and sends a DART-safe `SIGTERM` on exit:
+#### Windows Steam / DX11 / DX12 / Vulkan / CUDA (via `win-stack` or `nvgpu`)
+`sikarugir-rtx5070` (or `nvgpu run --steam` from `nvgpu-installer`) automatically starts or reuses `nv-vm`, derives per-game persistent shader caches (`~/.cache/nvidia-linux-icd/glcache_<game>.pack`), stages Authenticode-signed NGX DLLs, sets all Wine/Vulkan/DLL overrides without modifying `Steam.app`, waits for `wineserver -w`, and halts GSP cleanly via `SIGTERM` on exit:
 
 ```bash
 cd "$HOME/egpu/win-stack"
@@ -314,52 +315,51 @@ cd "$HOME/egpu/win-stack"
 # Launch a specific Steam appid directly
 ./sikarugir-rtx5070 --steam-app <appid>
 
-# Verification tests (DX11, DX12, CUDA, NVAPI)
-python3 tests/run_dx.py dx11 --launcher sikarugir-rtx5070
-python3 tests/run_dx.py dx12 --launcher sikarugir-rtx5070
-./sikarugir-rtx5070 tests/cuda_rtx5070_test.exe
-python3 tests/run_dx.py nvapi --launcher sikarugir-rtx5070
+# Verification tests (DX11, DX12, NVAPI, Optical Flow)
+python3 tests/run_dx.py dx11
+python3 tests/run_dx.py dx12
+python3 tests/run_dx.py nvapi
+python3 tests/run_dx.py nvofapi
 ```
 
-#### Key Environment Variables (`sikarugir-rtx5070`)
+#### Key Environment Variables (`sikarugir-rtx5070` / `nvgpu`)
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `NVK_BACKEND` | `nvidia-linux-d3d12` | Backend selector: `nvidia-linux-d3d12` (default: official NVIDIA 620.85.02 VM + native ARM64 VKD3D-Proton 3.2), `nvidia-linux` (NVIDIA VM via Vulkan thunk), or `nvk` (open-source Mesa NVK+NAK) |
-| `NV_GLCACHE_FILE` | `~/.cache/nvidia-linux-icd/glcache.pack` | Persistent NVIDIA `GLCache` + `vkd3d-proton` shader cache pack for `nvidia-linux*` backends |
+| `NV_GLCACHE_FILE` | auto per-game (`~/.cache/nvidia-linux-icd/glcache_<slug>.pack`) | Persistent NVIDIA `GLCache` + `vkd3d-proton` shader cache pack |
+| `NV_HUD` | `off` | Zero-RTX-cost Metal overlay (`1`, `tl`, `tr`, `bl`, `br`); also live-configurable via `NVGPU Monitor.app` |
+| `NVGPU_METALFX_UPSCALE` | `auto` | MetalFX SpatialScaler upscaling (`auto`, `dlss`, `2x`, `WxH`, `0`/`off`) |
+| `NVGPU_METALFX_CAS` | `auto` | DLSS-aware Contrast Adaptive Sharpening (`auto` or `0.0`..`1.0`) |
+| `NVGPU_MAC_FG` | `auto` | Apple Silicon 2× optical-flow Frame Generation (`auto`, `1`/`on`, `0`/`off`) |
 | `SIKARUGIR_APP` | `$HOME/Applications/Sikarugir/Steam.app` | Path to Sikarugir Steam wrapper |
 | `WINEPREFIX` | `$SIKARUGIR_APP/Contents/SharedSupport/prefix` | Wine prefix directory |
-| `DLL_ROOT` | `./d3d12-vm-dlls` (`nvidia-linux-d3d12`) or `./sikarugir-rtx5070-dlls` | Directory holding `x86_64-windows`, `x86_64-unix`, and `i386-windows` overrides |
+| `DLL_ROOT` | `./d3d12-vm-dlls` | Directory holding `x86_64-windows`, `x86_64-unix`, and `i386-windows` overrides |
 | `NVGPU_REBAR_MB` | `auto` (up to `4096`) | Target BAR1 Resizable BAR size in MiB (`auto` tries `4096 → 2048 → 1024 → 512`; set `0` to keep firmware default) |
-| `NVGPU_NO_BAR1` | unset | Disable WC BAR1 with `1`. Explicit BAR1 requests no longer switch to GART on failure. |
-| `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote multi-PD0 WC BAR1 pool (scales with ReBAR size, 176–240 MiB on 256 MiB BAR1) is enabled by default; set `0` (or `NVGPU_NO_BAR1=1`) to disable. An auxiliary IOKit client crash can reset the shared GPU. |
-| `NVGPU_WSI_DEDICATED_CE` | enabled (`1`) | Routes `wsi_blit_queue` onto hardware-verified disjoint async `COPY4` (`et=13`, `pce=0x3`) discovered via `CE_GET_CE_PCE_MASK`, leaving uploads on `COPY5` (`et=14`, `pce=0xc`); set `0` to share `COPY5`. |
-| `NVGPU_OPT_LAZY_BAR1_FLUSH` | enabled (`1`) | Skips synchronous USB4 BAR1 MMIO readbacks on copy-only channels and shadowed BAR1 allocations; set `0` to force per-submit readbacks. |
-| `NVGPU_BATCH_SUBMIT_RING` | enabled (`1`) | Coalesces `COPY5` upload + `GR0` exec submits into one shared-memory submit-ring publish and wake; set `0` to publish each enqueue immediately. |
-| `NVGPU_DUAL_CE` | unset | Set on broker startup to `1` to lend the secondary COPY0 channel when free. Assignment alone cannot prove overlap. |
-| `NVK_EXPERIMENTAL` | `dlss,dlss_backwards_compat` | Comma-separated experimental NVK feature flags |
+| `NVGPU_NO_BAR1` | unset | Disable WC BAR1 with `1` (native `nvgpu-brokerd` / NVK). |
+| `NVGPU_REMOTE_BAR1` | enabled (`1`) | Remote multi-PD0 WC BAR1 pool on `nvgpu-brokerd`; set `0` (or `NVGPU_NO_BAR1=1`) to disable. |
+| `NVGPU_WSI_DEDICATED_CE` | enabled (`1`) | Routes native NVK `wsi_blit_queue` onto dedicated async `COPY4` (`et=13`, `pce=0x3`), leaving uploads on `COPY5` (`et=14`, `pce=0xc`). |
+| `NVGPU_OPT_LAZY_BAR1_FLUSH` | enabled (`1`) | Skips synchronous USB4 BAR1 MMIO readbacks on copy-only channels and shadowed BAR1 allocations. |
+| `NVGPU_BATCH_SUBMIT_RING` | enabled (`1`) | Coalesces `COPY5` upload + `GR0` exec submits into one shared-memory submit-ring publish and wake on `nvgpu-brokerd`. |
 | `DXVK_NVAPI_GPU_ARCH` | `GB200` | Architecture reported by DXVK-NVAPI |
-| `DXVK_NVAPI_DRIVER_VERSION` | `57283` | Driver version reported by DXVK-NVAPI |
 
-*(For NVK runtime toggles such as `NVK_GB205_TTU=0`, `NVK_VRAM_SHADOW_GART=0`, `NVK_VRAM_DESC_COALESCE=0`, and `NVK_UPLOAD_NO_PIPELINE=1`, see [`mesa-nvk-macos/README-macos.md`](https://github.com/roman01la/mesa-nvk-macos/blob/main/README-macos.md). `VK_NV_optical_flow` runs on Blackwell compute; the hardware `OFA0` (`0xCFFA`) engine is exposed as a broker channel. Real DLSS titles require user-supplied proprietary `nvngx.dll` / `_nvngx.dll` / `nvngx_dlss*.dll`.)*
+*(For native macOS Mesa NVK runtime toggles such as `NVK_GB205_TTU=0`, `NVK_VRAM_SHADOW_GART=0`, and `NVK_VRAM_DESC_COALESCE=0`, see [`mesa-nvk-macos/README-macos.md`](https://github.com/roman01la/mesa-nvk-macos/blob/main/README-macos.md).)*
 
 ---
 
 ### 5. Safe Shutdown, Troubleshooting & Rollback
 
 #### Safe Shutdown Rule (DART Protection)
-* **Never run `kill -9` on `nv-vm` or `nvgpu-brokerd`.** Always terminate with `SIGTERM` (e.g., `kill -TERM <pid>`, `wineserver -k`, or `Ctrl+C` in `sikarugir-rtx5070`) so GSP-RM halts cleanly and DMA mappings are torn down before exit.
-* Verify the suspend acknowledgement and clean exit in the broker log. On GB205, `CPUCTL=0x000002a0` can occur before firmware has processed the suspend request. Rebuild the broker and launcher together.
+* **Never run `kill -9` on `nv-vm` or `nvgpu-brokerd`.** Always terminate with `SIGTERM` (e.g., **NVGPU Monitor → Stop eGPU Safely**, `kill -TERM <pid>`, `wineserver -k`, or `Ctrl+C` in `sikarugir-rtx5070`) so GSP-RM halts cleanly and DMA mappings tear down before exit.
+* Verify clean GSP RISC-V halt in the VM or broker log:
   ```bash
-  grep -E "CPUCTL=|Exited cleanly" /tmp/nvgpu_broker_sikarugir.log
-  # Expected: GSP RISC-V halted cleanly (CPUCTL=0x00000410 MAILBOX0=0x80000000)
+  grep -E "CPUCTL=|Exited cleanly" /tmp/nvvm_vkd.log /tmp/nvgpu_broker.log 2>/dev/null
+  # Expected: [gsp] GSP RISC-V halted cleanly (CPUCTL=0x00000410 MAILBOX0=0x80000000)
   ```
 
 #### Common Gotchas
 * **Meson fails in `bison` during the `x86_64` Mesa build:** macOS ships an older `/usr/bin/bison`. Put `/opt/homebrew/opt/bison/bin` first in `PATH`, and if `build-macos-x86_64/build.ninja` still references `/usr/bin/bison`, replace it with `/opt/homebrew/opt/bison/bin/bison`.
 * **`bindgen` cannot find `libclang.dylib`:** Export `LIBCLANG_PATH="/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib"` and `SDKROOT="$(xcrun --show-sdk-path)"`.
-* **Wrong DLL loaded**. The builtin CUDA pair uses `WINEDLLPATH`. A prefix stub may take precedence over `WINEPATH`. Use the staged test runner and check the loaded paths.
-* **DLSS option greyed out or missing:** Proprietary `nvngx.dll`, `_nvngx.dll`, and `nvngx_dlss*.dll` are not distributed here; copy them into `sikarugir-rtx5070-dlls/x86_64-windows/` if you own them.
+* **Wrong DLL loaded in Wine:** Builtin PE overrides (`d3d12.dll`, `d3d12core.dll`, `dxgi.dll`, `d3d11.dll`, `nvcuda.dll`) carry the `Wine builtin DLL` header and load via `WINEDLLPATH`, while `nvngx.dll` / `_nvngx.dll` carry an Authenticode signature registered in the Wine prefix root store by `sikarugir-rtx5070` / `nvgpu_session.py`.
 
 #### Uninstall & Panic Recovery
 ```bash
@@ -383,7 +383,7 @@ See [SETUP.md](SETUP.md) for restoring SIP and Full Security.
 * `userspace/` — Universal C client library (`libnvgpudirect.dylib`), CLI tool (`nvgpu-ctl`), and Python `ctypes` bindings (`nvgpudirect.py`).
 * `compute/` — Userspace Blackwell GPU driver & runtime stack (see [compute/README.md](compute/README.md)):
   * **GSP-RM & MMU (`compute/src/nvgpu_gsp.c`, `nvgpu_rm.c`):** FSP Chain-of-Trust boot, GSP-RM RPCs, 57-bit MMU v3 page tables (`2 MiB` / `64 KiB` / `4 KiB`, WC BAR1 page-table pool, pure HW HubMMU TLB invalidation), `CE_GET_CE_PCE_MASK` hardware LCE→PCE discovery, multi-PD0 ReBAR BAR1 WC aperture, and DART-safe shutdown/FLR guards.
-  * **Compute Runtime & Native CUDA 13 (`compute/src/nvgpu_compute.c`, `compute/cuda/`):** Golden GR context, async Copy Engine, RUSD PMU telemetry, Falcon media channel helpers, and bare-metal ARM64 CUDA 13 (`libcudart.dylib`, `libcublas.dylib`, `compute/cuda/kernels/nvgpu_tc_sm120.cubin`).
+  * **Compute Runtime & Native CUDA 13 (`compute/src/nvgpu_compute.c`, `compute/cuda/`):** Golden GR context, dual-CE async Copy Engine streams, ReBAR BAR1 QMD/CB0/graph arenas, N-segment & copy-segmented CUDA Graphs, RUSD PMU telemetry, Falcon media channel helpers, and bare-metal ARM64 CUDA 13 (`libcudart.dylib`, `libcublas.dylib` + `cuBLASLt` over `nvgpu_tc_sm120.cubin`, and `CUDA0+MTL0` hybrid Metal execution).
   * **Display diagnostics** probe HDMI/DisplayPort. Scanout and VRR return unsupported.
   * **Vulkan KMD Bridge & Multi-Process Broker (`compute/src/nvgpu_vk.c`, `nvgpu_vk_remote.c`, `nvgpu_brokerd.c`):** Backend library (`libnvgpu_compute.dylib`) powering Mesa NVK on macOS, plus a zero-copy `AF_UNIX` + shared-memory GPU broker daemon for concurrent processes.
 * `scripts/` — `verify_kext.sh` (`kmutil` symbol & diagnostics check) and `install_kext.sh`.

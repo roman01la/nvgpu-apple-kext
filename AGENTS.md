@@ -6,7 +6,7 @@ Core macOS kernel driver, GSP-RM bring-up, compute/engine libraries, and multi-p
 
 | Path | Description |
 | --- | --- |
-| `kext/` | `NVGPUDirect.kext` (`arm64e`, v1.2.2) — PCIe/BAR/DMA access, IOKit PM sleep/wake quiesce, PCIe FLR on client exit/crash. |
+| `kext/` | `NVGPUDirect.kext` (`arm64e`, v1.2.4) — PCIe/BAR/Resizable BAR1 (up to 4096 MB)/DMA access, IOKit PM sleep/wake quiesce, `didTerminate` hot-unplug fix, PCIe FLR on client exit/crash. |
 | `include/` | `nvgpu_shared.h` — shared kernel/userspace ABI structs and selectors. |
 | `userspace/` | `libnvgpudirect.dylib` (Universal), `nvgpu-ctl` diagnostic CLI, and `nvgpudirect.py` helper. |
 | `compute/` | `libnvgpu_compute.dylib` (Universal), `nvgpu-brokerd` multi-process zero-copy `shm` + Unix socket server, GSP-RM (`nvgpu_gsp.c`, `nvgpu_rm.c`), compute/3D/CE/NVDEC/NVENC/OFA0 engines, `nvgpu_display.c`, and standalone hardware tests. |
@@ -16,15 +16,17 @@ Core macOS kernel driver, GSP-RM bring-up, compute/engine libraries, and multi-p
 
 - **NEVER `kill -9` `nvgpu-brokerd`.** Abrupt termination leaves GSP-RM DMA active while macOS tears down DART IOMMU mappings, causing `AppleT8110DART.cpp:2183` kernel panics.
 - **Always run `nvgpu-brokerd` inside a single self-cleaning command/script** with a `trap` that shuts down clients (e.g., `wineserver -k && wineserver -w`) first, sends `SIGTERM`, waits for exit, and verifies:
-  - `[gsp] GSP RISC-V halted cleanly (CPUCTL=0x000002a0)`
+  - `[gsp] GSP RISC-V halted cleanly (CPUCTL=0x00000410 MAILBOX0=0x80000000)`
   - `[broker] Exited cleanly.`
-  Never leave `nvgpu-brokerd` running across separate agent tool calls or turns.
+  Never leave `nvgpu-brokerd` or `nv-vm` running across separate agent tool calls or turns.
 - **Preserve kext DART-safety invariants** in `kext/NVGPUDriver.cpp` and `kext/NVGPUUserClient.cpp`:
   - Keep `BME=0` at boot, probe, hotplug, wake, and post-FLR.
   - On `clientDied()`, sleep, or dirty `clientClose()`, call `quiesceDevice(true)` (disable IRQs → `BME=0` → config flush → 5 ms drain → PCIe FLR keeping `BME=0`) **before** calling `releaseAllDMABuffers()`.
 - Companion repos (expected as siblings):
-  - `../mesa-nvk-macos` — Mesa NVK/NAK Vulkan driver connecting to `nvgpu-brokerd`.
-  - `../win-stack` — Wine/Sikarugir launchers and Wine builtin `nvcuda.dll` + macOS `x86_64` Unix-callout `nvcuda.so` connecting directly to `/tmp/nvgpu_rtx5070.sock` via `libnvgpu_compute.dylib` (loopback TCP CUDA RPC removed).
+  - `../nvidia-linux-icd` — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running official NVIDIA 620.85.02 ARM64 Vulkan + native ARM64 VKD3D-Proton 3.2.
+  - `../mesa-nvk-macos` — Mesa NVK/NAK Universal Vulkan driver connecting to `nvgpu-brokerd`.
+  - `../win-stack` — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, and Wine builtin `nvcuda.dll` + `x86_64-unix/nvcuda.so`.
+  - `../nvgpu-installer` — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and `NVGPU Monitor.app` menu-bar app.
 
 ## Building
 
