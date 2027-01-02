@@ -16,9 +16,9 @@ This repository is the **main entry point** for the five-repo stack:
 * **[`win-stack`](https://github.com/roman01la/win-stack)** — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, DXVK/VKD3D-Proton/NVAPI layout, and Wine 11 builtin PE `nvcuda.dll` + `x86_64-unix/nvcuda.so` CUDA shim.
 * **[`nvgpu-installer`](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app (auto-detected Wine Steam wrappers & games, IOKit sleep protection, and live MetalFX / Laptop 2× FG / HUD controls).
 
-> **Quick Install (`.pkg` Release — Zero Toolchain Required):** Download **[`NVGPU-macOS-1.2.6-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-apple-kext/releases/latest)** to install everything without Homebrew, Xcode, or Rust:
+> **Quick Install (`.pkg` Release — Zero Toolchain Required):** Download **[`NVGPU-macOS-1.2.7-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-apple-kext/releases/latest)** to install everything without Homebrew, Xcode, or Rust:
 > 1. One-time Recovery OS setup: **Reduced Security** (allow user-managed kexts) + `csrutil disable`.
-> 2. Install `NVGPU-macOS-1.2.6-macOS15-arm64.pkg` and reboot once to load `NVGPUDirect.kext`.
+> 2. Install `NVGPU-macOS-1.2.7-macOS15-arm64.pkg` and reboot once to load `NVGPUDirect.kext`.
 > 3. **NVGPU Monitor** launches automatically in your macOS menu bar, **automatically runs initial NVIDIA 620.85.02 runtime & GSP firmware setup on first launch**, supports manual & automatic self-updates, and lets you click **Launch Steam on eGPU** or **Launch Game on eGPU ▸** (with live toggles for MetalFX Upscaling, Laptop 2× Frame Generation, and the HUD overlay).
 
 ---
@@ -29,11 +29,11 @@ Measured on **Apple M2 Max** (macOS 15.6, Rosetta 2 + Wine 11) + **GeForce RTX 5
 
 | Game (DirectX 12) | Resolution & Preset | FPS |
 |---|---|---|
-| *Grand Theft Auto V Enhanced* | `1728×1080` High, Native `1:1` TAA | **95.9 avg** (`90.3–125.2` across 5 passes, `43.0` 1% low) |
-| *Grand Theft Auto V Enhanced* | `1728×1080` Very High RT (Hardware RT), Native `1:1` TAA | **61.8 avg** (`55.0–82.8` across 5 passes, `28.9` 1% low) |
+| *Grand Theft Auto V Enhanced* | `1728×1080` High, Native `1:1` TAA | **103.0–103.8 avg** (`99.1–137.4` across 5 passes, `105.4–106.3` median, up to `57.4` 1% low) |
+| *Grand Theft Auto V Enhanced* | `1728×1080` Very High RT (Hardware RT), Native `1:1` TAA | **70.6 avg** (`63.0–88.9` across 5 passes, `75.5` median, `34.6` 1% low) |
 | *Metro Exodus Enhanced Edition* | `1920×1200` Extreme (Hardware RT), Native `1:1` | **76.1 avg** (`40.5` 1% low, built-in bench) |
 | *Red Dead Redemption 2* | `1728×1080` High / Ultra Textures, Native `1:1` TAA | **59.7 avg** (`40.9–78.8` across 5 passes) |
-| *S.T.A.L.K.E.R. 2: Heart of Chornobyl* | `1728×1117` Epic, Native `100%` TAA | **56–59** (**97–101** with DLSS Quality + 2× FG) |
+| *S.T.A.L.K.E.R. 2: Heart of Chornobyl* | `1728×1117` Epic, Native `100%` TAA | **56.4–57.5 avg** (`54.4–59.3` range; **97–101** with DLSS Quality + 2× FG) |
 | *Cyberpunk 2077* | `1728×1117` Ray Tracing: Ultra, DLSS Quality (no FG) | **57–59 avg** (`41.3` min / `77.6` max, built-in bench) |
 
 ---
