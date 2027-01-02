@@ -1049,11 +1049,6 @@ Status tinynv_module_load(tinynv_device_t d, const void *data, size_t n, tinynv_
     }
     if (tinynv_cubin_image(&m->elf, m->elf.kernels[0].name, 1, &im))
         goto fail;
-    if (im.unresolved) {
-        tinynv_fail("unresolved CUDA device runtime symbol");
-        r = UNSUPPORTED;
-        goto fail;
-    }
     r = allocate(&m->image, im.len, BUF_VRAM);
     if (r)
         goto fail;
@@ -1260,6 +1255,30 @@ int nvgpu_host_devptr(const void *host, uint64_t *out_va) {
     if (!READY(&gpu) || !host || !out_va)
         return -1;
     return find_pinned_host(host, 1, out_va) ? 0 : -1;
+}
+
+int nvgpu_pointer_info(const void *ptr, uint64_t *out_dev_va, void **out_host_ptr) {
+    LOCK;
+    if (out_dev_va)
+        *out_dev_va = 0;
+    if (out_host_ptr)
+        *out_host_ptr = NULL;
+    if (!READY(&gpu) || !ptr)
+        return 0;
+    if (device_range((uintptr_t)ptr, 1)) {
+        if (out_dev_va)
+            *out_dev_va = (uintptr_t)ptr;
+        return 2;
+    }
+    uint64_t va = 0;
+    if (find_pinned_host(ptr, 1, &va)) {
+        if (out_dev_va)
+            *out_dev_va = va;
+        if (out_host_ptr)
+            *out_host_ptr = (void *)ptr;
+        return 1;
+    }
+    return 0;
 }
 
 void nvgpu_cuda_batch_begin(void) {

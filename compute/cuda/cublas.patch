@@ -1,6 +1,6 @@
 --- cublas.c
 +++ cublas.c
-@@ -22,5 +22,10 @@
+@@ -24,6 +24,11 @@
  extern tinynv_device_t tinycudart_device(void);       // provided by libtinycudart
  extern tinynv_stream_t tinycudart_default_stream(void);
  extern int tinycudart_trace(void); extern void tinycudart_count_launch(const char*); extern void tinycudart_time_launch(const char*, double); extern double tinycudart_now_ns(void);   // the runtime's trace/stats, so cuBLAS launches are seen too
@@ -11,8 +11,8 @@
 +    cudaDataType Ctype, int ldc, long long sC, int batch, cublasComputeType_t ct);
  extern unsigned char gemm_cubin[]; extern unsigned int gemm_cubin_len;   // gemm.cubin embedded by the Makefile (xxd -i)
  static tinynv_module_t g_mod; static int g_mod_tried;
-@@ -60,6 +68,7 @@
- int tinycublas_splitk_plan(int m, int n, int k, int batch){
+ static tinynv_kernel_t tinycublas_kernel(const char* name){   // any kernel in the embedded cubin, resolved once
+@@ -70,7 +75,8 @@
    if (m <= 0 || n <= 0 || k <= 0 || batch <= 0) return 1;
    long long gx=(m+63)/64, gy=(n+63)/64;
    if (gy != 1) return 1;                                       // n > 64: never split (gx >= 170 leaves S at 1 below)
@@ -20,15 +20,54 @@
 +  int sm=nvgpu_cublas_sm_count();
 +  int S=1; while (gx*S < sm && S < 16) S*=2;                   // smallest power of two reaching sm_count blocks, at most 16
    while (S > 1 && k < 128*S) S/=2;                             // every slice keeps at least 4 k-tiles of 32
-@@ -96,2 +105,2 @@
+   if (S == 1) return 1;
+   if ((long long)batch*S*gx*gy*64*64*4 > SPLITK_WS_BYTES || batch*gx*gy > SPLITK_CNT_N || (long long)batch*S > 65535) return 1;
+@@ -80,7 +86,7 @@
+ // The tensor-core path takes every f16-input GEMM unless TINYCUBLAS_TC=0 asks for the scalar kernel (a bisect knob).
+ static int tc_enabled(void){ static int v=-1; if(v<0){ const char* e=getenv("TINYCUBLAS_TC"); v=(e&&*e=='0')?0:1; } return v; }
+ 
+-struct tinyblas_handle { tinynv_stream_t stream; int math_mode; tinynv_devptr_t ws, cnt; int ws_refused; };   // ws/cnt: split-K, made at the handle's FIRST splitting GEMM
++struct tinyblas_handle { tinynv_stream_t stream; int math_mode; cublasPointerMode_t pointer_mode; tinynv_devptr_t ws, cnt; int ws_refused; };   // ws/cnt: split-K, made at the handle's FIRST splitting GEMM
+ // SPLIT-K's WORKSPACE IS MADE LAZILY, at the first GEMM whose plan splits (B, 09-23, D's ruling on flip rev 4). It used to
+ // be made at cublasCreate, and ggml creates its handle lazily at its first cuBLAS call (common.cuh:1540-1555 at 945e0af),
+ // which is a prefill: the 8 MiB allocation, the memset and a sync were charged to that prefill (-2.9% at npl 1 in the
+@@ -104,7 +110,7 @@
+   return 0;
+ }
+ 
 -static int dtype_code(cudaDataType t){ return t==CUDA_R_32F?0 : t==CUDA_R_16F?1 : t==CUDA_R_16BF?2 : -1; }
 +static int dtype_code(cudaDataType t){ return t==CUDA_R_32F?0 : t==CUDA_R_16F?1 : t==CUDA_R_16BF?2 : t==CUDA_R_8F_E4M3?3 : t==CUDA_R_8I?4 : t==CUDA_R_32I?5 : -1; }
  // cublas alpha/beta are in the COMPUTE type: CUBLAS_COMPUTE_16F means they are __half, not float. ggml's f16 matmul uses
-@@ -106,2 +116,2 @@
+ // COMPUTE_16F, so reading them as float (4 bytes off a 2-byte value) gave a garbage scale that overflowed f16 to inf.
+ static float half_bits_to_float(uint16_t h){
+@@ -114,7 +120,24 @@
+   else f=(sign<<31)|((exp-15+127)<<23)|(man<<13);
+   float out; memcpy(&out,&f,4); return out;
+ }
 -static float cublas_scalar(const void* p, cublasComputeType_t ct){ return (ct==CUBLAS_COMPUTE_16F || ct==CUBLAS_COMPUTE_16F_PEDANTIC) ? half_bits_to_float(*(const uint16_t*)p) : *(const float*)p; }
 +static float cublas_scalar(const void* p, cublasComputeType_t ct){ return (ct==CUBLAS_COMPUTE_16F || ct==CUBLAS_COMPUTE_16F_PEDANTIC) ? half_bits_to_float(*(const uint16_t*)p) : (ct==CUBLAS_COMPUTE_32I || ct==CUBLAS_COMPUTE_32I_PEDANTIC) ? (float)(*(const int32_t*)p) : *(const float*)p; }
++static cublasStatus_t cublas_read_scalars(struct tinyblas_handle* h, const void* alpha, const void* beta, cublasComputeType_t ct, float* al, float* be){
++  if (!alpha || !beta) return CUBLAS_STATUS_INVALID_VALUE;
++  if (!h || h->pointer_mode != CUBLAS_POINTER_MODE_DEVICE) {
++    *al = cublas_scalar(alpha, ct); *be = cublas_scalar(beta, ct);
++    return CUBLAS_STATUS_SUCCESS;
++  }
++  tinynv_stream_t s = h->stream ? h->stream : tinycudart_default_stream();
++  if (tinycudart_capturing_nv(s)) return CUBLAS_STATUS_NOT_SUPPORTED;
++  size_t sz = (ct==CUBLAS_COMPUTE_16F || ct==CUBLAS_COMPUTE_16F_PEDANTIC) ? 2 : 4;
++  uint64_t abuf = 0, bbuf = 0;
++  if (tinynv_memcpy_dtoh(s, &abuf, (tinynv_devptr_t)alpha, sz) != TINYNV_OK ||
++      tinynv_memcpy_dtoh(s, &bbuf, (tinynv_devptr_t)beta, sz) != TINYNV_OK ||
++      tinynv_stream_sync(s) != TINYNV_OK)
++    return CUBLAS_STATUS_EXECUTION_FAILED;
++  *al = cublas_scalar(&abuf, ct); *be = cublas_scalar(&bbuf, ct);
++  return CUBLAS_STATUS_SUCCESS;
++}
  // THE TYPE CONTRACT these entry points serve (G's review of the bf16 fix, 2026-09-21). A and B must be ONE type, the compute
-@@ -119,6 +129,9 @@
+ // type must be one cuBLAS defines for it, and alpha/beta are read in the compute type. Everything else is refused
+ // NOT_SUPPORTED, rather than run on a kernel for another input type (A=f16 with B=bf16 used to reach the f16 kernel and the
+@@ -128,8 +151,11 @@
+   if (*in < 0 || *out < 0 || dtype_code(Bt) != *in) return -1;
    int c32 = ct==CUBLAS_COMPUTE_32F || ct==CUBLAS_COMPUTE_32F_PEDANTIC;
    int c16 = ct==CUBLAS_COMPUTE_16F || ct==CUBLAS_COMPUTE_16F_PEDANTIC;
 +  int c32i = ct==CUBLAS_COMPUTE_32I || ct==CUBLAS_COMPUTE_32I_PEDANTIC;
@@ -38,24 +77,47 @@
 +  if (*in == 4) return (c32i && *out == 5) ? 0 : -1;
    return c32 ? 0 : -1;
  }
-@@ -137,3 +150,3 @@
+ 
+@@ -148,7 +174,7 @@
+     // 128x128 tiles only when they fill the card (about two blocks per SM); the diffusion mix is mostly m=1280, n=256,
+     // which would put 20 blocks on 170 SMs, so those take 64x64 tiles (four times the blocks, half the threads each)
      long long blocks128 = (long long)((m+127)/128) * ((n+127)/128) * batch;
 -    int small = blocks128 < 2LL * 170;
 +    int small = blocks128 < 2LL * nvgpu_cublas_sm_count();
      int S = (small && h && splitk_enabled()) ? tinycublas_splitk_plan(m, n, k, batch) : 1;
-@@ -155,3 +168,3 @@
+     if (S > 1 && splitk_workspace(h)) S = 1;   // the workspace, at this handle's first splitting GEMM; refused = no split
+     if (S > 1) {
+@@ -167,7 +193,7 @@
+       static int said; if (!said++) fprintf(stderr,"[tinycublas] split-K ON (TINYCUBLAS_SPLITK=1): first %s m=%d n=%d k=%d batch=%d S=%d grid=(%u,%u,%u)\n",kname,m,n,k,batch,S,gx,gy,gz);
+       if (tinycudart_trace()) fprintf(stderr,"[trace] launch %s grid=(%u,%u,%u) block=(128,1,1) m=%d n=%d k=%d out=%d S=%d\n",kname,gx,gy,gz,m,n,k,out_dtype,S);
        tinycudart_count_launch(kname); double t0=tinycudart_now_ns();
 -      tinynv_status_t st = tinynv_launch(h->stream, kk, gx,gy,gz, 128,1,1, 0, &q2, sizeof(q2));
 +      tinynv_status_t st = blas_launch(h->stream, kk, kname, gx,gy,gz, 128,1,1, &q2, sizeof(q2));
        tinycudart_time_launch(kname, tinycudart_now_ns()-t0);
-@@ -234,7 +247,13 @@
+       return st==TINYNV_OK ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_EXECUTION_FAILED;
+     }
+@@ -247,22 +273,40 @@
+   free(h); return CUBLAS_STATUS_SUCCESS; }
+ cublasStatus_t cublasSetStream_v2(cublasHandle_t h, cudaStream_t s){ ((struct tinyblas_handle*)h)->stream=(tinynv_stream_t)s; return CUBLAS_STATUS_SUCCESS; }
+ cublasStatus_t cublasSetMathMode(cublasHandle_t h, cublasMath_t m){ ((struct tinyblas_handle*)h)->math_mode=(int)m; return CUBLAS_STATUS_SUCCESS; }
++cublasStatus_t cublasSetPointerMode_v2(cublasHandle_t h, cublasPointerMode_t m){ if (!h) return CUBLAS_STATUS_NOT_INITIALIZED; ((struct tinyblas_handle*)h)->pointer_mode=m; return CUBLAS_STATUS_SUCCESS; }
++cublasStatus_t cublasGetPointerMode_v2(cublasHandle_t h, cublasPointerMode_t* m){ if (!h) return CUBLAS_STATUS_NOT_INITIALIZED; if (!m) return CUBLAS_STATUS_INVALID_VALUE; *m=((struct tinyblas_handle*)h)->pointer_mode; return CUBLAS_STATUS_SUCCESS; }
+ cublasStatus_t cublasSgemm_v2(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,int n,int k,
+     const float* alpha, const float* A,int lda, const float* B,int ldb, const float* beta, float* C,int ldc){
+-  return launch_gemm((struct tinyblas_handle*)h, ta,tb, m,n,k, *alpha,A,lda,B,ldb,*beta,C,ldc, 0, 0);
++  float al=0, be=0; struct tinyblas_handle* th=(struct tinyblas_handle*)h;
++  cublasStatus_t sr = cublas_read_scalars(th, alpha, beta, CUBLAS_COMPUTE_32F, &al, &be);
++  if (sr != CUBLAS_STATUS_SUCCESS) return sr;
++  return launch_gemm(th, ta,tb, m,n,k, al,A,lda,B,ldb,be,C,ldc, 0, 0);
+ }
  cublasStatus_t cublasGemmEx(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,int n,int k,
      const void* alpha, const void* A, cudaDataType Atype,int lda, const void* B, cudaDataType Btype,int ldb,
      const void* beta, void* C, cudaDataType Ctype,int ldc, cublasComputeType_t ct, cublasGemmAlgo_t algo){
    (void)algo; int in, out; if (gemm_contract(Atype, Btype, Ctype, ct, &in, &out)) return CUBLAS_STATUS_NOT_SUPPORTED;
 -  return launch_gemm((struct tinyblas_handle*)h, ta,tb, m,n,k, cublas_scalar(alpha,ct),A,lda,B,ldb,cublas_scalar(beta,ct),C,ldc, in, out);
-+  float al=cublas_scalar(alpha,ct), be=cublas_scalar(beta,ct);
-+  struct tinyblas_handle* th=(struct tinyblas_handle*)h;
++  float al=0, be=0; struct tinyblas_handle* th=(struct tinyblas_handle*)h;
++  cublasStatus_t sr = cublas_read_scalars(th, alpha, beta, ct, &al, &be);
++  if (sr != CUBLAS_STATUS_SUCCESS) return sr;
 +  cublasStatus_t tc_st = nvgpu_tc_try_gemm(th?th->stream:tinycudart_default_stream(), ta, tb, m, n, k, al,
 +                                           A, Atype, lda, 0, B, Btype, ldb, 0, be, C, Ctype, ldc, 0, 1, ct);
 +  if (tc_st != CUBLAS_STATUS_NOT_SUPPORTED) return tc_st;
@@ -63,11 +125,14 @@
 +  return launch_gemm(th, ta,tb, m,n,k, al,A,lda,B,ldb,be,C,ldc, in, out);
  }
  // strided/batched: loop the single-GEMM launch (correctness-first; a batched kernel comes with the tensor-core version)
-@@ -242,6 +261,11 @@
+ cublasStatus_t cublasGemmStridedBatchedEx(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,int n,int k,
+     const void* alpha, const void* A, cudaDataType At,int lda, long long sA, const void* B, cudaDataType Bt,int ldb, long long sB,
      const void* beta, void* C, cudaDataType Ct,int ldc, long long sC, int batch, cublasComputeType_t ct, cublasGemmAlgo_t algo){
    (void)algo; int in, out; if (gemm_contract(At, Bt, Ct, ct, &in, &out)) return CUBLAS_STATUS_NOT_SUPPORTED;
-   float al=cublas_scalar(alpha,ct), be=cublas_scalar(beta,ct);
-+  struct tinyblas_handle* th=(struct tinyblas_handle*)h;
+-  float al=cublas_scalar(alpha,ct), be=cublas_scalar(beta,ct);
++  float al=0, be=0; struct tinyblas_handle* th=(struct tinyblas_handle*)h;
++  cublasStatus_t sr = cublas_read_scalars(th, alpha, beta, ct, &al, &be);
++  if (sr != CUBLAS_STATUS_SUCCESS) return sr;
 +  cublasStatus_t tc_st = nvgpu_tc_try_gemm(th?th->stream:tinycudart_default_stream(), ta, tb, m, n, k, al,
 +                                           A, At, lda, sA, B, Bt, ldb, sB, be, C, Ct, ldc, sC, batch, ct);
 +  if (tc_st != CUBLAS_STATUS_NOT_SUPPORTED) return tc_st;
@@ -75,3 +140,25 @@
    int esz = in==0?4:2, osz = out==0?4:2;   // A/B stride in input elements, C stride in output elements
    if ((in==1 || in==0) && tc_enabled() && (in==0 ? tinycublas_gemm_tf32_kernel() : tinycublas_gemm_tc_kernel()))
      return launch_gemm_tc((struct tinyblas_handle*)h, ta,tb, m,n,k, al, A,lda,sA, B,ldb,sB, be, C,ldc,sC, batch, in, out);
+@@ -303,13 +347,19 @@
+ }
+ cublasStatus_t cublasSgemmBatched(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,int n,int k, const float* alpha,
+     const float* const A[],int lda, const float* const B[],int ldb, const float* beta, float* const C[],int ldc, int batch){
+-  return batched(h,ta,tb,m,n,k,*alpha,(const void* const*)A,lda,(const void* const*)B,ldb,*beta,(void* const*)C,ldc,batch,0,0);
++  float al=0, be=0;
++  cublasStatus_t sr = cublas_read_scalars((struct tinyblas_handle*)h, alpha, beta, CUBLAS_COMPUTE_32F, &al, &be);
++  if (sr != CUBLAS_STATUS_SUCCESS) return sr;
++  return batched(h,ta,tb,m,n,k,al,(const void* const*)A,lda,(const void* const*)B,ldb,be,(void* const*)C,ldc,batch,0,0);
+ }
+ cublasStatus_t cublasGemmBatchedEx(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m,int n,int k, const void* alpha,
+     const void* const A[], cudaDataType At,int lda, const void* const B[], cudaDataType Bt,int ldb, const void* beta, void* const C[], cudaDataType Ct,int ldc,
+     int batch, cublasComputeType_t ct, cublasGemmAlgo_t algo){
+   (void)algo; int in, out; if (gemm_contract(At, Bt, Ct, ct, &in, &out)) return CUBLAS_STATUS_NOT_SUPPORTED;
+-  return batched(h,ta,tb,m,n,k,cublas_scalar(alpha,ct),A,lda,B,ldb,cublas_scalar(beta,ct),C,ldc,batch,in,out);
++  float al=0, be=0;
++  cublasStatus_t sr = cublas_read_scalars((struct tinyblas_handle*)h, alpha, beta, ct, &al, &be);
++  if (sr != CUBLAS_STATUS_SUCCESS) return sr;
++  return batched(h,ta,tb,m,n,k,al,A,lda,B,ldb,be,C,ldc,batch,in,out);
+ }
+ cublasStatus_t cublasStrsmBatched(cublasHandle_t h, cublasSideMode_t side, cublasFillMode_t uplo, cublasOperation_t trans, cublasDiagType_t diag,
+     int m,int n, const float* alpha, const float* const A[],int lda, float* const B[],int ldb, int batch){

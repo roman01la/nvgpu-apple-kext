@@ -1,16 +1,18 @@
 --- graph.c
 +++ graph.c
-@@ -28,5 +28,7 @@
+@@ -31,6 +31,8 @@
+ extern void tinycudart_time_launch(const char *name, double ns);
  extern double tinycudart_now_ns(void);
  extern int tinycudart_trace(void);
 +extern void nvgpu_cuda_batch_begin(void);
 +extern void nvgpu_cuda_batch_end(void);
-
+ 
  typedef struct {
    int kind;   // 0 a launch, 1 a copy, 2 a fill, 3 a strided copy
-@@ -43,6 +45,13 @@
+@@ -46,8 +48,15 @@
+   size_t dpitch, spitch, width, height;   // kind 3: a strided copy, which stable-diffusion.cpp issues inside a capture
  } gnode_t;
-
+ 
 +typedef struct {
 +  size_t start, count;
 +  int is_compute;
@@ -21,9 +23,20 @@
  struct CUgraph_st { gnode_t *nodes; size_t n, cap; };
 -struct CUgraphExec_st { gnode_t *nodes; size_t n; unsigned long launched; tinynv_graph_t drv; int drv_refused; };
 +struct CUgraphExec_st { gnode_t *nodes; size_t n; gseg_t *segs; size_t nsegs; unsigned long launched; };
-
+ 
  static struct { int active, invalid; tinynv_stream_t nvs; struct CUgraph_st *g; } cap;
-@@ -177,4 +186,27 @@
+ static unsigned long g_captures, g_graph_launches, g_nodes_replayed, g_nodes_recorded, g_resident_replays, g_resident_records;
+@@ -168,7 +177,7 @@
+   if (cap.invalid) { free_nodes(g->nodes, g->n); free(g); if (pGraph) *pGraph = NULL; return E(cudaErrorStreamCaptureInvalidated); }
+   // Which part of the caller this capture is, named by its kernels: a wrong replay is localised to a stage this way
+   // (on 2026-09-19 the question was whether stable-diffusion.cpp was graphing its diffusion steps or its decoder).
+-  { size_t launches = 0, copies = 0, fills = 0, strided = 0;
++  if (tinycudart_trace() || getenv("TINYCUDART_STATS")) { size_t launches = 0, copies = 0, fills = 0, strided = 0;
+     for (size_t i = 0; i < g->n; i++)
+       switch (g->nodes[i].kind) { case 0: launches++; break; case 1: copies++; break; case 2: fills++; break; default: strided++; }
+     fprintf(stderr, "[tinycudart] graphs: capture %lu holds %zu launches, %zu copies, %zu fills, %zu strided copies; first:", g_captures, launches, copies, fills, strided);
+@@ -184,6 +193,29 @@
+   if (status) *status = tinycudart_capturing_nv(nvs_of(s)) ? cudaStreamCaptureStatusActive : cudaStreamCaptureStatusNone;
    return E(cudaSuccess);
  }
 +static int build_segments(struct CUgraphExec_st *e) {
@@ -51,7 +64,8 @@
 +}
  cudaError_t cudaGraphInstantiate(cudaGraphExec_t *pExec, cudaGraph_t graph, unsigned long long flags) {
    (void)flags;
-@@ -185,11 +215,15 @@
+   struct CUgraph_st *g = (struct CUgraph_st *)graph;
+@@ -193,12 +225,16 @@
    e->nodes = clone_nodes(g->nodes, g->n);
    if (!e->nodes) { free(e); return E(cudaErrorMemoryAllocation); }
    e->n = g->n;
@@ -69,13 +83,17 @@
 +  free(e->segs); e->segs = NULL; e->nsegs = 0;
  }
  cudaError_t cudaGraphExecUpdate(cudaGraphExec_t exec, cudaGraph_t graph, cudaGraphExecUpdateResultInfo *info) {
-@@ -201,4 +236,5 @@
+   struct CUgraphExec_st *e = (struct CUgraphExec_st *)exec;
+@@ -210,6 +246,7 @@
+   free_nodes(e->nodes, e->n);
    e->nodes = fresh;
    e->n = g->n;
 +  if (build_segments(e) != 0) return E(cudaErrorMemoryAllocation);
    if (info) { memset(info, 0, sizeof(*info)); info->result = cudaGraphExecUpdateSuccess; }
    return E(cudaSuccess);
-@@ -220,59 +256,66 @@
+ }
+@@ -229,60 +266,67 @@
+   }
    return cudaSuccess;
  }
 +static cudaError_t replay_noncompute(gnode_t *nd, cudaStream_t s) {
@@ -95,12 +113,30 @@
 -                    : nd->kind == 3 ? cudaMemcpy2DAsync(nd->dst, nd->dpitch, nd->src, nd->spitch, nd->width, nd->height, (enum cudaMemcpyKind)nd->mkind, s)
 -                                    : cudaSuccess;
 -      if (r != cudaSuccess) return r;
--    }
++  int any_replayed = 0, any_recorded = 0;
++  int batch_ring = e->nsegs > 1;
++  if (batch_ring) nvgpu_cuda_batch_begin();
++  for (size_t si = 0; si < e->nsegs; si++) {
++    gseg_t *seg = &e->segs[si];
++    if (!seg->is_compute) {
++      cudaError_t r = replay_noncompute(&e->nodes[seg->start], s);
++      if (r != cudaSuccess) { if (batch_ring) nvgpu_cuda_batch_end(); return r; }
++      continue;
+     }
 -    tinynv_status_t st = tinynv_graph_launch(nvs, e->drv);
 -    if (st != TINYNV_OK) {
 -      fprintf(stderr, "[tinycudart] the resident token could not be replayed (%s)\n", tinynv_last_error());
 -      return E(cudaErrorUnknown);
--    }
++    if (seg->drv) {
++      tinynv_status_t st = tinynv_graph_launch(nvs, seg->drv);
++      if (st != TINYNV_OK) {
++        if (batch_ring) nvgpu_cuda_batch_end();
++        fprintf(stderr, "[tinycudart] the resident token could not be replayed (%s)\n", tinynv_last_error());
++        return E(cudaErrorUnknown);
++      }
++      any_replayed = 1;
++      continue;
+     }
 -    e->launched++; g_graph_launches++; g_nodes_replayed += e->n; g_resident_replays++;
 -    return E(cudaSuccess);
 -  }
@@ -126,43 +162,13 @@
 -    } else {
 -      cudaError_t r = cudaMemsetAsync(nd->dst, nd->value, nd->n, s);
 -      if (r != cudaSuccess) return r;
--    }
--  }
--  if (recording) {
--    tinynv_status_t st = tinynv_graph_end(nvs, &e->drv);
--    if (st != TINYNV_OK || !e->drv) {
--      // the recorded launches did not run: run them now, and never record this one again
--      e->drv = NULL; e->drv_refused = 1;
--      fprintf(stderr, "[tinycudart] the token could not be kept resident (%s); replaying launch by launch\n", tinynv_last_error());
--      for (size_t i = 0; i < e->n; i++) if (e->nodes[i].kind == 0) { cudaError_t r = replay_launch(&e->nodes[i], nvs, i); if (r != cudaSuccess) return r; }
--    } else g_resident_records++;
-+  int any_replayed = 0, any_recorded = 0;
-+  int batch_ring = e->nsegs > 1;
-+  if (batch_ring) nvgpu_cuda_batch_begin();
-+  for (size_t si = 0; si < e->nsegs; si++) {
-+    gseg_t *seg = &e->segs[si];
-+    if (!seg->is_compute) {
-+      cudaError_t r = replay_noncompute(&e->nodes[seg->start], s);
-+      if (r != cudaSuccess) { if (batch_ring) nvgpu_cuda_batch_end(); return r; }
-+      continue;
-+    }
-+    if (seg->drv) {
-+      tinynv_status_t st = tinynv_graph_launch(nvs, seg->drv);
-+      if (st != TINYNV_OK) {
-+        if (batch_ring) nvgpu_cuda_batch_end();
-+        fprintf(stderr, "[tinycudart] the resident token could not be replayed (%s)\n", tinynv_last_error());
-+        return E(cudaErrorUnknown);
-+      }
-+      any_replayed = 1;
-+      continue;
-+    }
 +    int recording = 0;
 +    if (!seg->drv_refused) {
 +      tinynv_status_t st = tinynv_graph_begin(nvs);
 +      if (st == TINYNV_ERR_DRIVER) { if (batch_ring) nvgpu_cuda_batch_end(); return E(cudaErrorUnknown); }
 +      if (st == TINYNV_OK) recording = 1;
 +      else seg->drv_refused = 1;
-+    }
+     }
 +    for (size_t i = seg->start; i < seg->start + seg->count; i++) {
 +      cudaError_t r = replay_launch(&e->nodes[i], nvs, i);
 +      if (r != cudaSuccess) {
@@ -185,9 +191,49 @@
 +      } else any_recorded = 1;
 +    }
    }
+-  if (recording) {
+-    tinynv_status_t st = tinynv_graph_end(nvs, &e->drv);
+-    if (st != TINYNV_OK || !e->drv) {
+-      // the recorded launches did not run: run them now, and never record this one again
+-      e->drv = NULL; e->drv_refused = 1;
+-      fprintf(stderr, "[tinycudart] the token could not be kept resident (%s); replaying launch by launch\n", tinynv_last_error());
+-      for (size_t i = 0; i < e->n; i++) if (e->nodes[i].kind == 0) { cudaError_t r = replay_launch(&e->nodes[i], nvs, i); if (r != cudaSuccess) return r; }
+-    } else g_resident_records++;
+-  }
 +  if (batch_ring) nvgpu_cuda_batch_end();
 +  if (any_replayed && !any_recorded) g_resident_replays++;
 +  if (any_recorded) g_resident_records++;
    e->launched++;
    g_graph_launches++;
    g_nodes_replayed += e->n;
+@@ -298,6 +342,30 @@
+   if (e) { drop_resident(e); free_nodes(e->nodes, e->n); free(e); }
+   return E(cudaSuccess);
+ }
++cudaError_t cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *numNodes) {
++  struct CUgraph_st *g = (struct CUgraph_st *)graph;
++  if (!g || !numNodes) return E(cudaErrorInvalidValue);
++  if (!nodes) { *numNodes = g->n; return E(cudaSuccess); }
++  size_t cnt = *numNodes < g->n ? *numNodes : g->n;
++  for (size_t i = 0; i < cnt; i++) nodes[i] = (cudaGraphNode_t)&g->nodes[i];
++  *numNodes = cnt;
++  return E(cudaSuccess);
++}
++cudaError_t cudaGraphNodeGetType(cudaGraphNode_t node, enum cudaGraphNodeType *pType) {
++  const gnode_t *nd = (const gnode_t *)node;
++  if (!nd || !pType) return E(cudaErrorInvalidValue);
++  *pType = nd->kind == 0 ? cudaGraphNodeTypeKernel : nd->kind == 2 ? cudaGraphNodeTypeMemset : cudaGraphNodeTypeMemcpy;
++  return E(cudaSuccess);
++}
++cudaError_t cudaGraphKernelNodeGetAttribute(cudaGraphNode_t hNode, cudaKernelNodeAttrID attr, cudaKernelNodeAttrValue *value_out) {
++  const gnode_t *nd = (const gnode_t *)hNode;
++  if (!nd || !value_out || nd->kind != 0) return E(cudaErrorInvalidValue);
++  memset(value_out, 0, sizeof(*value_out));
++  if (attr == cudaLaunchAttributeClusterDimension) {
++    value_out->clusterDim.x = 1; value_out->clusterDim.y = 1; value_out->clusterDim.z = 1;
++  }
++  return E(cudaSuccess);
++}
+ // At exit, whenever a capture happened: how much of the run was replayed rather than issued by the caller.
+ void tinycudart_graph_stats(void) {
+   if (!g_captures) return;

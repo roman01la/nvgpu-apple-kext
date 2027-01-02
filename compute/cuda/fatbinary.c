@@ -118,7 +118,7 @@ int tinycudart_extract_cubin(const void *raw, const void **out, size_t *len) {
         if (u16(p) == 2 && u32(p + 28) == 120) {
             size_t z = padded;
             unsigned flags = head >= 44 ? u32(p + 40) : 0;
-            if (flags & (0x2000 | 0x80000)) {
+            if (flags & (0x2000 | 0x8000 | 0x80000)) {
                 if (head < 60)
                     return -1;
                 // Both packed (52) and naturally aligned (56) size fields occur
@@ -134,7 +134,7 @@ int tinycudart_extract_cubin(const void *raw, const void **out, size_t *len) {
                 if (!tmp)
                     return -1;
                 scratch = tmp;
-                if (flags & 0x80000) {
+                if (flags & (0x8000 | 0x80000)) {
                     if (ZSTD_decompress(tmp, decoded + 1, data, compressed) != decoded)
                         return -1;
                 } else if (compression_decode_buffer(tmp, decoded + 1, data, compressed, NULL,

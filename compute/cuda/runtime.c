@@ -1,7 +1,12 @@
+#include <string.h>
 #include <cuda_runtime_api.h>
 #include "tinynv.h"
+#undef cudaLaunchHostFunc
 extern tinynv_stream_t tinycudart_default_stream(void);
 extern void tinycudart_set_error(cudaError_t);
+extern int tinycudart_capturing_nv(tinynv_stream_t s);
+extern cudaError_t tinycudart_capture_refuse(void);
+extern int nvgpu_pointer_info(const void *ptr, uint64_t *out_dev_va, void **out_host_ptr);
 static cudaError_t result(cudaError_t e) {
     tinycudart_set_error(e);
     return e;
@@ -42,4 +47,42 @@ cudaError_t cudaEventElapsedTime(float *ms, cudaEvent_t a, cudaEvent_t b) {
     return result(tinynv_event_elapsed(ms, (tinynv_event_t)a, (tinynv_event_t)b)
                       ? cudaErrorInvalidResourceHandle
                       : cudaSuccess);
+}
+cudaError_t cudaDriverGetVersion(int *driverVersion) {
+    if (!driverVersion)
+        return result(cudaErrorInvalidValue);
+    *driverVersion = 13020;
+    return result(cudaSuccess);
+}
+cudaError_t cudaRuntimeGetVersion(int *runtimeVersion) {
+    if (!runtimeVersion)
+        return result(cudaErrorInvalidValue);
+    *runtimeVersion = 13020;
+    return result(cudaSuccess);
+}
+cudaError_t cudaPointerGetAttributes(struct cudaPointerAttributes *attr, const void *ptr) {
+    if (!attr)
+        return result(cudaErrorInvalidValue);
+    memset(attr, 0, sizeof(*attr));
+    uint64_t dev_va = 0;
+    void *host_ptr = NULL;
+    int kind = ptr ? nvgpu_pointer_info(ptr, &dev_va, &host_ptr) : 0;
+    attr->type = kind == 2 ? cudaMemoryTypeDevice
+               : kind == 1 ? cudaMemoryTypeHost
+                           : cudaMemoryTypeUnregistered;
+    attr->device = 0;
+    attr->devicePointer = dev_va ? (void *)(uintptr_t)dev_va : NULL;
+    attr->hostPointer = host_ptr;
+    return result(cudaSuccess);
+}
+cudaError_t cudaLaunchHostFunc(cudaStream_t s, cudaHostFn_t fn, void *userData) {
+    if (!fn)
+        return result(cudaErrorInvalidValue);
+    tinynv_stream_t stream = (uintptr_t)s <= 2 ? tinycudart_default_stream() : (tinynv_stream_t)s;
+    if (tinycudart_capturing_nv(stream))
+        return tinycudart_capture_refuse();
+    cudaError_t r = cudaStreamSynchronize(s);
+    if (r == cudaSuccess)
+        fn(userData);
+    return r;
 }
