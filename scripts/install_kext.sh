@@ -27,11 +27,11 @@ chmod 644 "$DST/Contents/Info.plist"
 echo "Validating extension with kmutil print-diagnostics..."
 kmutil print-diagnostics -p "$DST" -a arm64e || true
 
-echo "Loading / triggering Auxiliary Kernel Collection rebuild..."
-kmutil load -z -p "$DST" || {
+echo "Requesting authorization & Auxiliary Kernel Collection rebuild..."
+kmutil load -p "$DST" || {
     echo ""
-    echo "NOTE: On Apple Silicon, newly added kexts are compiled into the Auxiliary"
-    echo "Kernel Collection (AuxKC) and require a reboot to activate."
-    echo "Run 'sudo kmutil rebuild' (or approve in System Settings -> Privacy & Security"
-    echo "if prompted) and reboot."
+    echo "NOTE: On Apple Silicon, ad-hoc kexts require per-version user approval"
+    echo "before macOS links them into the Auxiliary Kernel Collection (AuxKC):"
+    echo "  1. Open System Settings -> Privacy & Security and click Allow."
+    echo "  2. Wait for macOS to finish rebuilding the kernel collection, then Restart."
 }
