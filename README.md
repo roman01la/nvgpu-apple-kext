@@ -17,7 +17,7 @@ This repository is the **main entry point** for the five-repo stack:
 * **[`nvgpu-installer`](https://github.com/roman01la/nvgpu-installer)** — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and zero-Terminal **NVGPU Monitor** menu-bar app (auto-detected Wine Steam wrappers & games, IOKit sleep protection, and live MetalFX / Laptop 2× FG / HUD controls).
 
 > **Quick Install (`.pkg` Release — Zero Toolchain Required):** Download **[`NVGPU-macOS-1.2.7-macOS15-arm64.pkg`](https://github.com/roman01la/nvgpu-apple-kext/releases/latest)** to install everything without Homebrew, Xcode, or Rust:
-> 1. One-time Recovery OS setup: **Reduced Security** (allow user-managed kexts) + `csrutil disable`.
+> 1. One-time Recovery OS setup: **Reduced Security** (allow user-managed kexts) + `csrutil enable --without kext` (keeps SIP enabled; `csrutil disable` also works).
 > 2. Install `NVGPU-macOS-1.2.7-macOS15-arm64.pkg` and reboot once to load `NVGPUDirect.kext`.
 > 3. **NVGPU Monitor** launches automatically in your macOS menu bar, **automatically runs initial NVIDIA 620.85.02 runtime & GSP firmware setup on first launch**, supports manual & automatic self-updates, and lets you click **Launch Steam on eGPU** or **Launch Game on eGPU ▸** (with live toggles for MetalFX Upscaling, Laptop 2× Frame Generation, and the HUD overlay).
 
@@ -144,8 +144,8 @@ cargo install bindgen-cli
 python3 -m pip install --user mako pyyaml
 ```
 
-#### Lower Boot Security & Disable SIP (Required for `NVGPUDirect.kext`)
-Because `NVGPUDirect.kext` is an ad-hoc/self-signed `arm64e` kernel extension, you must lower local boot security and disable SIP in **Recovery OS (1TR)** before installing it:
+#### Lower Boot Security & Allow Self-Signed Kexts (Required for `NVGPUDirect.kext`)
+Because `NVGPUDirect.kext` is an ad-hoc/self-signed `arm64e` kernel extension, you must lower local boot security and disable SIP's kext-signing check in **Recovery OS (1TR)** before installing it (keeping the rest of SIP enabled):
 
 1. Shut down your Mac completely, then **press and hold the Power button** until *"Loading startup options"* appears.
 2. Open **Options → Continue**, authenticate, then open **Utilities → Startup Security Utility** → select your macOS disk → **Security Policy...**:
@@ -153,8 +153,9 @@ Because `NVGPUDirect.kext` is an ad-hoc/self-signed `arm64e` kernel extension, y
    * Enable **"Allow user management of kernel extensions from identified developers"**
 3. Open **Utilities → Terminal** and run:
    ```bash
-   csrutil disable
+   csrutil enable --without kext
    ```
+   *(Keeps SIP Filesystem, Signed System Volume, Debugging/`task_for_pid`, DTrace, and NVRAM protections enabled; full `csrutil disable` also works.)*
 4. Reboot back into macOS. See [SETUP.md](SETUP.md) for full details and troubleshooting.
 
 ---

@@ -4,7 +4,7 @@ Because `NVGPUDirect.kext` is an **ad-hoc / self-signed `arm64e` kernel extensio
 
 ---
 
-## Step 1: Lower Boot Security & Disable SIP (Recovery OS / 1TR)
+## Step 1: Lower Boot Security & Allow Self-Signed Kexts (Recovery OS / 1TR)
 
 1. **Shut down** your MacBook Pro completely.
 2. Press and **hold the Power button** until *"Loading startup options"* appears.
@@ -14,11 +14,11 @@ Because `NVGPUDirect.kext` is an **ad-hoc / self-signed `arm64e` kernel extensio
    - Choose **Reduced Security**
    - Check **"Allow user management of kernel extensions from identified developers"**
    - Click **OK** and authenticate.
-5. Open **Utilities → Terminal** and disable SIP (required on Apple Silicon so `kmutil` allows ad-hoc / unsigned kexts into the Auxiliary Kernel Collection):
+5. Open **Utilities → Terminal** and disable SIP's kext-signing check while **keeping all other SIP protections enabled** (Filesystem Protections, Signed System Volume, `task_for_pid`/Debugging, DTrace, and NVRAM):
    ```bash
-   csrutil disable
+   csrutil enable --without kext
    ```
-   *(If `kmutil` still rejects ad-hoc signatures after reboot, also drop to Permissive Security in Recovery Terminal via `bputil -a` or `nvram boot-args="amfi_get_out_of_my_way=1"`.)*
+   *(Full `csrutil disable` is also supported. If `kmutil` still rejects ad-hoc signatures after reboot, also drop to Permissive Security in Recovery Terminal via `bputil -a` or `nvram boot-args="amfi_get_out_of_my_way=1"`.)*
 6. Reboot back into macOS.
 
 ---
