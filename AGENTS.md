@@ -6,7 +6,7 @@ Core macOS kernel driver, GSP-RM bring-up, compute/engine libraries, and multi-p
 
 | Path | Description |
 | --- | --- |
-| `kext/` | `NVGPUDirect.kext` (`arm64e`, v1.2.4) — PCIe/BAR/Resizable BAR1 (up to 4096 MB)/DMA access, IOKit PM sleep/wake quiesce, `didTerminate` hot-unplug fix, PCIe FLR on client exit/crash. |
+| `kext/` | `NVGPUDirect.kext` (`arm64e`, v1.3.0) — PCIe/BAR/Resizable BAR1 (up to 4096 MB)/DMA access, `NVGPUHDADriver` PCIe Function `.1` HDA audio, IOKit PM sleep/wake quiesce, `didTerminate` hot-unplug fix, PCIe FLR on client exit/crash. |
 | `include/` | `nvgpu_shared.h` — shared kernel/userspace ABI structs and selectors. |
 | `userspace/` | `libnvgpudirect.dylib` (Universal), `nvgpu-ctl` diagnostic CLI, and `nvgpudirect.py` helper. |
 | `compute/` | `libnvgpu_compute.dylib` (Universal), `nvgpu-brokerd` multi-process zero-copy `shm` + Unix socket server, GSP-RM (`nvgpu_gsp.c`, `nvgpu_rm.c`), compute/3D/CE/NVDEC/NVENC/OFA0 engines, `nvgpu_display.c`, and standalone hardware tests. |
@@ -26,6 +26,17 @@ Core macOS kernel driver, GSP-RM bring-up, compute/engine libraries, and multi-p
   - `../nvidia-linux-icd` — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running official NVIDIA 620.85.02 ARM64 Vulkan + CUDA 13 + native ARM64 VKD3D-Proton 3.2.
   - `../win-stack` — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, and Wine builtin `nvcuda.dll` + `x86_64-unix/nvcuda.so`.
   - `../nvgpu-installer` — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and `NVGPU Monitor.app` menu-bar app.
+  - `../nvgpu-docs` — VitePress documentation website deployed to `https://nvgpu.romanliutikov.com`.
+
+## Documentation Website (`../nvgpu-docs`)
+
+Keep the public documentation website (`../nvgpu-docs`, deployed to `https://nvgpu.romanliutikov.com`) up to date whenever changes in this repo affect user-facing behavior or technical reference details — including supported GPUs/PCI IDs, macOS/KPI requirements, Recovery OS / SIP steps, `NVGPUDirect.kext` capabilities, GSP/CUDA/compute behavior, hardware benchmarks, build steps, or safety/recovery procedures.
+
+- **Style rules:** No buzzwords or marketing copy. Keep instructions plain and approachable for non-technical users, and place deeper kernel/hardware details in the dedicated architecture/reference pages (`docs/architecture/kernel-and-hardware.md`, `docs/reference/building.md`, etc.).
+- **Build & deploy after doc updates:**
+  ```bash
+  cd ../nvgpu-docs && npm run build && npm run deploy
+  ```
 
 ## Building
 
