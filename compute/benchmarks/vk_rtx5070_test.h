@@ -3,9 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <vulkan/vulkan.h>
+#include "../../include/nvgpu_shared.h"
 
 static inline int rtx_matches(const VkPhysicalDeviceProperties *p, VkDriverId driver) {
-    return p->vendorID == 0x10de && p->deviceID == 0x2f04 &&
+    return p->vendorID == 0x10de && nvgpu_is_blackwell_gb20x_device(p->deviceID) &&
            p->apiVersion >= VK_API_VERSION_1_4 && driver == VK_DRIVER_ID_MESA_NVK;
 }
 

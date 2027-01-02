@@ -78,7 +78,21 @@ typedef struct NVGPUDisplayOutput {
     uint32_t or_type;          /* 2 = SOR */
     uint32_t or_protocol;      /* 1=SINGLE_TMDS_A, 2=SINGLE_TMDS_B, 5=DUAL_TMDS, 8=DP_A, 9=DP_B, 0xC=HDMI_FRL */
     bool     dp_adaptive_sync;
-    uint8_t  _pad_out[3];
+    bool     is_hdmi_sink;
+    bool     audio_supported;
+    uint8_t  audio_pcm_rates;  /* CTA-861 LPCM sample rate bitmask (bit 2 = 48 kHz) */
+    uint8_t  audio_pcm_bits;   /* CTA-861 LPCM bit-depth mask (bit 0 = 16-bit) */
+    uint8_t  audio_speakers;   /* CTA-861 Speaker Allocation byte */
+    uint8_t  dp_max_rate;      /* DP link rate in 0.27 Gbps units (0x06/0x0A/0x14) */
+    uint8_t  dp_max_lanes;     /* DP lane count (1, 2, 4) */
+    uint8_t  dp_repeaters;     /* LTTPR repeater count */
+    bool     dp_enhanced_frame;
+    uint16_t edid_mfg_id;
+    uint16_t edid_product_id;
+    uint32_t edid_serial;
+    uint16_t width_mm;
+    uint16_t height_mm;
+    char     monitor_name[32];
     uint32_t num_modes;
     NVGPUDisplayMode modes[NVGPU_DISP_MAX_MODES];
 } NVGPUDisplayOutput;
@@ -169,6 +183,19 @@ int  nvgpu_disp_set_vrr(NVGPUDisplay *disp, const NVGPUDisplayVrrConfig *cfg);
 
 /* Send CTA-861.3 HDR10 Static Metadata InfoFrame + BT.2020 colorimetry packet. */
 int  nvgpu_disp_set_hdr10_metadata(NVGPUDisplay *disp, const NVGPUDisplayHdr10Metadata *meta);
+
+/* Hardware 128x128 ARGB8888 premultiplied cursor configuration & PIO position update. */
+#define NVGPU_DISP_CURSOR_SIDE 128U
+
+typedef struct NVGPUDisplayCursorParams {
+    uint32_t display_id;
+    uint32_t visible;     /* 1 = show at (x, y), 0 = hide */
+    int32_t  x;
+    int32_t  y;
+    uint64_t vram_pa;     /* 4 KB-aligned VRAM PA of 128x128 A8R8G8B8 surface (0 = keep previous) */
+} NVGPUDisplayCursorParams;
+
+int  nvgpu_disp_set_cursor(NVGPUDisplay *disp, const NVGPUDisplayCursorParams *cursor);
 
 #ifdef __cplusplus
 }

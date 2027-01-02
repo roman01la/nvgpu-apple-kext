@@ -23,8 +23,7 @@ Core macOS kernel driver, GSP-RM bring-up, compute/engine libraries, and multi-p
   - Keep `BME=0` at boot, probe, hotplug, wake, and post-FLR.
   - On `clientDied()`, sleep, or dirty `clientClose()`, call `quiesceDevice(true)` (disable IRQs → `BME=0` → config flush → 5 ms drain → PCIe FLR keeping `BME=0`) **before** calling `releaseAllDMABuffers()`.
 - Companion repos (expected as siblings):
-  - `../nvidia-linux-icd` — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running official NVIDIA 620.85.02 ARM64 Vulkan + native ARM64 VKD3D-Proton 3.2.
-  - `../mesa-nvk-macos` — Mesa NVK/NAK Universal Vulkan driver connecting to `nvgpu-brokerd`.
+  - `../nvidia-linux-icd` — Hypervisor.framework ARM64 Linux micro-VM (`nv-vm`) running official NVIDIA 620.85.02 ARM64 Vulkan + CUDA 13 + native ARM64 VKD3D-Proton 3.2.
   - `../win-stack` — Non-destructive Wine/Sikarugir launchers, `d3d12-vm-proxy`, `vk-arm64-thunk`, `hags-shim`, `nvngx`, and Wine builtin `nvcuda.dll` + `x86_64-unix/nvcuda.so`.
   - `../nvgpu-installer` — Self-contained macOS `.pkg` installer, `nvgpu` CLI, and `NVGPU Monitor.app` menu-bar app.
 

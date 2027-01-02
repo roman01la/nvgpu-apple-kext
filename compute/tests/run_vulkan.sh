@@ -2,16 +2,13 @@
 # Native RTX verification. Run make -C compute verify-build first.
 set -eu
 K=$(cd "$(dirname "$0")/../.." && pwd)
-M=${MESA_ROOT:-"$K/../mesa-nvk-macos"}
 B="$K/compute/build"
-export VK_DRIVER_FILES="${NVK_ICD:-$M/build-macos/src/nouveau/vulkan/nouveau_devenv_icd.aarch64.json}"
+export VK_DRIVER_FILES="${NVK_ICD:-${VK_ICD_FILENAMES:-}}"
 export VK_ICD_FILENAMES="$VK_DRIVER_FILES"
-export VK_LOADER_DRIVERS_SELECT='*nouveau*'
 export DYLD_FALLBACK_LIBRARY_PATH="$B:$K/build:/usr/lib"
-export MESA_SHADER_CACHE_DISABLE=true
 unset NVGPU_NO_BROKER NVGPU_REMOTE_BAR1
-if ! test -f "$VK_DRIVER_FILES" || ! test -x "$B/vk_rtx5070_devices_test"; then
-    echo 'Build the macOS ICD and compute verify-build first.' >&2
+if test -z "$VK_DRIVER_FILES" || ! test -f "$VK_DRIVER_FILES" || ! test -x "$B/vk_rtx5070_devices_test"; then
+    echo 'Set VK_ICD_FILENAMES (or NVK_ICD) and run make -C compute verify-build first.' >&2
     exit 2
 fi
 if pgrep -x nvgpu-brokerd >/dev/null || test -S /tmp/nvgpu_rtx5070.sock; then

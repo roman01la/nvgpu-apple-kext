@@ -15,8 +15,109 @@
 extern "C" {
 #endif
 
-#define NVGPU_DRIVER_CLASS_NAME "NVGPUDriver"
-#define NVGPU_ABI_VERSION       2
+#define NVGPU_DRIVER_CLASS_NAME     "NVGPUDriver"
+#define NVGPU_HDA_DRIVER_CLASS_NAME "NVGPUHDADriver"
+#define NVGPU_ABI_VERSION           2
+
+/* NVIDIA PCIe Function .1 High Definition Audio (HDA) user-client ABI */
+#define NVGPU_HDA_RAM_BYTES         0x00012000ULL /* 64 KiB PCM ring + 8 KiB BDL/CORB/RIRB */
+#define NVGPU_HDA_MEM_REGS          0U            /* BAR0 HDA MMIO registers (uncached) */
+#define NVGPU_HDA_MEM_DMA           1U            /* DART-mapped contiguous DMA ring */
+
+enum NVGPUHDAMethodSelector {
+    kNVGPUHDAMethodAcquire = 0, /* structOut: NVGPUHDAInfo (enables BusMaster) */
+    kNVGPUHDAMethodRelease = 1, /* stops stream & clears BusMaster */
+    kNVGPUHDAMethodGetInfo = 2, /* structOut: NVGPUHDAInfo (read-only probe) */
+    kNVGPUHDAMethodCount   = 3
+};
+
+typedef struct NVGPUHDAInfo {
+    uint64_t dma_bus_addr; /* DART IOVA programmed into CORB/RIRB/BDL */
+    uint64_t dma_bytes;    /* NVGPU_HDA_RAM_BYTES */
+    uint64_t reg_bytes;    /* BAR0 size (typically 16 KiB) */
+    uint32_t vendor_id;    /* 0x10de */
+    uint32_t device_id;    /* e.g. 0x2f80 on GB205 */
+    uint32_t pci_bus;
+    uint32_t pci_device;
+    uint32_t pci_function;
+    uint32_t is_acquired;
+} NVGPUHDAInfo;
+
+/* Desktop & Workstation Blackwell (GB20x) PCIe device IDs sharing the GB202 GSP firmware family */
+#define NVGPU_IOPCI_PRIMARY_MATCH_GB20X \
+    "0x2b8510de 0x2b8710de 0x2bb110de 0x2bb410de 0x2bb310de " \
+    "0x2c0210de 0x2c0510de 0x2c3110de 0x2c3410de " \
+    "0x2f0410de " \
+    "0x2d0410de 0x2d0510de 0x2d3010de " \
+    "0x2d8310de"
+
+static inline int nvgpu_is_blackwell_gb20x_device(uint32_t device_id) {
+    switch (device_id) {
+        case 0x2b85U: /* GeForce RTX 5090 (GB202) */
+        case 0x2b87U: /* GeForce RTX 5090 D (GB202) */
+        case 0x2bb1U: /* RTX PRO 6000 Blackwell (GB202) */
+        case 0x2bb4U: /* RTX PRO 6000 Blackwell Max-Q (GB202) */
+        case 0x2bb3U: /* RTX PRO 5000 Blackwell (GB202) */
+        case 0x2c02U: /* GeForce RTX 5080 (GB203) */
+        case 0x2c05U: /* GeForce RTX 5070 Ti (GB203) */
+        case 0x2c31U: /* RTX PRO 4500 Blackwell (GB203) */
+        case 0x2c34U: /* RTX PRO 4000 Blackwell (GB203) */
+        case 0x2f04U: /* GeForce RTX 5070 (GB205) */
+        case 0x2d04U: /* GeForce RTX 5060 Ti (GB206) */
+        case 0x2d05U: /* GeForce RTX 5060 (GB206) */
+        case 0x2d30U: /* RTX PRO 2000 Blackwell (GB206) */
+        case 0x2d83U: /* GeForce RTX 5050 (GB207) */
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static inline uint16_t nvgpu_blackwell_chipset_for_device(uint32_t device_id) {
+    switch (device_id) {
+        case 0x2b85U:
+        case 0x2b87U:
+        case 0x2bb1U:
+        case 0x2bb4U:
+        case 0x2bb3U:
+            return 0x01b2U; /* GB202 */
+        case 0x2c02U:
+        case 0x2c05U:
+        case 0x2c31U:
+        case 0x2c34U:
+            return 0x01b3U; /* GB203 */
+        case 0x2f04U:
+            return 0x01b5U; /* GB205 */
+        case 0x2d04U:
+        case 0x2d05U:
+        case 0x2d30U:
+            return 0x01b6U; /* GB206 */
+        case 0x2d83U:
+            return 0x01b7U; /* GB207 */
+        default:
+            return 0x01b5U;
+    }
+}
+
+static inline const char *nvgpu_blackwell_device_name(uint32_t device_id) {
+    switch (device_id) {
+        case 0x2b85U: return "NVIDIA GeForce RTX 5090 (GB202)";
+        case 0x2b87U: return "NVIDIA GeForce RTX 5090 D (GB202)";
+        case 0x2bb1U: return "NVIDIA RTX PRO 6000 Blackwell (GB202)";
+        case 0x2bb4U: return "NVIDIA RTX PRO 6000 Blackwell Max-Q (GB202)";
+        case 0x2bb3U: return "NVIDIA RTX PRO 5000 Blackwell (GB202)";
+        case 0x2c02U: return "NVIDIA GeForce RTX 5080 (GB203)";
+        case 0x2c05U: return "NVIDIA GeForce RTX 5070 Ti (GB203)";
+        case 0x2c31U: return "NVIDIA RTX PRO 4500 Blackwell (GB203)";
+        case 0x2c34U: return "NVIDIA RTX PRO 4000 Blackwell (GB203)";
+        case 0x2f04U: return "NVIDIA GeForce RTX 5070 (GB205)";
+        case 0x2d04U: return "NVIDIA GeForce RTX 5060 Ti (GB206)";
+        case 0x2d05U: return "NVIDIA GeForce RTX 5060 (GB206)";
+        case 0x2d30U: return "NVIDIA RTX PRO 2000 Blackwell (GB206)";
+        case 0x2d83U: return "NVIDIA GeForce RTX 5050 (GB207)";
+        default:      return "NVIDIA Blackwell (GB20x)";
+    }
+}
 #define NVGPU_MAX_BARS          8
 #define NVGPU_MAX_IRQ_VECTORS   32
 #define NVGPU_IRQ_RING_SIZE     256

@@ -20,6 +20,7 @@ extern int tinycudart_capture_launch(tinynv_kernel_t k, const char *name, unsign
                                      unsigned gz, unsigned bx, unsigned by, unsigned bz,
                                      unsigned smem, const void *params, size_t plen);
 extern int tinycudart_capture_memset(void *p, int v, size_t n);
+extern tinynv_kernel_t tinycublas_gemm_kernel(void);
 
 static tinynv_module_t g_tc_mod;
 static int g_tc_mod_tried;
@@ -79,14 +80,20 @@ static tinynv_kernel_t tc_kernel(const char *name) {
     return NULL;
 }
 
+static tinynv_status_t tc_launch_ex(tinynv_stream_t s, tinynv_kernel_t k, const char *name,
+                                    unsigned gx, unsigned gy, unsigned gz, unsigned bx,
+                                    unsigned by, const void *params, size_t plen) {
+    if (tinycudart_capturing_nv(s))
+        return tinycudart_capture_launch(k, name, gx, gy, gz, bx, by, 1, 0, params, plen) == 0
+                   ? TINYNV_OK
+                   : TINYNV_ERR_LAUNCH;
+    return tinynv_launch(s, k, gx, gy, gz, bx, by, 1, 0, params, plen);
+}
+
 static tinynv_status_t tc_launch(tinynv_stream_t s, tinynv_kernel_t k, const char *name,
                                  unsigned gx, unsigned gy, unsigned gz, unsigned bx,
                                  const void *params, size_t plen) {
-    if (tinycudart_capturing_nv(s))
-        return tinycudart_capture_launch(k, name, gx, gy, gz, bx, 1, 1, 0, params, plen) == 0
-                   ? TINYNV_OK
-                   : TINYNV_ERR_LAUNCH;
-    return tinynv_launch(s, k, gx, gy, gz, bx, 1, 1, 0, params, plen);
+    return tc_launch_ex(s, k, name, gx, gy, gz, bx, 1, params, plen);
 }
 
 static tinynv_status_t tc_memset(tinynv_stream_t s, uint64_t dst, int val, size_t n) {
@@ -94,6 +101,64 @@ static tinynv_status_t tc_memset(tinynv_stream_t s, uint64_t dst, int val, size_
         return tinycudart_capture_memset((void *)(uintptr_t)dst, val, n) == 0 ? TINYNV_OK
                                                                               : TINYNV_ERR_LAUNCH;
     return tinynv_memset(s, dst, val, n);
+}
+
+/* In-place GPU output scaling C[m, n] *= scale (with column-major leading dimension ldc)
+ * using tinyblas_gemm_f32 at k=0 (zero A/B reads, pure elementwise C = scale * C on GPU). */
+cublasStatus_t nvgpu_cublas_scale_inplace(void *stream, void *C, cudaDataType Ctype, int m, int n,
+                                          int ldc, float scale) {
+    if (!C || m <= 0 || n <= 0 || ldc < m)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    int out_dtype = (Ctype == CUDA_R_32F)    ? 0
+                  : (Ctype == CUDA_R_16F)    ? 1
+                  : (Ctype == CUDA_R_16BF)   ? 2
+                                             : -1;
+    if (out_dtype < 0)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (scale == 1.0f)
+        return CUBLAS_STATUS_SUCCESS;
+    tinynv_stream_t st =
+        ((uintptr_t)stream > 2) ? (tinynv_stream_t)stream : tinycudart_default_stream();
+    if (scale == 0.0f && ldc == m) {
+        size_t esz = (out_dtype == 0) ? 4 : 2;
+        return tc_memset(st, (uint64_t)(uintptr_t)C, 0, (size_t)m * (size_t)n * esz) == TINYNV_OK
+                   ? CUBLAS_STATUS_SUCCESS
+                   : CUBLAS_STATUS_EXECUTION_FAILED;
+    }
+    tinynv_kernel_t sk = tinycublas_gemm_kernel();
+    if (!sk)
+        return CUBLAS_STATUS_NOT_INITIALIZED;
+    struct __attribute__((packed)) {
+        uint64_t A, B, C;
+        int32_t m, n, k, lda, ldb, ldc;
+        float alpha, beta;
+        int32_t opA, opB, in, out;
+    } sp = {
+        .A = 0,
+        .B = 0,
+        .C = (uint64_t)(uintptr_t)C,
+        .m = m,
+        .n = n,
+        .k = 0,
+        .lda = m,
+        .ldb = 1,
+        .ldc = ldc,
+        .alpha = 0.0f,
+        .beta = scale,
+        .opA = 0,
+        .opB = 0,
+        .in = 0,
+        .out = out_dtype,
+    };
+    unsigned bx = 16, by = 16;
+    unsigned gx = ((unsigned)m + bx - 1u) / bx;
+    unsigned gy = ((unsigned)n + by - 1u) / by;
+    tinycudart_count_launch("tinyblas_gemm_f32");
+    double t0 = tinycudart_now_ns();
+    tinynv_status_t rc =
+        tc_launch_ex(st, sk, "tinyblas_gemm_f32", gx, gy, 1, bx, by, &sp, sizeof(sp));
+    tinycudart_time_launch("tinyblas_gemm_f32", tinycudart_now_ns() - t0);
+    return rc == TINYNV_OK ? CUBLAS_STATUS_SUCCESS : CUBLAS_STATUS_EXECUTION_FAILED;
 }
 
 static size_t dtype_elem_bytes(cudaDataType t) {
@@ -130,7 +195,9 @@ cublasStatus_t nvgpu_tc_try_gemm(tinynv_stream_t s, cublasOperation_t opA, cubla
         return CUBLAS_STATUS_NOT_SUPPORTED;
     if (opA != CUBLAS_OP_T || opB != CUBLAS_OP_N)
         return CUBLAS_STATUS_NOT_SUPPORTED;
-    if (alpha != 1.0f || beta != 0.0f)
+    if (beta != 0.0f)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (alpha != 1.0f && Ctype != CUDA_R_32F && Ctype != CUDA_R_16F)
         return CUBLAS_STATUS_NOT_SUPPORTED;
     if (m <= 0 || n <= 0 || k <= 0 || batch <= 0)
         return CUBLAS_STATUS_NOT_SUPPORTED;
@@ -256,6 +323,12 @@ cublasStatus_t nvgpu_tc_try_gemm(tinynv_stream_t s, cublasOperation_t opA, cubla
         tinycudart_time_launch(chosen, tinycudart_now_ns() - t0);
         if (rc != TINYNV_OK)
             return CUBLAS_STATUS_EXECUTION_FAILED;
+        if (alpha != 1.0f) {
+            cublasStatus_t sc =
+                nvgpu_cublas_scale_inplace(st, (void *)(uintptr_t)c_ptr, Ctype, m, n, ldc, alpha);
+            if (sc != CUBLAS_STATUS_SUCCESS)
+                return sc;
+        }
     }
     return CUBLAS_STATUS_SUCCESS;
 }

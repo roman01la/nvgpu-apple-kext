@@ -3,6 +3,7 @@
 #include "internal.h"
 #include "cubin.h"
 #include "qmd.h"
+#include <cuda.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -23,10 +24,16 @@
 enum { BUF_VRAM = 0, BUF_GART = 1, BUF_BAR1 = 2 };
 
 typedef tinynv_status_t Status;
+typedef struct PhysSpan {
+    uint64_t phys, size;
+} PhysSpan;
+
 typedef struct Buffer {
     uint64_t va, phys, size, requested;
     unsigned char *cpu;
     uint8_t mem_kind;
+    uint32_t nspans;
+    PhysSpan *spans;
     struct Buffer *next;
 } Buffer;
 
@@ -141,6 +148,10 @@ static void release(Buffer *b) {
         nvgpu_vk_free_bar1(gpu.ctx, b->phys, b->size);
     } else if (is_gart) {
         nvgpu_vk_free_gart(gpu.ctx, b->phys, b->size);
+    } else if (b->nspans > 0 && b->spans) {
+        for (uint32_t i = 0; i < b->nspans; i++)
+            nvgpu_vk_free_vram(gpu.ctx, b->spans[i].phys, b->spans[i].size);
+        free(b->spans);
     } else {
         nvgpu_vk_free_vram(gpu.ctx, b->phys, b->size);
     }
@@ -175,6 +186,69 @@ static Status allocate_bar1(Buffer *b, size_t n) {
     return OOM;
 }
 
+static Status allocate_chunked_vram(Buffer *b, size_t n, uint64_t size) {
+    uint64_t used = nvgpu_vk_get_vram_used(gpu.ctx);
+    if (used >= gpu.info.vram_size_bytes || gpu.info.vram_size_bytes - used < size)
+        return OOM;
+    uint64_t va = 0;
+    if (nvgpu_vk_va_alloc(gpu.ctx, size, 65536, 0, false, &va) != 0 || !va)
+        return OOM;
+    uint32_t cap = 32, nspans = 0;
+    PhysSpan *spans = calloc(cap, sizeof(*spans));
+    if (!spans) {
+        nvgpu_vk_va_free(gpu.ctx, va, size);
+        return OOM;
+    }
+    uint64_t off = 0, step = 512ULL << 20;
+    while (off < size) {
+        uint64_t rem = size - off;
+        uint64_t chunk = rem < step ? rem : step;
+        chunk &= ~65535ULL;
+        uint64_t cphys = 0;
+        while (chunk >= 65536ULL && nvgpu_vk_alloc_vram(gpu.ctx, chunk, 65536, &cphys) != 0) {
+            step = (chunk >> 1) & ~65535ULL;
+            chunk = step;
+        }
+        if (chunk < 65536ULL)
+            goto fail;
+        if (nspans == cap) {
+            uint32_t ncap = cap * 2;
+            PhysSpan *ns = realloc(spans, (size_t)ncap * sizeof(*ns));
+            if (!ns) {
+                nvgpu_vk_free_vram(gpu.ctx, cphys, chunk);
+                goto fail;
+            }
+            spans = ns;
+            cap = ncap;
+        }
+        bool last = (off + chunk == size);
+        if (nvgpu_vk_va_bind(gpu.ctx, va + off, cphys, chunk, false, 0, last) != 0) {
+            nvgpu_vk_free_vram(gpu.ctx, cphys, chunk);
+            goto fail;
+        }
+        spans[nspans++] = (PhysSpan){.phys = cphys, .size = chunk};
+        off += chunk;
+    }
+    *b = (Buffer){.va = va,
+                  .phys = spans[0].phys,
+                  .size = size,
+                  .requested = n,
+                  .cpu = NULL,
+                  .mem_kind = BUF_VRAM,
+                  .nspans = nspans,
+                  .spans = spans,
+                  .next = NULL};
+    return OK;
+fail:
+    if (off > 0)
+        nvgpu_vk_va_unbind(gpu.ctx, va, off, false, true);
+    nvgpu_vk_va_free(gpu.ctx, va, size);
+    for (uint32_t i = 0; i < nspans; i++)
+        nvgpu_vk_free_vram(gpu.ctx, spans[i].phys, spans[i].size);
+    free(spans);
+    return OOM;
+}
+
 static Status allocate(Buffer *b, size_t n, uint8_t kind) {
     if (!n || n > SIZE_MAX - 65535 || gpu.failed)
         return INVALID;
@@ -185,8 +259,11 @@ static Status allocate(Buffer *b, size_t n, uint8_t kind) {
     void *cpu = NULL;
     int rc = host ? nvgpu_vk_alloc_gart(gpu.ctx, size, 65536, &phys, &cpu)
                   : nvgpu_vk_alloc_vram(gpu.ctx, size, 65536, &phys);
-    if (rc)
+    if (rc) {
+        if (!host && size > 65536ULL && allocate_chunked_vram(b, n, size) == OK)
+            return OK;
         goto fail;
+    }
     if (!nvgpu_vk_va_alloc(gpu.ctx, size, 65536, 0, false, &va)) {
         if (!nvgpu_vk_va_bind(gpu.ctx, va, phys, size, host, 0, true)) {
             *b = (Buffer){.va = va,
@@ -209,6 +286,8 @@ fail:
     return OOM;
 }
 
+static bool vmm_range_mapped(uint64_t addr, size_t n);
+
 static bool contains(const Buffer *b, uint64_t addr, size_t n) {
     return n <= b->requested && addr >= b->va && addr - b->va <= b->requested - n;
 }
@@ -220,7 +299,7 @@ static bool device_range(uint64_t addr, size_t n) {
     for (tinynv_module_t m = gpu.modules; m; m = m->next)
         if (contains(&m->image, addr, n))
             return true;
-    return false;
+    return vmm_range_mapped(addr, n);
 }
 
 static bool find_pinned_host(const void *ptr, size_t n, uint64_t *out_va) {
@@ -581,6 +660,7 @@ static Status transfer(tinynv_stream_t s, uint64_t va, void *ptr, size_t n, bool
 }
 
 #include "resident.h"
+#include "vmm.h"
 
 static Status new_alloc(tinynv_device_t d, size_t n, bool host, uint64_t *out) {
     if (!READY(d) || !out)
@@ -726,6 +806,7 @@ static void shutdown_client(void) {
         release(b);
         free(b);
     }
+    vmm_teardown_locked();
     release(&gpu.scratch);
     release(&gpu.stage);
     release(&gpu.ring);
@@ -733,8 +814,7 @@ static void shutdown_client(void) {
     gpu = (struct tinynv_device){0};
 }
 
-Status tinynv_init(void) {
-    LOCK;
+static Status tinynv_init_locked(void) {
     if (gpu.ctx)
         return gpu.failed ? DRIVER : OK;
     if (nvgpu_vk_remote_open(&gpu.ctx) || !gpu.ctx) {
@@ -802,6 +882,11 @@ Status tinynv_init(void) {
     gpu.streams = &gpu.boot_stream;
     gpu.default_stream = &gpu.boot_stream;
     return OK;
+}
+
+Status tinynv_init(void) {
+    LOCK;
+    return tinynv_init_locked();
 }
 
 int tinynv_device_count(void) {

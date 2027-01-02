@@ -117,6 +117,7 @@ enum NVGPUBrokerOp {
     NVGPU_BOP_DISP_MODESET     = 34,
     NVGPU_BOP_DISP_FLIP        = 35,
     NVGPU_BOP_DISP_WAIT_FLIP   = 36,
+    NVGPU_BOP_DISP_SET_CURSOR  = 37,
 };
 
 typedef struct NVGPUBrokerHdr {
@@ -217,6 +218,10 @@ typedef struct NVGPUBrokerDispHdrReq {
     uint16_t max_cll;
     uint16_t max_fall;
 } NVGPUBrokerDispHdrReq;
+
+typedef struct NVGPUBrokerDispCursorReq {
+    NVGPUDisplayCursorParams cursor;
+} NVGPUBrokerDispCursorReq;
 
 typedef struct NVGPUBrokerFreeReq {
     uint64_t addr;

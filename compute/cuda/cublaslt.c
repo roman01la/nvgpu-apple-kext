@@ -6,6 +6,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+struct tinynv_stream;
+typedef struct tinynv_stream *tinynv_stream_t;
+
+extern cublasStatus_t nvgpu_tc_try_gemm(tinynv_stream_t s, cublasOperation_t opA,
+                                        cublasOperation_t opB, int m, int n, int k, float alpha,
+                                        const void *A, cudaDataType Atype, int lda, long long sA,
+                                        const void *B, cudaDataType Btype, int ldb, long long sB,
+                                        float beta, void *C, cudaDataType Ctype, int ldc,
+                                        long long sC, int batch, cublasComputeType_t ct);
+extern cublasStatus_t nvgpu_cublas_fp4_gemm_nt(void *stream, int nvfp4, uint32_t M, uint32_t N,
+                                               uint32_t K, const void *A, const void *B, float *C,
+                                               uint32_t sf_a, uint32_t sf_b);
+extern cublasStatus_t nvgpu_cublas_scale_inplace(void *stream, void *C, cudaDataType Ctype, int m,
+                                                 int n, int ldc, float scale);
+
 struct cublasLtContext {
     cublasHandle_t blas;
 };
@@ -31,6 +46,16 @@ typedef struct {
     uint32_t epilogue;
     int32_t sm_count_target;
     int8_t fast_accum;
+    const void *a_scale_ptr;
+    const void *b_scale_ptr;
+    const void *c_scale_ptr;
+    const void *d_scale_ptr;
+    void *d_out_scale_ptr;
+    int32_t a_scale_mode;
+    int32_t b_scale_mode;
+    int32_t c_scale_mode;
+    int32_t d_scale_mode;
+    int32_t d_out_scale_mode;
 } MatmulDesc;
 
 typedef struct {
@@ -346,6 +371,26 @@ cublasStatus_t cublasLtMatmulDescSetAttribute(cublasLtMatmulDesc_t matmulDesc,
         return write_attr(&d->sm_count_target, sizeof(d->sm_count_target), buf, sizeInBytes);
     case CUBLASLT_MATMUL_DESC_FAST_ACCUM:
         return write_attr(&d->fast_accum, sizeof(d->fast_accum), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_A_SCALE_POINTER:
+        return write_attr(&d->a_scale_ptr, sizeof(d->a_scale_ptr), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_B_SCALE_POINTER:
+        return write_attr(&d->b_scale_ptr, sizeof(d->b_scale_ptr), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_C_SCALE_POINTER:
+        return write_attr(&d->c_scale_ptr, sizeof(d->c_scale_ptr), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_D_SCALE_POINTER:
+        return write_attr(&d->d_scale_ptr, sizeof(d->d_scale_ptr), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_D_OUT_SCALE_POINTER:
+        return write_attr(&d->d_out_scale_ptr, sizeof(d->d_out_scale_ptr), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_A_SCALE_MODE:
+        return write_attr(&d->a_scale_mode, sizeof(d->a_scale_mode), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_B_SCALE_MODE:
+        return write_attr(&d->b_scale_mode, sizeof(d->b_scale_mode), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_C_SCALE_MODE:
+        return write_attr(&d->c_scale_mode, sizeof(d->c_scale_mode), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_D_SCALE_MODE:
+        return write_attr(&d->d_scale_mode, sizeof(d->d_scale_mode), buf, sizeInBytes);
+    case CUBLASLT_MATMUL_DESC_D_OUT_SCALE_MODE:
+        return write_attr(&d->d_out_scale_mode, sizeof(d->d_out_scale_mode), buf, sizeInBytes);
     default:
         return CUBLAS_STATUS_NOT_SUPPORTED;
     }
@@ -377,6 +422,28 @@ cublasStatus_t cublasLtMatmulDescGetAttribute(cublasLtMatmulDesc_t matmulDesc,
                          sizeWritten);
     case CUBLASLT_MATMUL_DESC_FAST_ACCUM:
         return read_attr(&d->fast_accum, sizeof(d->fast_accum), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_A_SCALE_POINTER:
+        return read_attr(&d->a_scale_ptr, sizeof(d->a_scale_ptr), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_B_SCALE_POINTER:
+        return read_attr(&d->b_scale_ptr, sizeof(d->b_scale_ptr), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_C_SCALE_POINTER:
+        return read_attr(&d->c_scale_ptr, sizeof(d->c_scale_ptr), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_D_SCALE_POINTER:
+        return read_attr(&d->d_scale_ptr, sizeof(d->d_scale_ptr), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_D_OUT_SCALE_POINTER:
+        return read_attr(&d->d_out_scale_ptr, sizeof(d->d_out_scale_ptr), buf, sizeInBytes,
+                         sizeWritten);
+    case CUBLASLT_MATMUL_DESC_A_SCALE_MODE:
+        return read_attr(&d->a_scale_mode, sizeof(d->a_scale_mode), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_B_SCALE_MODE:
+        return read_attr(&d->b_scale_mode, sizeof(d->b_scale_mode), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_C_SCALE_MODE:
+        return read_attr(&d->c_scale_mode, sizeof(d->c_scale_mode), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_D_SCALE_MODE:
+        return read_attr(&d->d_scale_mode, sizeof(d->d_scale_mode), buf, sizeInBytes, sizeWritten);
+    case CUBLASLT_MATMUL_DESC_D_OUT_SCALE_MODE:
+        return read_attr(&d->d_out_scale_mode, sizeof(d->d_out_scale_mode), buf, sizeInBytes,
+                         sizeWritten);
     default:
         return CUBLAS_STATUS_NOT_SUPPORTED;
     }
@@ -489,6 +556,9 @@ static int lt_supported_types(cublasComputeType_t ct, cudaDataType_t at, cudaDat
         return 1;
     if (at == CUDA_R_8F_E4M3 && (dt == CUDA_R_16F || dt == CUDA_R_32F))
         return 1;
+    if (at == CUDA_R_4F_E2M1 && dt == CUDA_R_32F &&
+        (ct == CUBLAS_COMPUTE_32F || ct == CUBLAS_COMPUTE_32F_PEDANTIC))
+        return 1;
     if (at == CUDA_R_8I && dt == CUDA_R_32I &&
         (ct == CUBLAS_COMPUTE_32I || ct == CUBLAS_COMPUTE_32I_PEDANTIC))
         return 1;
@@ -539,6 +609,10 @@ cublasStatus_t cublasLtMatmulAlgoInit(cublasLtHandle_t lightHandle,
     return CUBLAS_STATUS_SUCCESS;
 }
 
+static cublasOperation_t flip_op(cublasOperation_t op) {
+    return op == CUBLAS_OP_N ? CUBLAS_OP_T : CUBLAS_OP_N;
+}
+
 cublasStatus_t cublasLtMatmulAlgoCheck(cublasLtHandle_t lightHandle,
                                        cublasLtMatmulDesc_t operationDesc,
                                        cublasLtMatrixLayout_t Adesc, cublasLtMatrixLayout_t Bdesc,
@@ -562,6 +636,53 @@ cublasStatus_t cublasLtMatmulAlgoCheck(cublasLtHandle_t lightHandle,
         return CUBLAS_STATUS_NOT_SUPPORTED;
     if (!lt_supported_types(op->compute_type, la->type, lb->type, ld->type))
         return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (op->c_scale_ptr || op->d_scale_ptr || op->d_out_scale_ptr)
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+
+    uint64_t m_log = ld->rows, n_log = ld->cols;
+    uint64_t a_m = (op->trans_a == CUBLAS_OP_N) ? la->rows : la->cols;
+    uint64_t k_log = (op->trans_a == CUBLAS_OP_N) ? la->cols : la->rows;
+    uint64_t b_k = (op->trans_b == CUBLAS_OP_N) ? lb->rows : lb->cols;
+    uint64_t b_n = (op->trans_b == CUBLAS_OP_N) ? lb->cols : lb->rows;
+    if (a_m != m_log || b_k != k_log || b_n != n_log)
+        return CUBLAS_STATUS_INVALID_VALUE;
+
+    cublasOperation_t opA_eff =
+        (la->order == CUBLASLT_ORDER_ROW) ? flip_op(op->trans_a) : op->trans_a;
+    cublasOperation_t opB_eff =
+        (lb->order == CUBLASLT_ORDER_ROW) ? flip_op(op->trans_b) : op->trans_b;
+    int64_t lda = la->ld, ldb = lb->ld, ldd = ld->ld;
+    uint64_t m_cm = m_log, n_cm = n_log;
+    if (ld->order == CUBLASLT_ORDER_ROW) {
+        int64_t tl = lda; lda = ldb; ldb = tl;
+        cublasOperation_t na = flip_op(opB_eff), nb = flip_op(opA_eff);
+        opA_eff = na;
+        opB_eff = nb;
+        uint64_t tm = m_cm; m_cm = n_cm; n_cm = tm;
+    }
+
+    if (la->type == CUDA_R_4F_E2M1 || la->type == CUDA_R_8F_E4M3 || la->type == CUDA_R_8I) {
+        uint64_t k_align = (la->type == CUDA_R_4F_E2M1) ? 128u : 64u;
+        if (opA_eff != CUBLAS_OP_T || opB_eff != CUBLAS_OP_N || m_cm == 0 || n_cm == 0 ||
+            k_log == 0 || (m_cm & 127u) != 0 || (n_cm & 127u) != 0 || (k_log % k_align) != 0 ||
+            lda != (int64_t)k_log || ldb != (int64_t)k_log || ldd != (int64_t)m_cm)
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
+
+    if (la->type == CUDA_R_4F_E2M1) {
+        if (op->a_scale_mode != op->b_scale_mode ||
+            (op->a_scale_mode != CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 &&
+             op->a_scale_mode != CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3))
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+    } else if (la->type == CUDA_R_8F_E4M3) {
+        if (op->a_scale_mode != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F ||
+            op->b_scale_mode != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F)
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+    } else if (op->a_scale_ptr || op->b_scale_ptr ||
+               op->a_scale_mode != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F ||
+               op->b_scale_mode != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F) {
+        return CUBLAS_STATUS_NOT_SUPPORTED;
+    }
     result->workspaceSize = 0;
     result->state = CUBLAS_STATUS_SUCCESS;
     result->wavesCount = 1.0f;
@@ -684,18 +805,64 @@ cublasStatus_t cublasLtMatmulAlgoConfigGetAttribute(const cublasLtMatmulAlgo_t *
     }
 }
 
-static cublasOperation_t flip_op(cublasOperation_t op) {
-    return op == CUBLAS_OP_N ? CUBLAS_OP_T : CUBLAS_OP_N;
+static float lt_half_to_float(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15) & 1u, exp = (h >> 10) & 0x1fu, man = h & 0x3ffu, f;
+    if (exp == 0) {
+        if (man == 0) {
+            f = sign << 31;
+        } else {
+            int e = -1;
+            do {
+                e++;
+                man <<= 1;
+            } while (!(man & 0x400u));
+            man &= 0x3ffu;
+            f = (sign << 31) | ((uint32_t)(127 - 15 + 1 - e) << 23) | (man << 13);
+        }
+    } else if (exp == 0x1f) {
+        f = (sign << 31) | (0xffu << 23) | (man << 13);
+    } else {
+        f = (sign << 31) | ((exp - 15 + 127) << 23) | (man << 13);
+    }
+    float out;
+    memcpy(&out, &f, 4);
+    return out;
+}
+
+static float scalar_to_float(const void *p, cudaDataType_t scale_type) {
+    if (!p)
+        return 0.0f;
+    if (scale_type == CUDA_R_16F)
+        return lt_half_to_float(*(const uint16_t *)p);
+    if (scale_type == CUDA_R_16BF) {
+        uint32_t u = (uint32_t)(*(const uint16_t *)p) << 16;
+        float out;
+        memcpy(&out, &u, 4);
+        return out;
+    }
+    if (scale_type == CUDA_R_32I)
+        return (float)(*(const int32_t *)p);
+    if (scale_type == CUDA_R_64F)
+        return (float)(*(const double *)p);
+    return *(const float *)p;
 }
 
 static int scalar_is_zero(const void *p, cudaDataType_t scale_type) {
-    if (!p)
-        return 1;
-    if (scale_type == CUDA_R_16F)
-        return (*(const uint16_t *)p & 0x7fffu) == 0;
-    if (scale_type == CUDA_R_32I)
-        return *(const int32_t *)p == 0;
-    return *(const float *)p == 0.0f;
+    return scalar_to_float(p, scale_type) == 0.0f;
+}
+
+static cublasStatus_t read_scale_word32(const void *ptr, uint32_t *out, cudaStream_t stream) {
+    struct cudaPointerAttributes attr;
+    if (cudaPointerGetAttributes(&attr, ptr) == cudaSuccess &&
+        attr.type == cudaMemoryTypeDevice) {
+        if (cudaMemcpyAsync(out, ptr, sizeof(*out), cudaMemcpyDeviceToHost, stream) !=
+                cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess)
+            return CUBLAS_STATUS_EXECUTION_FAILED;
+        return CUBLAS_STATUS_SUCCESS;
+    }
+    memcpy(out, ptr, sizeof(*out));
+    return CUBLAS_STATUS_SUCCESS;
 }
 
 cublasStatus_t cublasLtMatmul(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t computeDesc,
@@ -732,7 +899,14 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t
     /* Logical dimensions of D = opA(A) * opB(B): M x N with inner K */
     uint64_t m_log = ld->rows;
     uint64_t n_log = ld->cols;
+    uint64_t a_m = (op->trans_a == CUBLAS_OP_N) ? la->rows : la->cols;
     uint64_t k_log = (op->trans_a == CUBLAS_OP_N) ? la->cols : la->rows;
+    uint64_t b_k = (op->trans_b == CUBLAS_OP_N) ? lb->rows : lb->cols;
+    uint64_t b_n = (op->trans_b == CUBLAS_OP_N) ? lb->cols : lb->rows;
+    if (a_m != m_log || b_k != k_log || b_n != n_log)
+        return CUBLAS_STATUS_INVALID_VALUE;
+    if (op->c_scale_ptr || op->d_scale_ptr || op->d_out_scale_ptr)
+        return CUBLAS_STATUS_INVALID_VALUE;
     int batch = ld->batch_count > 0 ? ld->batch_count : 1;
 
     /* Convert any ROW-major operands to column-major equivalents:
@@ -742,6 +916,8 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t
     cublasOperation_t opB_eff = (lb->order == CUBLASLT_ORDER_ROW) ? flip_op(op->trans_b) : op->trans_b;
 
     const void *matA = A, *matB = B;
+    const void *scaleA = op->a_scale_ptr, *scaleB = op->b_scale_ptr;
+    int32_t scaleModeA = op->a_scale_mode, scaleModeB = op->b_scale_mode;
     cudaDataType_t typeA = la->type, typeB = lb->type;
     int lda = (int)la->ld, ldb = (int)lb->ld, ldd = (int)ld->ld;
     long long sA = la->strided_batch_offset, sB = lb->strided_batch_offset;
@@ -751,6 +927,8 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t
     if (ld->order == CUBLASLT_ORDER_ROW) {
         /* Compute D_cm(n, m) = opB_eff^T(B) * opA_eff^T(A) */
         const void *tmpP = matA; matA = matB; matB = tmpP;
+        const void *tmpSP = scaleA; scaleA = scaleB; scaleB = tmpSP;
+        int32_t tmpSM = scaleModeA; scaleModeA = scaleModeB; scaleModeB = tmpSM;
         cudaDataType_t tmpT = typeA; typeA = typeB; typeB = tmpT;
         int tmpL = lda; lda = ldb; ldb = tmpL;
         long long tmpS = sA; sA = sB; sB = tmpS;
@@ -760,6 +938,91 @@ cublasStatus_t cublasLtMatmul(cublasLtHandle_t lightHandle, cublasLtMatmulDesc_t
         opB_eff = newB;
         int tmpM = m; m = n; n = tmpM;
     }
+
+    float alpha_f = scalar_to_float(alpha, op->scale_type);
+    float beta_f = scalar_to_float(beta, op->scale_type);
+
+    /* Direct sm_120 5th-Gen Blackwell OMMA.SF MXFP4 / NVFP4 block-scaled dispatch */
+    if (typeA == CUDA_R_4F_E2M1 || typeB == CUDA_R_4F_E2M1) {
+        if (typeA != CUDA_R_4F_E2M1 || typeB != CUDA_R_4F_E2M1 || ld->type != CUDA_R_32F ||
+            (op->compute_type != CUBLAS_COMPUTE_32F &&
+             op->compute_type != CUBLAS_COMPUTE_32F_PEDANTIC))
+            return CUBLAS_STATUS_INVALID_VALUE;
+        if (scaleModeA != scaleModeB ||
+            (scaleModeA != CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0 &&
+             scaleModeA != CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3))
+            return CUBLAS_STATUS_INVALID_VALUE;
+        if (opA_eff != CUBLAS_OP_T || opB_eff != CUBLAS_OP_N || beta_f != 0.0f)
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (m <= 0 || n <= 0 || k <= 0 || (m & 127) != 0 || (n & 127) != 0 || (k & 127) != 0 ||
+            lda != k || ldb != k || ldd != m)
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+        if (batch > 1 && ((sA & 31LL) != 0 || (sB & 31LL) != 0 || (sD & 3LL) != 0))
+            return CUBLAS_STATUS_NOT_SUPPORTED;
+
+        int nvfp4 = (scaleModeA == CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3) ? 1 : 0;
+        uint32_t sf_a = nvfp4 ? 0x38383838u : 0x7F7F7F7Fu;
+        uint32_t sf_b = sf_a;
+        if (scaleA) {
+            cublasStatus_t sr = read_scale_word32(scaleA, &sf_a, stream);
+            if (sr != CUBLAS_STATUS_SUCCESS)
+                return sr;
+        }
+        if (scaleB) {
+            cublasStatus_t sr = read_scale_word32(scaleB, &sf_b, stream);
+            if (sr != CUBLAS_STATUS_SUCCESS)
+                return sr;
+        }
+
+        for (int b0 = 0; b0 < batch; b0++) {
+            const void *a_b0 = (const char *)matA + ((long long)b0 * sA) / 2;
+            const void *b_b0 = (const char *)matB + ((long long)b0 * sB) / 2;
+            float *d_b0 = (float *)D + (long long)b0 * sD;
+            /* Column-major TN D_cm[m, n] = A_cm[k, m]^T @ B_cm[k, n] maps directly to
+             * row-major NT D_rm[n, m] = B_rm[n, k] @ A_rm[m, k]^T. */
+            cublasStatus_t st = nvgpu_cublas_fp4_gemm_nt(
+                stream, nvfp4, (uint32_t)n, (uint32_t)m, (uint32_t)k, b_b0, a_b0, d_b0, sf_b, sf_a);
+            if (st != CUBLAS_STATUS_SUCCESS)
+                return st;
+            if (alpha_f != 1.0f) {
+                st = nvgpu_cublas_scale_inplace(stream, d_b0, CUDA_R_32F, m, n, ldd, alpha_f);
+                if (st != CUBLAS_STATUS_SUCCESS)
+                    return st;
+            }
+        }
+        return CUBLAS_STATUS_SUCCESS;
+    }
+
+    /* Direct sm_120 Tensor Core FP8 E4M3 dispatch with per-tensor SCALAR_32F scales */
+    if (typeA == CUDA_R_8F_E4M3 || typeB == CUDA_R_8F_E4M3) {
+        if (typeA != CUDA_R_8F_E4M3 || typeB != CUDA_R_8F_E4M3)
+            return CUBLAS_STATUS_INVALID_VALUE;
+        if (scaleModeA != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F ||
+            scaleModeB != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F)
+            return CUBLAS_STATUS_INVALID_VALUE;
+        float sa = 1.0f, sb = 1.0f;
+        if (scaleA) {
+            uint32_t bits = 0;
+            cublasStatus_t sr = read_scale_word32(scaleA, &bits, stream);
+            if (sr != CUBLAS_STATUS_SUCCESS)
+                return sr;
+            memcpy(&sa, &bits, sizeof(sa));
+        }
+        if (scaleB) {
+            uint32_t bits = 0;
+            cublasStatus_t sr = read_scale_word32(scaleB, &bits, stream);
+            if (sr != CUBLAS_STATUS_SUCCESS)
+                return sr;
+            memcpy(&sb, &bits, sizeof(sb));
+        }
+        return nvgpu_tc_try_gemm((tinynv_stream_t)stream, opA_eff, opB_eff, m, n, k,
+                                 alpha_f * sa * sb, matA, typeA, lda, sA, matB, typeB, ldb, sB,
+                                 beta_f, D, ld->type, ldd, sD, batch, op->compute_type);
+    }
+
+    if (scaleA || scaleB || scaleModeA != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F ||
+        scaleModeB != CUBLASLT_MATMUL_MATRIX_SCALE_SCALAR_32F)
+        return CUBLAS_STATUS_INVALID_VALUE;
 
     /* Handle out-of-place C -> D when beta != 0 */
     if (C && C != D && !scalar_is_zero(beta, op->scale_type)) {

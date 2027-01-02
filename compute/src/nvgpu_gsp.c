@@ -1412,8 +1412,11 @@ static void free_all_dma(NVGPUGsp *gsp) {
 }
 
 int nvgpu_gsp_boot(NVGPUGsp *gsp, NVGPUClient *client, const char *fw_dir) {
-    if (!gsp || !client || client->info.vendor_id != 0x10de || client->info.device_id != 0x2f04) {
-        fprintf(stderr, "[gsp] Unsupported device, expected GB205 10de:2f04\n");
+    if (!gsp || !client || client->info.vendor_id != 0x10de ||
+        !nvgpu_is_blackwell_gb20x_device(client->info.device_id)) {
+        fprintf(stderr, "[gsp] Unsupported device %04x:%04x (expected Blackwell GB20x)\n",
+                client ? client->info.vendor_id : 0U,
+                client ? client->info.device_id : 0U);
         return -1;
     }
     memset(gsp, 0, sizeof(*gsp));

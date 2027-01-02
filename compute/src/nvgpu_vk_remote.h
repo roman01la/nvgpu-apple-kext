@@ -109,5 +109,6 @@ int  nvgpu_vk_remote_disp_scanout(NVGPUContext *ctx, uint32_t display_id,
                                   uint32_t stride_bytes);
 int  nvgpu_vk_remote_disp_set_vrr(NVGPUContext *ctx, const NVGPUDisplayVrrConfig *cfg);
 int  nvgpu_vk_remote_disp_set_hdr10_metadata(NVGPUContext *ctx, const NVGPUDisplayHdr10Metadata *meta);
+int  nvgpu_vk_remote_disp_set_cursor(NVGPUContext *ctx, const NVGPUDisplayCursorParams *cursor);
 
 #endif /* NVGPU_VK_REMOTE_H */

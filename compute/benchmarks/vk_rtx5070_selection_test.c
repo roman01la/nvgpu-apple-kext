@@ -22,7 +22,11 @@ int main(void) {
     p.apiVersion = VK_API_VERSION_1_3;
     if (rtx_matches(&p, VK_DRIVER_ID_MESA_NVK)) return 6;
     p.apiVersion = VK_API_VERSION_1_4;
-    p.deviceID++;
+    p.deviceID = 0x2d83; /* RTX 5050 (GB207) */
+    if (!rtx_matches(&p, VK_DRIVER_ID_MESA_NVK)) return 7;
+    p.deviceID = 0x2bb1; /* RTX PRO 6000 Blackwell (GB202) */
+    if (!rtx_matches(&p, VK_DRIVER_ID_MESA_NVK)) return 7;
+    p.deviceID = 0x2f05; /* Unmatched ID */
     if (rtx_matches(&p, VK_DRIVER_ID_MESA_NVK)) return 7;
     uint8_t frame[IDR_BYTES];
     for (unsigned i = 0; i < IDR_LUMA; i++) frame[i] = 81;

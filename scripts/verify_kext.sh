@@ -5,7 +5,8 @@ KEXT="${1:-build/NVGPUDirect.kext}"
 binary="$KEXT/Contents/MacOS/NVGPUDirect"
 plist="$KEXT/Contents/Info.plist"
 plutil -lint "$plist"
-test "$(plutil -extract IOKitPersonalities.NVGPUDirect_RTX5070.IOPCIPrimaryMatch raw "$plist")" = 0x2f0410de
+EXPECTED_MATCH='0x2b8510de 0x2b8710de 0x2bb110de 0x2bb410de 0x2bb310de 0x2c0210de 0x2c0510de 0x2c3110de 0x2c3410de 0x2f0410de 0x2d0410de 0x2d0510de 0x2d3010de 0x2d8310de'
+test "$(plutil -extract IOKitPersonalities.NVGPUDirect_RTX5070.IOPCIPrimaryMatch raw "$plist")" = "$EXPECTED_MATCH"
 file "$binary" | grep 'kext bundle'
 lipo "$binary" -verify_arch arm64e
 symbols=$(nm "$binary")

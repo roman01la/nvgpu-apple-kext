@@ -39,11 +39,23 @@
 #define NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET              0x00730288U
 #define NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET_CTRL         0x00730289U
 #define NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO                0x0073028BU
+#define NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE            0x00730273U
+#define NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM  0x00730275U
+#define NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_SINK_CAPS         0x00730293U
+#define NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS              0x00731144U
+#define NV0073_CTRL_CMD_DFP_SET_AUDIO_ENABLE                0x00731150U
 #define NV0073_CTRL_CMD_DFP_ASSIGN_SOR                      0x00731152U
+#define NV0073_CTRL_CMD_DP_AUXCH_CTRL                       0x00731341U
+#define NV0073_CTRL_CMD_DP_CTRL                             0x00731343U
+#define NV0073_CTRL_CMD_DP_SET_AUDIO_MUTESTREAM             0x00731359U
+#define NV0073_CTRL_CMD_DP_CONFIGURE_STREAM                 0x00731362U
+#define NV0073_CTRL_CMD_DP_SET_MANUAL_DISPLAYPORT           0x00731365U
+#define NV0073_CTRL_CMD_DP_GET_CAPS                         0x00731369U
 #define NV0073_CTRL_CMD_DP_ENABLE_VRR                       0x0073137DU
 #define NV0073_CTRL_CMD_DP_SET_MSA_PROPERTIES_V2            0x00731381U
 
-/* Internal GSP-RM display pushbuffer registration command */
+/* Internal GSP-RM display memory & pushbuffer registration commands */
+#define NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM     0x20800A49U
 #define NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER 0x20800A58U
 
 #define NV0073_CTRL_SET_OD_MAX_PACKET_SIZE                  36U
@@ -61,6 +73,9 @@
 #define NVGPU_DISP_PB_USABLE_DWORDS       (NVGPU_DISP_PB_DWORDS - 1U)
 #define NVGPU_DISP_BAR0_CORE_BASE         0x00680000U
 #define NVGPU_DISP_BAR0_WIN_BASE(w)       (0x00690000U + (uint32_t)(w) * 0x1000U)
+#define NVGPU_DISP_BAR0_CURSOR_BASE(h)    (0x006D8000U + (uint32_t)(h) * 0x1000U)
+#define NVGPU_DISP_BAR0_INFOFRAME(h)      (0x006F0000U + (uint32_t)(h) * 0x0400U)
+#define NVGPU_DISP_INST_MEM_BYTES         0x00010000U
 
 /* Shared 16 KB notifier / 64-bit release semaphore layout */
 #define NVGPU_DISP_CORE_NOTIF_OFF         0x0000U
@@ -113,6 +128,8 @@
 #define NVCA7D_HEAD_SET_RASTER_BLANK_START(h)           (0x2070U + (uint32_t)(h) * 0x0800U)
 #define NVCA7D_HEAD_SET_OVERSCAN_COLOR(h)               (0x2078U + (uint32_t)(h) * 0x0800U)
 #define NVCA7D_HEAD_SET_HDMI_CTRL(h)                    (0x2080U + (uint32_t)(h) * 0x0800U)
+#define NVCA7D_HEAD_SET_CONTROL_CURSOR(h)               (0x209CU + (uint32_t)(h) * 0x0800U)
+#define NVCA7D_HEAD_SET_PRESENT_CONTROL_CURSOR(h)       (0x20A0U + (uint32_t)(h) * 0x0800U)
 #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI(h)     (0x20C0U + (uint32_t)(h) * 0x0800U)
 #define NVCA7D_HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI_MAX(h) (0x20C4U + (uint32_t)(h) * 0x0800U)
 #define NVCA7D_HEAD_SET_SURFACE_ADDRESS_HI_OLUT(h)      (0x2158U + (uint32_t)(h) * 0x0800U)
@@ -405,11 +422,163 @@ typedef struct Nv0073SetOdPacketCtrlParams {
     uint32_t transmitControl;
 } Nv0073SetOdPacketCtrlParams;
 
+typedef struct Nv2080InternalDispWriteInstMemParams {
+    uint64_t instMemPhysAddr;
+    uint64_t instMemSize;
+    uint32_t instMemAddrSpace;    /* 2 = ADDR_FBMEM */
+    uint32_t instMemCpuCacheAttr; /* 2 = WC */
+} Nv2080InternalDispWriteInstMemParams;
+_Static_assert(sizeof(Nv2080InternalDispWriteInstMemParams) == 24U, "0x20800A49 ABI");
+
+typedef struct Nv50VaioChannelPioAllocParams {
+    uint32_t channelInstance;
+    uint32_t hObjectNotify;
+    uint64_t pControl;
+} Nv50VaioChannelPioAllocParams;
+_Static_assert(sizeof(Nv50VaioChannelPioAllocParams) == 16U, "NVCA7A PIO alloc ABI");
+
+typedef struct Nv0073SetHdmiEnableParams {
+    uint8_t  subDeviceInstance;
+    uint8_t  pad0[3];
+    uint32_t displayId;
+    uint8_t  enable;
+    uint8_t  pad1[3];
+} Nv0073SetHdmiEnableParams;
+_Static_assert(sizeof(Nv0073SetHdmiEnableParams) == 12U, "0x00730273 ABI");
+
+typedef struct Nv0073HdmiAudioMuteParams {
+    uint8_t  subDeviceInstance;
+    uint8_t  pad0[3];
+    uint32_t displayId;
+    uint8_t  mute;
+    uint8_t  pad1[3];
+} Nv0073HdmiAudioMuteParams;
+_Static_assert(sizeof(Nv0073HdmiAudioMuteParams) == 12U, "0x00730275 ABI");
+
+typedef struct Nv0073SetHdmiSinkCapsParams {
+    uint32_t subDeviceInstance;
+    uint32_t displayId;
+    uint32_t caps;
+} Nv0073SetHdmiSinkCapsParams;
+
+typedef struct Nv0073SetEldAudioCapsParams {
+    uint32_t subDeviceInstance;
+    uint32_t displayId;
+    uint32_t numELDSize;
+    uint8_t  bufferELD[96];
+    uint32_t maxFreqSupported;
+    uint32_t ctrl;
+    uint32_t deviceEntry;
+} Nv0073SetEldAudioCapsParams;
+_Static_assert(sizeof(Nv0073SetEldAudioCapsParams) == 120U, "0x00731144 ABI");
+
+typedef struct Nv0073DfpSetAudioEnableParams {
+    uint32_t subDeviceInstance;
+    uint32_t displayId;
+    uint8_t  enable;
+    uint8_t  pad[3];
+} Nv0073DfpSetAudioEnableParams;
+_Static_assert(sizeof(Nv0073DfpSetAudioEnableParams) == 12U, "0x00731150 ABI");
+
+typedef struct Nv0073DpAuxChCtrlParams {
+    uint32_t subDeviceInstance;
+    uint32_t displayId;
+    uint8_t  bAddrOnly;
+    uint8_t  pad[3];
+    uint32_t cmd;
+    uint32_t addr;
+    uint8_t  data[16];
+    uint32_t size;
+    uint32_t replyType;
+    uint32_t retryTimeMs;
+} Nv0073DpAuxChCtrlParams;
+_Static_assert(sizeof(Nv0073DpAuxChCtrlParams) == 48U, "0x00731341 ABI");
+
+typedef struct Nv0073DpCtrlParams {
+    uint32_t subDeviceInstance;
+    uint32_t displayId;
+    uint32_t cmd;
+    uint32_t data;
+    uint32_t err;
+    uint32_t retryTimeMs;
+    uint32_t eightLaneDpcdBaseAddr;
+} Nv0073DpCtrlParams;
+
+typedef struct Nv0073DpSetAudioMuteParams {
+    uint32_t subDeviceInstance;
+    uint32_t displayId;
+    uint32_t mute;
+} Nv0073DpSetAudioMuteParams;
+
+typedef struct Nv0073DpSetManualParams {
+    uint32_t subDeviceInstance;
+} Nv0073DpSetManualParams;
+
+typedef struct Nv0073DpGetCapsParams {
+    uint32_t subDeviceInstance;
+    uint32_t sorIndex;
+    uint32_t maxLinkRate;
+    uint32_t dpVersionsSupported;
+    uint32_t UHBRSupported;
+    uint32_t minPClkForCompressed;
+    uint8_t  bIsMultistreamSupported;
+    uint8_t  bIsSCEnabled;
+    uint8_t  bHasIncreasedWatermarkLimits;
+    uint8_t  bIsPC2Disabled;
+    uint8_t  isSingleHeadMSTSupported;
+    uint8_t  bFECSupported;
+    uint8_t  bIsTrainPhyRepeater;
+    uint8_t  bOverrideLinkBw;
+    uint8_t  bUseRgFlushSequence;
+    uint8_t  bSupportDPDownSpread;
+    uint8_t  pad0[2];
+    uint8_t  bDPDSC;
+    uint8_t  pad1[3];
+    uint32_t dscCaps[6];
+} Nv0073DpGetCapsParams;
+_Static_assert(sizeof(Nv0073DpGetCapsParams) == 64U, "0x00731369 ABI");
+
+typedef struct Nv0073DpConfigureStreamParams {
+    uint32_t subDeviceInstance;
+    uint32_t head;
+    uint32_t sorIndex;
+    uint32_t dpLink;
+    uint8_t  bEnableOverride;
+    uint8_t  bMST;
+    uint8_t  pad0[2];
+    uint32_t singleHeadMultistreamMode;
+    uint32_t hBlankSym;
+    uint32_t vBlankSym;
+    uint32_t colorFormat;
+    uint8_t  bEnableTwoHeadOneOr;
+    uint8_t  pad1[3];
+    struct {
+        uint32_t slotStart;
+        uint32_t slotEnd;
+        uint32_t PBN;
+        uint32_t Timeslice;
+        uint32_t sendACT;
+        uint32_t singleHeadMSTPipeline;
+        uint32_t bEnableAudioOverRightPanel;
+    } mst;
+    uint8_t  bEnhancedFraming;
+    uint8_t  pad2[3];
+    uint32_t tuSize;
+    uint32_t waterMark;
+    uint32_t bEnableAudioOverRightPanel;
+} Nv0073DpConfigureStreamParams;
+_Static_assert(sizeof(Nv0073DpConfigureStreamParams) == 84U, "0x00731362 ABI");
+
 typedef struct NVGPUDispHeadState {
     bool             active;
     bool             first_flip_done;
     bool             vrr_enabled;
     bool             hdmi_vtem_active;
+    bool             dp_link_active;
+    bool             audio_active;
+    bool             audio_on_dp;
+    uint8_t          dp_link_rate;
+    uint8_t          dp_link_lanes;
     uint32_t         display_id;
     uint32_t         mode_index;
     uint32_t         or_index;
@@ -417,6 +586,8 @@ typedef struct NVGPUDispHeadState {
     uint32_t         vfp;
     uint32_t         vrr_min_hz;
     uint32_t         h_win_chan;
+    uint32_t         h_cursor_chan;
+    uint64_t         cursor_vram_pa;
     NVGPUDMABuffer   win_pb;
     uint32_t         win_put_dw;
     uint64_t         submitted_flip_seq;
@@ -429,6 +600,9 @@ struct NVGPUDisplay {
     uint32_t            h_disp;
     uint32_t            h_core_chan;
     uint32_t            h_win_chan; /* alias of heads[0].h_win_chan for compat */
+    uint64_t            inst_vram_pa;
+    bool                more_watermark;
+    bool                uefi_sors_cleared;
     NVGPUDMABuffer      core_pb;
     uint32_t            core_put_dw;
     NVGPUDMABuffer      notif_dma;
@@ -632,6 +806,17 @@ static void parse_edid_preferred_timing(NVGPUDisplayOutput *out) {
     out->hdr10_supported = false;
     out->hdr_max_lum_nits = 0;
     out->hdr_min_lum_nits = 0;
+    out->is_hdmi_sink = false;
+    out->audio_supported = false;
+    out->audio_pcm_rates = 0;
+    out->audio_pcm_bits = 0;
+    out->audio_speakers = 0;
+    out->edid_mfg_id = 0;
+    out->edid_product_id = 0;
+    out->edid_serial = 0;
+    out->width_mm = 0;
+    out->height_mm = 0;
+    memset(out->monitor_name, 0, sizeof(out->monitor_name));
     out->num_modes = 0;
 
     out->edid_valid = out->edid_size >= 128 &&
@@ -639,7 +824,14 @@ static void parse_edid_preferred_timing(NVGPUDisplayOutput *out) {
                       edid_block_valid(out->edid);
     if (!out->edid_valid) return;
 
-    const bool is_dp = (out->connector_type == 0x45U || out->connector_type == 0x46U);
+    out->edid_mfg_id     = (uint16_t)(((uint16_t)out->edid[8] << 8) | out->edid[9]);
+    out->edid_product_id = (uint16_t)((uint16_t)out->edid[10] | ((uint16_t)out->edid[11] << 8));
+    out->edid_serial     = (uint32_t)out->edid[12] | ((uint32_t)out->edid[13] << 8) |
+                           ((uint32_t)out->edid[14] << 16) | ((uint32_t)out->edid[15] << 24);
+    out->width_mm        = (uint16_t)out->edid[21] * 10U;
+    out->height_mm       = (uint16_t)out->edid[22] * 10U;
+
+    const bool is_dp = (out->connector_type == 0x45U || out->connector_type == 0x46U || out->connector_type == 0x48U);
     const bool continuous_freq = (out->edid[24] & 0x01U) != 0;
 
     /* Base block 18-byte descriptors at 54, 72, 90, 108 */
@@ -659,15 +851,30 @@ static void parse_edid_preferred_timing(NVGPUDisplayOutput *out) {
                     out->vrr_max_hz = v_max;
                 }
             }
+        } else if (dtd[0] == 0 && dtd[1] == 0 && dtd[2] == 0 && dtd[3] == 0xFCU) {
+            /* Monitor Product Name (up to 13 ASCII characters, padded with 0x0A/0x20) */
+            size_t n = 0;
+            for (size_t k = 5; k < 18 && n + 1 < sizeof(out->monitor_name); k++) {
+                uint8_t ch = dtd[k];
+                if (ch == 0x0AU || ch == 0x00U) break;
+                if (ch >= 0x20U && ch <= 0x7EU) out->monitor_name[n++] = (char)ch;
+            }
+            while (n > 0 && out->monitor_name[n - 1] == ' ') out->monitor_name[--n] = '\0';
         } else {
             edid_append_dtd_mode(out, dtd);
         }
     }
 
-    /* CTA-861 extension blocks: HDR10 Static Metadata, HDMI Forum VSDB VRR, extra DTDs */
+    /* CTA-861 extension blocks: Audio SADs, HDMI VSDB, HDR10 Static Metadata, HDMI Forum VRR, extra DTDs */
     for (uint32_t i = 1; i <= out->edid[126] && (i + 1) * 128 <= out->edid_size; i++) {
         const uint8_t *ext = out->edid + i * 128;
         if (ext[0] != 0x02 || !edid_block_valid(ext)) continue;
+        if (ext[3] & 0x40U) {
+            /* Basic Audio support implies 2ch LPCM 32/44.1/48 kHz 16-bit */
+            out->audio_supported = true;
+            out->audio_pcm_rates |= 0x07U;
+            out->audio_pcm_bits  |= 0x01U;
+        }
         uint32_t dtd_off = ext[2];
         if (dtd_off > 4 && dtd_off <= 127) {
             uint32_t pos = 4;
@@ -677,7 +884,24 @@ static void parse_edid_preferred_timing(NVGPUDisplayOutput *out) {
                 uint8_t len = hdr & 0x1FU;
                 if (pos + 1 + len > dtd_off) break;
                 const uint8_t *db = ext + pos + 1;
-                if (tag == 7 && len >= 3 && db[0] == 0x06U) {
+                if (tag == 1) {
+                    /* Audio Data Block: 3-byte Short Audio Descriptors */
+                    for (uint8_t a = 0; a + 3 <= len; a += 3) {
+                        uint8_t fmt_code = (db[a] >> 3) & 0x0FU;
+                        if (fmt_code == 1U) { /* Linear PCM */
+                            out->audio_supported = true;
+                            out->audio_pcm_rates |= (uint8_t)(db[a + 1] & 0x7FU);
+                            out->audio_pcm_bits  |= (uint8_t)(db[a + 2] & 0x07U);
+                        }
+                    }
+                } else if (tag == 4 && len >= 1) {
+                    /* Speaker Allocation Data Block */
+                    out->audio_speakers = db[0];
+                } else if (tag == 3 && len >= 3 &&
+                           db[0] == 0x03U && db[1] == 0x0CU && db[2] == 0x00U) {
+                    /* HDMI Licensing LLC VSDB (OUI 00-0C-03) */
+                    out->is_hdmi_sink = true;
+                } else if (tag == 7 && len >= 3 && db[0] == 0x06U) {
                     /* HDR Static Metadata Data Block: byte 1 = supported EOTF mask (bit 2 = ST2084 PQ) */
                     if ((db[1] & (1U << 2)) && (db[2] & 1U)) {
                         out->hdr10_supported = true;
@@ -959,6 +1183,10 @@ static int disp_core_wait_and_disarm(NVGPUDisplay *disp, uint64_t timeout_ns) {
     uint64_t deadline = disp_now_ns() + timeout_ns;
     int rc = -ETIMEDOUT;
     while (disp_now_ns() < deadline) {
+#ifndef NVGPU_DISP_MOCK
+        NVGPUGsp *gsp = disp->ctx ? nvgpu_ctx_get_gsp(disp->ctx) : NULL;
+        if (gsp) nvgpu_gsp_drain_events(gsp);
+#endif
         uint32_t w0 = __atomic_load_n((uint32_t *)notif, __ATOMIC_ACQUIRE);
         if (((w0 >> NV_DISP_NOTIFIER_STATUS_SHIFT) & 0x3U) == NV_DISP_NOTIFIER_STATUS_FINISHED) {
             rc = 0;
@@ -990,6 +1218,492 @@ static void disp_emit_core_notify_update(NVGPUDisplay *disp, DispPbBatch *b) {
     disp_pb_mthd(b, NVCA7D_SET_WINDOW_INTERLOCK_FLAGS, 0U);
     disp_pb_mthd(b, NVCA7D_UPDATE, 1U); /* RELEASE_ELV_TRUE */
 }
+
+#ifndef NVGPU_DISP_MOCK
+/* =========================================================================
+ * Hardware DisplayPort AUX / Link Training, HDMI Enable, SOR Audio ELD & Cursor
+ * ========================================================================= */
+static const uint8_t k_dp_rates[] = { 0x06U, 0x0AU, 0x14U, 0x1EU }; /* 1.62, 2.7, 5.4, 8.1 Gbps */
+
+static bool disp_is_dp_output(const NVGPUDisplayOutput *out) {
+    return out->or_protocol == 8U || out->or_protocol == 9U ||
+           out->connector_type == 0x45U || out->connector_type == 0x46U || out->connector_type == 0x48U;
+}
+
+static uint64_t disp_dp_capacity_hz(uint8_t rate_270m, uint8_t lanes) {
+    return (uint64_t)rate_270m * 27000000ULL * (uint64_t)lanes * 8ULL / 24ULL * 994ULL / 1000ULL;
+}
+
+static bool disp_dp_aux_once(NVGPUDisplay *disp, uint32_t display_id, uint8_t cmd,
+                             uint32_t addr, uint8_t *data, uint32_t len,
+                             uint8_t *out_reply, uint32_t *out_bytes) {
+    NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm || len > 16U) return false;
+    Nv0073DpAuxChCtrlParams a;
+    memset(&a, 0, sizeof(a));
+    a.displayId  = display_id;
+    a.bAddrOnly  = (len == 0) ? 1U : 0U;
+    a.cmd        = (uint32_t)(cmd >> 4);
+    a.addr       = addr;
+    a.size       = (len > 0) ? (len - 1U) : 0U;
+    bool is_read = (cmd & 0x10U) != 0;
+    if (len > 0 && !is_read && data) memcpy(a.data, data, len);
+    uint32_t st = 0;
+    if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_AUXCH_CTRL,
+                      &a, sizeof(a), &st) != 0 || st != 0) {
+        if (a.retryTimeMs) disp_sleep_us((a.retryTimeMs < 100U ? a.retryTimeMs : 100U) * 1000U);
+        return false;
+    }
+    if (a.replyType == 3U /* AUX_TIMEOUT */ || a.replyType > 15U) return false;
+    uint32_t cnt = (a.size < len) ? a.size : len;
+    if (is_read && a.replyType == 0U && data && cnt > 0) memcpy(data, a.data, cnt);
+    if (out_reply) *out_reply = (uint8_t)a.replyType;
+    if (out_bytes) *out_bytes = cnt;
+    return true;
+}
+
+static bool disp_dp_aux_req(NVGPUDisplay *disp, uint32_t display_id, uint8_t cmd,
+                            uint32_t addr, uint8_t *data, uint32_t len) {
+    bool is_read = (cmd & 0x10U) != 0;
+    for (unsigned lost = 0, defer = 0; lost < 8U && defer < 80U; ) {
+        uint8_t rep = 0;
+        uint32_t got = 0;
+        if (!disp_dp_aux_once(disp, display_id, cmd, addr, data, len, &rep, &got)) {
+            ++lost;
+            disp_sleep_us(1000);
+        } else if (rep & 0xAU) {
+            ++defer;
+            disp_sleep_us(500);
+        } else if (rep != 0U) {
+            return false;
+        } else if (!is_read || got == len) {
+            return true;
+        } else if (got == 0U) {
+            ++defer;
+            disp_sleep_us(500);
+        } else {
+            data += got;
+            if (cmd >= 0x80U) addr += got;
+            len -= got;
+        }
+    }
+    return false;
+}
+
+static bool disp_dp_read(NVGPUDisplay *disp, uint32_t display_id, uint32_t addr,
+                         uint8_t *out_buf, uint32_t bytes) {
+    while (bytes > 0) {
+        uint32_t n = (bytes < 16U) ? bytes : 16U;
+        if (!disp_dp_aux_req(disp, display_id, 0x90U, addr, out_buf, n)) return false;
+        addr += n;
+        out_buf += n;
+        bytes -= n;
+    }
+    return true;
+}
+
+static bool disp_dp_write1(NVGPUDisplay *disp, uint32_t display_id, uint32_t addr, uint8_t val) {
+    return disp_dp_aux_req(disp, display_id, 0x80U, addr, &val, 1U);
+}
+
+static bool disp_dp_read_edid_block(NVGPUDisplay *disp, uint32_t display_id,
+                                    uint32_t block_idx, uint8_t *out_128) {
+    uint8_t off = (uint8_t)(block_idx * 128U);
+    bool ok = disp_dp_aux_req(disp, display_id, 0x00U | 0x40U, 0x50U, &off, 1U);
+    for (uint32_t at = 0; ok && at < 128U; at += 16U) {
+        uint8_t cmd = (at < 112U) ? (0x10U | 0x40U) : 0x10U;
+        ok = disp_dp_aux_req(disp, display_id, cmd, 0x50U, out_128 + at, 16U);
+    }
+    if (!ok) {
+        uint8_t dummy = 0;
+        (void)disp_dp_aux_once(disp, display_id, 0x00U, 0x50U, &dummy, 0U, NULL, NULL);
+    }
+    return ok;
+}
+
+static void disp_dp_probe_sink(NVGPUDisplay *disp, NVGPUDisplayOutput *out) {
+    /* Inspect LTTPR repeaters (0xF0000..0xF0007) */
+    uint8_t lttpr[8] = { 0 };
+    if (disp_dp_read(disp, out->display_id, 0xF0000U, lttpr, sizeof(lttpr)) &&
+        lttpr[0] >= 0x14U && lttpr[2] != 0U) {
+        for (uint32_t i = 0; i < 8U; i++) {
+            if (lttpr[2] == (uint8_t)(0x80U >> i)) out->dp_repeaters = (uint8_t)(i + 1U);
+        }
+        (void)disp_dp_write1(disp, out->display_id, 0xF0003U, 0x55U);
+        if (out->dp_repeaters && !disp_dp_write1(disp, out->display_id, 0xF0003U, 0xAAU)) {
+            out->dp_repeaters = 0;
+            (void)disp_dp_write1(disp, out->display_id, 0xF0003U, 0x55U);
+        }
+    }
+
+    uint8_t dpcd[16] = { 0 };
+    if (!disp_dp_read(disp, out->display_id, 0x000U, dpcd, sizeof(dpcd))) return;
+    if (dpcd[14] & 0x80U) (void)disp_dp_read(disp, out->display_id, 0x2200U, dpcd, sizeof(dpcd));
+
+    uint8_t max_rate = 0;
+    for (size_t i = 0; i < sizeof(k_dp_rates); i++) {
+        if (k_dp_rates[i] <= dpcd[1]) max_rate = k_dp_rates[i];
+    }
+    uint8_t lanes = dpcd[2] & 0x1FU;
+    if (out->dp_repeaters && (lttpr[4] & 0x1FU) && (lttpr[4] & 0x1FU) < lanes)
+        lanes = lttpr[4] & 0x1FU;
+    if (out->dp_repeaters && lttpr[1] > 0 && max_rate > lttpr[1]) {
+        uint8_t capped = k_dp_rates[0];
+        for (size_t i = 0; i < sizeof(k_dp_rates); i++) {
+            if (k_dp_rates[i] <= lttpr[1]) capped = k_dp_rates[i];
+        }
+        max_rate = capped;
+    }
+
+    out->dp_max_rate = max_rate ? max_rate : 0x14U;
+    out->dp_max_lanes = (lanes == 1U || lanes == 2U || lanes == 4U) ? lanes : 4U;
+    out->dp_enhanced_frame = (dpcd[2] & 0x80U) != 0;
+
+    /* Check downstream branch port presence */
+    if (dpcd[5] & 1U) {
+        uint8_t sink_cnt = 0;
+        if (disp_dp_read(disp, out->display_id, 0x200U, &sink_cnt, 1U) && (sink_cnt & 0x3FU) == 0U) {
+            out->connected = false;
+            return;
+        }
+    }
+
+    /* Fallback EDID read over I2C-over-AUX if GSP GET_EDID_V2 did not populate EDID */
+    if (!out->edid_valid) {
+        uint8_t blk[256];
+        memset(blk, 0, sizeof(blk));
+        if (disp_dp_read_edid_block(disp, out->display_id, 0U, blk)) {
+            uint32_t sz = 128U;
+            if (blk[126] > 0 && disp_dp_read_edid_block(disp, out->display_id, 1U, blk + 128U))
+                sz = 256U;
+            memcpy(out->edid, blk, sz);
+            out->edid_size = sz;
+            parse_edid_preferred_timing(out);
+        }
+    }
+}
+
+static bool disp_dp_train_target(NVGPUDisplay *disp, const NVGPUDisplayOutput *out,
+                                 uint32_t target, uint8_t rate, uint8_t lanes) {
+    NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm) return false;
+    for (int tries = 0; tries < 3; tries++) {
+        Nv0073DpCtrlParams t;
+        memset(&t, 0, sizeof(t));
+        t.displayId = out->display_id;
+        /* SET_LANE_COUNT (1) | SET_LINK_BW (2) | TRAIN_PHY_REPEATER (1<<13) | ENHANCED_FRAMING (1<<7) */
+        t.cmd  = 1U | 2U | (1U << 13) | (out->dp_enhanced_frame ? (1U << 7) : 0U);
+        t.data = (uint32_t)lanes | ((uint32_t)rate << 8) | (target << 19);
+        uint32_t st = 0;
+        if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_CTRL,
+                          &t, sizeof(t), &st) == 0 && st == 0) {
+            return t.err == 0U;
+        }
+        if (!t.retryTimeMs) return false;
+        disp_sleep_us((t.retryTimeMs < 1000U ? t.retryTimeMs : 1000U) * 1000U);
+    }
+    return false;
+}
+
+static void disp_dp_end_link(NVGPUDisplay *disp, NVGPUDispHeadState *hs) {
+    if (!hs->dp_link_active || !hs->display_id) return;
+    NVGPUDisplayOutput dummy;
+    memset(&dummy, 0, sizeof(dummy));
+    dummy.display_id = hs->display_id;
+    (void)disp_dp_train_target(disp, &dummy, 0U, hs->dp_link_rate ? hs->dp_link_rate : 0x06U, 0U);
+    hs->dp_link_active = false;
+    hs->dp_link_rate = 0;
+    hs->dp_link_lanes = 0;
+}
+
+static int disp_dp_start_link(NVGPUDisplay *disp, uint32_t head,
+                              const NVGPUDisplayOutput *out, const NVGPUDisplayMode *m) {
+    NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm) return -ENODEV;
+
+    uint8_t max_rate  = out->dp_max_rate  ? out->dp_max_rate  : 0x14U;
+    uint8_t max_lanes = out->dp_max_lanes ? out->dp_max_lanes : 4U;
+    uint8_t chosen_rate = 0, chosen_lanes = 0;
+
+    for (uint32_t attempt = 0; attempt < 4U && !chosen_lanes; attempt++) {
+        if (attempt > 0) {
+            (void)disp_dp_write1(disp, out->display_id, 0x600U, 2U); /* SET_POWER D3 */
+            disp_sleep_us(50000U + attempt * 50000U);
+        }
+        (void)disp_dp_write1(disp, out->display_id, 0x600U, 1U); /* SET_POWER D0 */
+        disp_sleep_us(1000U);
+
+        for (uint8_t lanes = max_lanes; lanes > 0 && !chosen_lanes; lanes /= 2U) {
+            for (size_t ri = sizeof(k_dp_rates); ri-- > 0 && !chosen_lanes; ) {
+                uint8_t rate = k_dp_rates[ri];
+                if (rate > max_rate || m->pixel_clock_hz > disp_dp_capacity_hz(rate, lanes))
+                    continue;
+                bool ok = true;
+                for (uint32_t tgt = (uint32_t)out->dp_repeaters + 1U; ok && tgt-- > 0; ) {
+                    ok = disp_dp_train_target(disp, out, tgt, rate, lanes);
+                }
+                if (ok) {
+                    chosen_rate = rate;
+                    chosen_lanes = lanes;
+                }
+            }
+        }
+    }
+    if (!chosen_lanes) {
+        fprintf(stderr, "[disp] DisplayPort link training failed on display 0x%x\n", out->display_id);
+        return -EIO;
+    }
+
+    /* Compute SST TU=64 watermark & hblank/vblank symbol counts (nouveau nv50_sor_dp_watermark_sst) */
+    const uint64_t k_one = 100000ULL, k_depth = 24ULL;
+    uint64_t pixels  = m->pixel_clock_hz;
+    uint64_t symbols = (uint64_t)chosen_rate * 27000000ULL;
+    uint64_t lanes   = chosen_lanes;
+    uint64_t full    = pixels * k_depth * k_one / (8ULL * symbols * lanes);
+    uint64_t unit    = full * 64ULL * (k_one - full) / k_one;
+    uint64_t wm      = (disp->more_watermark ? 8ULL : 2ULL) +
+                       (2ULL * (k_depth * k_one / (8ULL * lanes)) + unit) / k_one;
+    uint32_t min_wm  = disp->more_watermark ? 22U : 20U;
+    if (wm < min_wm) wm = min_wm;
+    if (wm > 39ULL) wm = 39ULL;
+
+    uint64_t steering   = (m->width % lanes) ? ((lanes - (m->width % lanes)) * k_depth) : 0ULL;
+    uint64_t blank_bits = 24ULL * lanes * (out->dp_enhanced_frame ? 2ULL : 1ULL) + 24ULL * 4ULL + steering;
+    uint64_t least      = blank_bits * k_one / (8ULL * lanes) * pixels / symbols / k_one + 12ULL;
+    uint64_t blank      = m->h_blank;
+    int64_t  h_sym      = (blank > least)
+                              ? ((int64_t)((blank - least) * symbols / pixels) - 4 -
+                                 (lanes == 1 ? 9 : (lanes == 2 ? 6 : 3)))
+                              : 0;
+    int64_t  v_sym      = (m->width > 40U)
+                              ? ((int64_t)((m->width - 40ULL) * symbols / pixels) - 1 -
+                                 (lanes == 1 ? 39 : (lanes == 2 ? 21 : 12)))
+                              : 0;
+
+    Nv0073DpConfigureStreamParams cs;
+    memset(&cs, 0, sizeof(cs));
+    cs.head            = head;
+    cs.sorIndex        = out->or_index;
+    cs.dpLink          = (out->or_protocol == 9U) ? 1U : 0U;
+    cs.bEnableOverride = 1U;
+    cs.hBlankSym       = (h_sym > 0) ? (uint32_t)h_sym : 0U;
+    cs.vBlankSym       = (v_sym > 0) ? (uint32_t)v_sym : 0U;
+    cs.bEnhancedFraming = out->dp_enhanced_frame ? 1U : 0U;
+    cs.tuSize          = 64U;
+    cs.waterMark       = (uint32_t)wm;
+    uint32_t st = 0;
+    if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_CONFIGURE_STREAM,
+                      &cs, sizeof(cs), &st) != 0 || st != 0) {
+        fprintf(stderr, "[disp] DP_CONFIGURE_STREAM failed: status=0x%x\n", st);
+        return -EIO;
+    }
+
+    NVGPUDispHeadState *hs = &disp->heads[head];
+    hs->dp_link_active = true;
+    hs->dp_link_rate   = chosen_rate;
+    hs->dp_link_lanes  = chosen_lanes;
+    printf("[disp] DisplayPort link trained: %u lanes @ %.2f Gbps (watermark=%u)\n",
+           chosen_lanes, (double)chosen_rate * 0.27, (unsigned)wm);
+    return 0;
+}
+
+static void disp_hdmi_enable(NVGPUDisplay *disp, uint32_t head,
+                             const NVGPUDisplayOutput *out, const NVGPUDisplayMode *m) {
+    NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm) return;
+    uint32_t st = 0;
+
+    uint32_t infoframe = NVGPU_DISP_BAR0_INFOFRAME(head);
+    disp_bar0_wr32(disp, infoframe, disp_bar0_rd32(disp, infoframe) & ~1U);
+
+    if (!out->is_hdmi_sink && out->connector_type != 0x61U) return;
+
+    Nv0073SetHdmiSinkCapsParams sc = { .subDeviceInstance = 0, .displayId = out->display_id, .caps = 0 };
+    (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_SINK_CAPS,
+                        &sc, sizeof(sc), &st);
+
+    Nv0073SetHdmiEnableParams en;
+    memset(&en, 0, sizeof(en));
+    en.displayId = out->display_id;
+    en.enable    = 1U;
+    (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE,
+                        &en, sizeof(en), &st);
+
+    /* Program RGB full-range AVI InfoFrame into display engine head packet registers */
+    uint8_t info[17] = { 0x82U, 2U, 13U, 0U, 0x10U, 0x08U, 0x08U };
+    if (m->width * 9U == m->height * 16U) info[5] |= 0x20U;
+    uint8_t sum = 0;
+    for (size_t i = 0; i < sizeof(info); i++) sum = (uint8_t)(sum + info[i]);
+    info[3] = (uint8_t)(0U - sum);
+
+    uint32_t w0 = (uint32_t)info[0] | ((uint32_t)info[1] << 8) | ((uint32_t)info[2] << 16);
+    uint32_t w1 = (uint32_t)info[3] | ((uint32_t)info[4] << 8) | ((uint32_t)info[5] << 16) | ((uint32_t)info[6] << 24);
+    uint32_t w2 = (uint32_t)info[7] | ((uint32_t)info[8] << 8) | ((uint32_t)info[9] << 16);
+    uint32_t w3 = (uint32_t)info[10] | ((uint32_t)info[11] << 8) | ((uint32_t)info[12] << 16) | ((uint32_t)info[13] << 24);
+    uint32_t w4 = (uint32_t)info[14] | ((uint32_t)info[15] << 8) | ((uint32_t)info[16] << 16);
+    disp_bar0_wr32(disp, infoframe + 0x08U, w0);
+    disp_bar0_wr32(disp, infoframe + 0x0CU, w1);
+    disp_bar0_wr32(disp, infoframe + 0x10U, w2);
+    disp_bar0_wr32(disp, infoframe + 0x14U, w3);
+    disp_bar0_wr32(disp, infoframe + 0x18U, w4);
+    disp_bar0_wr32(disp, infoframe, disp_bar0_rd32(disp, infoframe) | 1U);
+}
+
+static void disp_clear_uefi_sors(NVGPUDisplay *disp) {
+    if (disp->uefi_sors_cleared) return;
+    disp->uefi_sors_cleared = true;
+    uint32_t armed_mask = 0;
+    for (uint32_t i = 0; i < 4U; i++) {
+        if (disp_bar0_rd32(disp, 0x00688300U + i * 0x20U) & 0xFFU)
+            armed_mask |= (1U << i);
+    }
+    if (!armed_mask) return;
+    DispPbBatch b;
+    if (disp_pb_begin(disp, true, 0U, 24U, &b) == 0) {
+        for (uint32_t i = 0; i < 4U; i++) {
+            if (armed_mask & (1U << i))
+                disp_pb_mthd(&b, NVCA7D_SOR_SET_CONTROL(i), 0U);
+        }
+        disp_emit_core_notify_update(disp, &b);
+        disp_pb_kickoff(&b);
+        (void)disp_core_wait_and_disarm(disp, 1000000000ULL);
+    }
+}
+
+static void disp_stop_audio(NVGPUDisplay *disp, uint32_t head) {
+    NVGPUDispHeadState *hs = &disp->heads[head];
+    if (!hs->audio_active || !hs->display_id) return;
+    NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm) return;
+    uint32_t st = 0;
+
+    Nv0073SetEldAudioCapsParams none;
+    memset(&none, 0, sizeof(none));
+    none.displayId   = hs->display_id;
+    none.deviceEntry = head;
+    (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS,
+                        &none, sizeof(none), &st);
+    if (hs->audio_on_dp) {
+        Nv0073DpSetAudioMuteParams m = { .displayId = hs->display_id, .mute = 1U };
+        (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_SET_AUDIO_MUTESTREAM,
+                            &m, sizeof(m), &st);
+        Nv0073DfpSetAudioEnableParams ae = { .displayId = hs->display_id, .enable = 0U };
+        (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DFP_SET_AUDIO_ENABLE,
+                            &ae, sizeof(ae), &st);
+    } else {
+        Nv0073HdmiAudioMuteParams m = { .displayId = hs->display_id, .mute = 1U };
+        (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM,
+                            &m, sizeof(m), &st);
+    }
+    hs->audio_active = false;
+}
+
+static void disp_start_audio(NVGPUDisplay *disp, uint32_t head, const NVGPUDisplayOutput *out) {
+    if (!out->audio_supported) return;
+    const bool is_dp = disp_is_dp_output(out);
+    if (!is_dp && !out->is_hdmi_sink && out->connector_type != 0x61U) return;
+
+    NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm) return;
+    uint32_t st = 0;
+
+    if (is_dp) {
+        Nv0073DfpSetAudioEnableParams ae = { .displayId = out->display_id, .enable = 1U };
+        (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DFP_SET_AUDIO_ENABLE,
+                            &ae, sizeof(ae), &st);
+        Nv0073DpSetAudioMuteParams m = { .displayId = out->display_id, .mute = 0U };
+        (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_SET_AUDIO_MUTESTREAM,
+                            &m, sizeof(m), &st);
+    } else {
+        Nv0073SetOdPacketParams gcp;
+        memset(&gcp, 0, sizeof(gcp));
+        gcp.displayId = out->display_id;
+        gcp.transmitControl = 1U;
+        gcp.packetSize = 10U;
+        gcp.targetHead = head;
+        gcp.aPacket[0] = 3U;
+        gcp.aPacket[3] = 0x10U; /* Clear_AVMUTE */
+        (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_OD_PACKET,
+                            &gcp, sizeof(gcp), &st);
+
+        Nv0073HdmiAudioMuteParams m = { .displayId = out->display_id, .mute = 0U };
+        (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM,
+                            &m, sizeof(m), &st);
+
+        uint32_t infoframe = NVGPU_DISP_BAR0_INFOFRAME(head);
+        disp_bar0_wr32(disp, infoframe + 0xC0U, disp_bar0_rd32(disp, infoframe + 0xC0U) & ~1U);
+        disp_bar0_wr32(disp, infoframe + 0xCCU, 0x10U);
+        disp_bar0_wr32(disp, infoframe + 0xC0U, disp_bar0_rd32(disp, infoframe + 0xC0U) | 1U);
+    }
+
+    /* Construct CEA-861-D / HDA 1.0a 7.3.3.34.1 ELD record for PCI Function .1 HDA codec */
+    Nv0073SetEldAudioCapsParams caps;
+    memset(&caps, 0, sizeof(caps));
+    caps.displayId = out->display_id;
+    const char *mname = out->monitor_name[0] ? out->monitor_name : "NVIDIA Display";
+    size_t nlen = strlen(mname);
+    if (nlen > 16U) nlen = 16U;
+
+    uint8_t *e = caps.bufferELD;
+    e[0]  = (uint8_t)(2U << 3); /* ELD_Ver = CEA-861-D */
+    e[4]  = (uint8_t)((3U << 5) | nlen); /* CEA_EDID_Ver=3, MNL=nlen */
+    e[5]  = (uint8_t)((1U << 4) | (is_dp ? (1U << 2) : 0U)); /* SAD_Count=1, Conn_Type=(DP?1:0) */
+    e[7]  = out->audio_speakers ? out->audio_speakers : 0x01U; /* FL/FR */
+    e[16] = (uint8_t)(out->edid_mfg_id & 0xFFU);
+    e[17] = (uint8_t)(out->edid_mfg_id >> 8);
+    e[18] = (uint8_t)(out->edid_product_id & 0xFFU);
+    e[19] = (uint8_t)(out->edid_product_id >> 8);
+    memcpy(e + 20U, mname, nlen);
+    e[20U + nlen] = (uint8_t)((1U << 3) | 1U); /* LPCM, 2 channels */
+    e[21U + nlen] = out->audio_pcm_rates ? out->audio_pcm_rates : 0x07U;
+    e[22U + nlen] = (uint8_t)(out->audio_pcm_bits | 0x01U);
+    e[2]  = (uint8_t)((16U + nlen + 3U + 3U) / 4U);
+
+    caps.numELDSize       = sizeof(caps.bufferELD);
+    caps.maxFreqSupported = 3U; /* 48 kHz */
+    caps.ctrl             = 3U; /* PD=1 | ELDV=1 */
+    caps.deviceEntry      = head;
+    if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DFP_SET_ELD_AUDIO_CAPS,
+                      &caps, sizeof(caps), &st) == 0 && st == 0) {
+        NVGPUDispHeadState *hs = &disp->heads[head];
+        hs->audio_active = true;
+        hs->audio_on_dp  = is_dp;
+        printf("[disp] Enabled %s audio + ELD ('%s') on head %u\n",
+               is_dp ? "DisplayPort" : "HDMI", mname, head);
+    }
+}
+
+static int disp_ensure_cursor_chan(NVGPUDisplay *disp, uint32_t head) {
+    if (head >= NVGPU_DISP_MAX_HEADS) return -EINVAL;
+    if (disp->heads[head].h_cursor_chan) return 0;
+    NVGPURm *rm = nvgpu_ctx_get_rm(disp->ctx);
+    if (!rm || !disp->h_disp) return -ENODEV;
+
+    uint32_t cur_cls = (disp->info.disp_class & 0xFFF0U) | 0xAU; /* e.g. 0xCA7A */
+    uint32_t st = 0;
+    Nv2080InternalDispChanPushbufferParams pb_p;
+    memset(&pb_p, 0, sizeof(pb_p));
+    pb_p.hclass          = cur_cls;
+    pb_p.channelInstance = head;
+    pb_p.subDeviceId     = 1U;
+    if (disp_rm_internal_ctrl(disp, NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER,
+                              &pb_p, sizeof(pb_p), &st) != 0 || st != 0) {
+        return -EIO;
+    }
+
+    uint32_t h_cur = disp_next_handle(rm);
+    Nv50VaioChannelPioAllocParams pio_p = {
+        .channelInstance = head,
+        .hObjectNotify   = 0U,
+        .pControl        = 0ULL,
+    };
+    if (nvgpu_rm_alloc(rm, disp->h_disp, h_cur, cur_cls, &pio_p, sizeof(pio_p), &st) != 0 || st != 0)
+        return -EIO;
+
+    disp->heads[head].h_cursor_chan = h_cur;
+    return 0;
+}
+#endif /* !NVGPU_DISP_MOCK */
 
 /* =========================================================================
  * Probing & Initialization
@@ -1086,6 +1800,11 @@ int nvgpu_disp_probe(NVGPUDisplay *disp, NVGPUDisplayInfo *out_info) {
                 }
                 free(ed);
             }
+#ifndef NVGPU_DISP_MOCK
+            if (disp_is_dp_output(out)) {
+                disp_dp_probe_sink(disp, out);
+            }
+#endif
         }
     }
 
@@ -1105,6 +1824,22 @@ int nvgpu_disp_init(NVGPUContext *ctx, NVGPUDisplay **out_disp, NVGPUDisplayInfo
     disp->ctx = ctx;
 
     uint32_t st = 0;
+
+#ifndef NVGPU_DISP_MOCK
+    /* Register 64 KiB physical VRAM display instance memory block before opening NvDisplay */
+    if (nvgpu_vram_alloc_phys(rm, NVGPU_DISP_INST_MEM_BYTES, NVGPU_DISP_INST_MEM_BYTES,
+                              &disp->inst_vram_pa) == 0 && disp->inst_vram_pa) {
+        nvgpu_vram_zero(rm, disp->inst_vram_pa, NVGPU_DISP_INST_MEM_BYTES);
+        Nv2080InternalDispWriteInstMemParams im = {
+            .instMemPhysAddr     = disp->inst_vram_pa,
+            .instMemSize         = NVGPU_DISP_INST_MEM_BYTES,
+            .instMemAddrSpace    = 2U, /* ADDR_FBMEM */
+            .instMemCpuCacheAttr = 2U, /* WC */
+        };
+        (void)disp_rm_internal_ctrl(disp, NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM,
+                                    &im, sizeof(im), &st);
+    }
+#endif
 
     /* 1. Allocate NV04_DISPLAY_COMMON (0x0073) under h_device */
     disp->h_disp_common = disp_next_handle(rm);
@@ -1135,6 +1870,20 @@ int nvgpu_disp_init(NVGPUContext *ctx, NVGPUDisplay **out_disp, NVGPUDisplayInfo
         nvgpu_disp_destroy(disp);
         return rc;
     }
+
+#ifndef NVGPU_DISP_MOCK
+    /* Enable driver-managed DisplayPort link training & query watermark limits */
+    Nv0073DpSetManualParams man = { .subDeviceInstance = 0U };
+    (void)nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_SET_MANUAL_DISPLAYPORT,
+                        &man, sizeof(man), &st);
+    Nv0073DpGetCapsParams dpcaps;
+    memset(&dpcaps, 0, sizeof(dpcaps));
+    dpcaps.sorIndex = ~0U;
+    if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DP_GET_CAPS,
+                      &dpcaps, sizeof(dpcaps), &st) == 0 && !st) {
+        disp->more_watermark = dpcaps.bHasIncreasedWatermarkLimits != 0;
+    }
+#endif
 
     printf("[disp] NV_DISPLAY online: common=0x0073 class=0x%04x heads=%u supported=0x%x connected=0x%x (%u outputs)\n",
            disp->info.disp_class, disp->info.num_heads,
@@ -1170,6 +1919,7 @@ int nvgpu_disp_modeset(NVGPUDisplay *disp, uint32_t display_id, uint32_t mode_in
     Nv0073DfpAssignSorParams asor;
     memset(&asor, 0, sizeof(asor));
     asor.displayId = display_id;
+    asor.flags = out->audio_supported ? 1U : 0U;
     if (nvgpu_rm_ctrl(rm, disp->h_disp_common, NV0073_CTRL_CMD_DFP_ASSIGN_SOR,
                       &asor, sizeof(asor), &st) == 0 && !st) {
         for (uint32_t i = 0; i < 4; i++) {
@@ -1200,6 +1950,18 @@ int nvgpu_disp_modeset(NVGPUDisplay *disp, uint32_t display_id, uint32_t mode_in
     if (rc != 0) return rc;
 
     const NVGPUDisplayMode *m = &out->modes[mode_index];
+#ifndef NVGPU_DISP_MOCK
+    disp_stop_audio(disp, head);
+    disp_dp_end_link(disp, &disp->heads[head]);
+    disp_clear_uefi_sors(disp);
+    (void)disp_ensure_cursor_chan(disp, head);
+    if (disp_is_dp_output(out)) {
+        rc = disp_dp_start_link(disp, head, out, m);
+        if (rc != 0) return rc;
+    } else {
+        disp_hdmi_enable(disp, head, out, m);
+    }
+#endif
     uint32_t h_total = m->width + m->h_blank;
     uint32_t v_total = m->height + m->v_blank;
     uint32_t h_sync_start = m->width + m->h_sync_offset;
@@ -1271,7 +2033,7 @@ int nvgpu_disp_modeset(NVGPUDisplay *disp, uint32_t display_id, uint32_t mode_in
         disp_pb_mthd(&b, NVCA7D_HEAD_SET_RGB2ITP_CONTROL(head), 0U);
         disp_pb_mthd(&b, NVCA7D_HEAD_SET_ITP2RGB_CONTROL(head), 0U);
     }
-    disp_pb_mthd(&b, NVCA7D_HEAD_SET_HEAD_USAGE_BOUNDS(head), (1U << 12)); /* OUTPUT_SCALER_TAPS_2 */
+    disp_pb_mthd(&b, NVCA7D_HEAD_SET_HEAD_USAGE_BOUNDS(head), 4U | (1U << 12)); /* CURSOR_256_W256_H | OUTPUT_SCALER_TAPS_2 */
 
     /* Postcomp color bypass (no OLUT DMA table needed) */
     disp_pb_mthd(&b, NVCA7D_HEAD_SET_PROCAMP(head), 0U); /* RGB, VESA full range */
@@ -1309,12 +2071,16 @@ int nvgpu_disp_modeset(NVGPUDisplay *disp, uint32_t display_id, uint32_t mode_in
     NVGPUDispHeadState *hs = &disp->heads[head];
     hs->active           = true;
     hs->first_flip_done  = false;
+    hs->cursor_vram_pa   = 0ULL;
     hs->display_id       = display_id;
     hs->mode_index       = mode_index;
     hs->or_index         = or_index;
     hs->or_protocol      = or_protocol;
     hs->vfp              = (v_total > blank_start_y) ? (v_total - blank_start_y) : 0U;
     hs->mode             = *m;
+#ifndef NVGPU_DISP_MOCK
+    disp_start_audio(disp, head, out);
+#endif
     return 0;
 }
 
@@ -1857,6 +2623,47 @@ int nvgpu_disp_set_hdr10_metadata(NVGPUDisplay *disp, const NVGPUDisplayHdr10Met
     return !rc && !st ? 0 : -EIO;
 }
 
+int nvgpu_disp_set_cursor(NVGPUDisplay *disp, const NVGPUDisplayCursorParams *cursor) {
+    if (!disp || !cursor || !cursor->display_id) return -EINVAL;
+    int head_i = find_head_for_display(disp, cursor->display_id);
+    if (head_i < 0) return -ENODEV;
+    uint32_t head = (uint32_t)head_i;
+    NVGPUDispHeadState *hs = &disp->heads[head];
+
+    if (cursor->vram_pa && cursor->vram_pa != hs->cursor_vram_pa) {
+        if ((cursor->vram_pa & 0xFFFULL) != 0) return -EINVAL;
+        DispPbBatch b;
+        if (disp_pb_begin(disp, true, head, 24U, &b) == 0) {
+            /* ON (1<<31) | 128x128 (2<<8) | A8R8G8B8 premultiplied (0xCF) */
+            disp_pb_mthd(&b, NVCA7D_HEAD_SET_CONTROL_CURSOR(head),
+                         (1U << 31) | (2U << 8) | 0xCFU);
+            disp_pb_mthd(&b, NVCA7D_HEAD_SET_PRESENT_CONTROL_CURSOR(head),
+                         0xFFU | (2U << 8) | (7U << 12));
+            disp_pb_mthd(&b, NVCA7D_HEAD_SET_SURFACE_ADDRESS_HI_CURSOR(head, 0),
+                         (uint32_t)(cursor->vram_pa >> 32));
+            disp_pb_mthd(&b, NVCA7D_HEAD_SET_SURFACE_ADDRESS_LO_CURSOR(head, 0),
+                         ((uint32_t)cursor->vram_pa & ~0xFU) | (1U << 2) | 1U);
+            disp_emit_core_notify_update(disp, &b);
+            disp_pb_kickoff(&b);
+            if (disp_core_wait_and_disarm(disp, 500000000ULL) == 0) {
+                hs->cursor_vram_pa = cursor->vram_pa;
+            }
+        }
+    }
+
+#ifndef NVGPU_DISP_MOCK
+    if (disp_ensure_cursor_chan(disp, head) != 0) return -ENOTSUP;
+    uint32_t ch_base = NVGPU_DISP_BAR0_CURSOR_BASE(head);
+    if ((disp_bar0_rd32(disp, ch_base + 8U) & 0x3FU) < 2U) return -EBUSY;
+    int32_t cx = cursor->visible ? cursor->x : 0x7000;
+    int32_t cy = cursor->visible ? cursor->y : 0x7000;
+    disp_bar0_wr32(disp, ch_base + 0x208U,
+                   ((uint32_t)cx & 0xFFFFU) | (((uint32_t)cy & 0xFFFFU) << 16));
+    disp_bar0_wr32(disp, ch_base + 0x200U, 1U);
+#endif
+    return 0;
+}
+
 /* =========================================================================
  * DART-Safe Two-Phase Teardown
  * ========================================================================= */
@@ -1867,8 +2674,14 @@ void nvgpu_disp_shutdown_rm(NVGPUDisplay *disp) {
 
     if (disp->h_core_chan && disp->notif_ready) {
         bool any_active = false;
-        for (uint32_t h = 0; h < NVGPU_DISP_MAX_HEADS; h++)
-            if (disp->heads[h].active) { any_active = true; break; }
+        for (uint32_t h = 0; h < NVGPU_DISP_MAX_HEADS; h++) {
+            if (disp->heads[h].active) {
+#ifndef NVGPU_DISP_MOCK
+                disp_stop_audio(disp, h);
+#endif
+                any_active = true;
+            }
+        }
         if (any_active) {
             DispPbBatch b;
             if (disp_pb_begin(disp, true, 0U, 64U, &b) == 0) {
@@ -1878,6 +2691,10 @@ void nvgpu_disp_shutdown_rm(NVGPUDisplay *disp) {
                     disp_pb_mthd(&b, NVCA7D_HEAD_SET_DISPLAY_ID(h, 0), 0U);
                     disp_pb_mthd(&b, NVCA7D_SOR_SET_CONTROL(disp->heads[h].or_index), 0U);
                     disp_pb_mthd(&b, NVCA7D_WINDOW_SET_CONTROL(h * 2U), 0xFU);
+                    if (disp->heads[h].cursor_vram_pa) {
+                        disp_pb_mthd(&b, NVCA7D_HEAD_SET_CONTROL_CURSOR(h), 0xCFU);
+                        disp_pb_mthd(&b, NVCA7D_HEAD_SET_SURFACE_ADDRESS_LO_CURSOR(h, 0), 0U);
+                    }
                     if (is_ca) {
                         disp_pb_mthd(&b, NVCA7D_HEAD_SET_TILE_MASK(h), 0U);
                         disp_pb_mthd(&b, NVCA7D_WINDOW_SET_PHYSICAL(h * 2U), 0U);
@@ -1889,12 +2706,31 @@ void nvgpu_disp_shutdown_rm(NVGPUDisplay *disp) {
                 (void)disp_core_wait_and_disarm(disp, 50000000ULL);
             }
         }
+#ifndef NVGPU_DISP_MOCK
+        for (uint32_t h = 0; h < NVGPU_DISP_MAX_HEADS; h++) {
+            uint32_t infoframe = NVGPU_DISP_BAR0_INFOFRAME(h);
+            disp_bar0_wr32(disp, infoframe, disp_bar0_rd32(disp, infoframe) & ~1U);
+            disp_dp_end_link(disp, &disp->heads[h]);
+        }
+#endif
     }
 
     if (rm && rm->h_device) {
+        uint32_t cur_cls  = (disp->info.disp_class & 0xFFF0U) | 0xAU;
         uint32_t win_cls  = (disp->info.disp_class & 0xFFF0U) | 0xEU;
         uint32_t core_cls = (disp->info.disp_class & 0xFFF0U) | 0xDU;
         for (uint32_t h = 0; h < NVGPU_DISP_MAX_HEADS; h++) {
+            if (disp->heads[h].h_cursor_chan) {
+                nvgpu_rm_free(rm, disp->h_disp, disp->heads[h].h_cursor_chan, &st);
+                Nv2080InternalDispChanPushbufferParams pb_p;
+                memset(&pb_p, 0, sizeof(pb_p));
+                pb_p.hclass = cur_cls;
+                pb_p.channelInstance = h;
+                pb_p.valid = 0U;
+                (void)disp_rm_internal_ctrl(disp, NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER,
+                                            &pb_p, sizeof(pb_p), &st);
+                disp->heads[h].h_cursor_chan = 0;
+            }
             if (disp->heads[h].h_win_chan) {
                 nvgpu_rm_free(rm, disp->h_disp, disp->heads[h].h_win_chan, &st);
                 Nv2080InternalDispChanPushbufferParams pb_p;
@@ -1931,6 +2767,12 @@ void nvgpu_disp_shutdown_rm(NVGPUDisplay *disp) {
             nvgpu_rm_free(rm, rm->h_device, disp->h_disp_common, &st);
             disp->h_disp_common = 0;
         }
+#ifndef NVGPU_DISP_MOCK
+        if (disp->inst_vram_pa) {
+            nvgpu_vram_free_phys(rm, disp->inst_vram_pa, NVGPU_DISP_INST_MEM_BYTES);
+            disp->inst_vram_pa = 0ULL;
+        }
+#endif
     }
 }
 

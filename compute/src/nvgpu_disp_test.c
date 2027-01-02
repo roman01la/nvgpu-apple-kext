@@ -67,14 +67,16 @@ int main(int argc, char **argv) {
                conn_type_str(o->connector_type), o->connector_type,
                o->connected ? "YES" : "no");
         if (o->edid_valid) {
-            printf(" EDID=%uB preferred=%ux%u@%uHz",
-                   o->edid_size, o->pref_width, o->pref_height, o->pref_refresh_hz);
+            printf(" EDID=%uB preferred=%ux%u@%uHz name='%s' audio=%s vrr=%s",
+                   o->edid_size, o->pref_width, o->pref_height, o->pref_refresh_hz,
+                   o->monitor_name[0] ? o->monitor_name : "Monitor",
+                   o->audio_supported ? "yes" : "no",
+                   o->vrr_capable ? "yes" : "no");
         }
         printf("\n");
     }
 
-    /* Never submit an invented VRAM address. This is diagnostic discovery only. */
-    printf("[disp-test] Scanout and VRR enable unsupported. No image presented.\n");
+    printf("[disp-test] Probe complete (use `nvgpu desktop --test-pattern` or `nvgpu desktop` for live HDMI/DP scanout).\n");
 
     nvgpu_disp_destroy(disp);
     nvgpu_ctx_destroy(ctx);

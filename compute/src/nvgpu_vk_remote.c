@@ -1668,3 +1668,11 @@ int nvgpu_vk_remote_disp_set_hdr10_metadata(NVGPUContext *ctx, const NVGPUDispla
     return remote_rpc(r, NVGPU_BOP_DISP_SET_HDR_METADATA, &req, sizeof(req), -1,
                       NULL, 0, NULL, NULL) == 0 ? 0 : -1;
 }
+
+int nvgpu_vk_remote_disp_set_cursor(NVGPUContext *ctx, const NVGPUDisplayCursorParams *cursor) {
+    NVGPUVkRemoteCtx *r = (NVGPUVkRemoteCtx *)ctx;
+    if (!r || !cursor) return -1;
+    NVGPUBrokerDispCursorReq req = { .cursor = *cursor };
+    return remote_rpc(r, NVGPU_BOP_DISP_SET_CURSOR, &req, sizeof(req), -1,
+                      NULL, 0, NULL, NULL);
+}

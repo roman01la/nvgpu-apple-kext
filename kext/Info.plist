@@ -29,7 +29,7 @@
 			<key>IOMatchCategory</key>
 			<string>NVGPUDirect</string>
 			<key>IOPCIPrimaryMatch</key>
-			<string>0x2f0410de</string>
+			<string>0x2b8510de 0x2b8710de 0x2bb110de 0x2bb410de 0x2bb310de 0x2c0210de 0x2c0510de 0x2c3110de 0x2c3410de 0x2f0410de 0x2d0410de 0x2d0510de 0x2d3010de 0x2d8310de</string>
 			<key>IOPCITunnelCompatible</key>
 			<true/>
 			<key>IOProbeScore</key>
@@ -38,6 +38,27 @@
 			<string>IOPCIDevice</string>
 			<key>IOUserClientClass</key>
 			<string>NVGPUUserClient</string>
+		</dict>
+		<key>NVGPUDirect_HDA</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>com.local.driver.NVGPUDirect</string>
+			<key>IOClass</key>
+			<string>NVGPUHDADriver</string>
+			<key>IOMatchCategory</key>
+			<string>NVGPUDirectHDA</string>
+			<key>IOPCIClassMatch</key>
+			<string>0x04030000&amp;0xffffff00</string>
+			<key>IOPCIMatch</key>
+			<string>0x000010de&amp;0x0000ffff</string>
+			<key>IOPCITunnelCompatible</key>
+			<true/>
+			<key>IOProbeScore</key>
+			<integer>100000</integer>
+			<key>IOProviderClass</key>
+			<string>IOPCIDevice</string>
+			<key>IOUserClientClass</key>
+			<string>NVGPUHDAUserClient</string>
 		</dict>
 	</dict>
 	<key>OSBundleLibraries</key>

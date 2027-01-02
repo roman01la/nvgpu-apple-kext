@@ -361,8 +361,8 @@ static void fill_device_info_from_client(const NVGPUClient *c, const NVGPUDevice
     out->pci_func             = (uint8_t)c->info.pci_function;
     out->pci_revision_id      = (uint8_t)c->info.revision_id;
 
-    /* Blackwell GB205 (RTX 5070: 0x10de:0x2f04) */
-    out->chipset          = 0x01b5U;
+    /* Blackwell GB20x (GeForce RTX 50-series & RTX PRO Blackwell) */
+    out->chipset          = nvgpu_blackwell_chipset_for_device(c->info.device_id);
     out->sm               = 120U;
     out->gpc_count        = props ? (uint8_t)props->num_gpcs : 4U;
     out->tpc_count        = props ? (uint16_t)(props->num_gpcs * props->num_tpc_per_gpc) : 24U;
@@ -386,7 +386,7 @@ static void fill_device_info_from_client(const NVGPUClient *c, const NVGPUDevice
     out->irq_type          = c->info.irq_type;
     out->msix_enabled      = msix_enabled;
     snprintf(out->device_name, sizeof(out->device_name),
-             "NVIDIA GeForce RTX 5070 (GB205)");
+             "%s", nvgpu_blackwell_device_name(c->info.device_id));
 }
 
 /* =========================================================================
@@ -1470,7 +1470,7 @@ int nvgpu_vk_probe(NVGPUVkDeviceInfo *out_info) {
     if (nvgpu_open(&c, 0) != 0) {
         return -1;
     }
-    if (c.info.vendor_id != 0x10de || c.info.device_id != 0x2f04) {
+    if (c.info.vendor_id != 0x10de || !nvgpu_is_blackwell_gb20x_device(c.info.device_id)) {
         nvgpu_close(&c);
         return -ENODEV;
     }
@@ -4311,6 +4311,27 @@ int nvgpu_vk_disp_set_hdr10_metadata(NVGPUContext *ctx, const NVGPUDisplayHdr10M
         }
     }
     int rc = nvgpu_disp_set_hdr10_metadata(st->disp, meta);
+    pthread_mutex_unlock(&st->rm_lock);
+    return rc;
+}
+
+int nvgpu_vk_disp_set_cursor(NVGPUContext *ctx, const NVGPUDisplayCursorParams *cursor) {
+    if (!ctx || !cursor) return -1;
+    if (nvgpu_vk_is_remote_ptr(ctx)) {
+        return nvgpu_vk_remote_disp_set_cursor(ctx, cursor);
+    }
+    NVGPUVkState *st = vk_ensure_state(ctx);
+    if (!st) return -1;
+
+    pthread_mutex_lock(&st->rm_lock);
+    if (!st->disp) {
+        NVGPUDisplayInfo tmp;
+        if (nvgpu_disp_init(ctx, &st->disp, &tmp) != 0) {
+            pthread_mutex_unlock(&st->rm_lock);
+            return -1;
+        }
+    }
+    int rc = nvgpu_disp_set_cursor(st->disp, cursor);
     pthread_mutex_unlock(&st->rm_lock);
     return rc;
 }

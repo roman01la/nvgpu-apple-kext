@@ -8,8 +8,8 @@ KEXT_NAME  := NVGPUDirect
 KEXT_DIR   := $(BUILD_DIR)/$(KEXT_NAME).kext
 KEXT_BIN   := $(KEXT_DIR)/Contents/MacOS/$(KEXT_NAME)
 
-KEXT_SRCS  := kext/NVGPUDriver.cpp kext/NVGPUUserClient.cpp kext/kmod_info.c
-KEXT_OBJS  := $(BUILD_DIR)/NVGPUDriver.o $(BUILD_DIR)/NVGPUUserClient.o $(BUILD_DIR)/kmod_info.o
+KEXT_SRCS  := kext/NVGPUDriver.cpp kext/NVGPUUserClient.cpp kext/NVGPUHDADriver.cpp kext/kmod_info.c
+KEXT_OBJS  := $(BUILD_DIR)/NVGPUDriver.o $(BUILD_DIR)/NVGPUUserClient.o $(BUILD_DIR)/NVGPUHDADriver.o $(BUILD_DIR)/kmod_info.o
 
 # Apple Silicon kernel extension flags (arm64e, targeting macOS 15.0+ / Darwin 24.x)
 KEXT_COMMON_FLAGS := \
@@ -57,6 +57,9 @@ $(BUILD_DIR)/NVGPUDriver.o: kext/NVGPUDriver.cpp kext/NVGPUDriver.hpp kext/NVGPU
 
 $(BUILD_DIR)/NVGPUUserClient.o: kext/NVGPUUserClient.cpp kext/NVGPUUserClient.hpp kext/NVGPUDriver.hpp include/nvgpu_shared.h | $(BUILD_DIR)
 	$(CLANGXX) $(KEXT_CXXFLAGS) -c kext/NVGPUUserClient.cpp -o $@
+
+$(BUILD_DIR)/NVGPUHDADriver.o: kext/NVGPUHDADriver.cpp kext/NVGPUHDADriver.hpp include/nvgpu_shared.h | $(BUILD_DIR)
+	$(CLANGXX) $(KEXT_CXXFLAGS) -c kext/NVGPUHDADriver.cpp -o $@
 
 $(BUILD_DIR)/kmod_info.o: kext/kmod_info.c | $(BUILD_DIR)
 	$(CLANG) $(KEXT_CFLAGS) -c kext/kmod_info.c -o $@

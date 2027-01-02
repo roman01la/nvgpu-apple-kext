@@ -990,6 +990,7 @@ static bool valid_payload(const NVGPUBrokerHdr *hdr, const uint8_t *data) {
     case NVGPU_BOP_DISP_WAIT_FLIP: return len == sizeof(NVGPUBrokerDispWaitFlipReq);
     case NVGPU_BOP_DISP_SET_VRR: return len == sizeof(NVGPUBrokerDispVrrReq);
     case NVGPU_BOP_DISP_SET_HDR_METADATA: return len == sizeof(NVGPUBrokerDispHdrReq);
+    case NVGPU_BOP_DISP_SET_CURSOR: return len == sizeof(NVGPUBrokerDispCursorReq);
     case NVGPU_BOP_CHAN_SUBMIT:
     case NVGPU_BOP_CHAN_SUBMIT_ASYNC: {
         const NVGPUBrokerChanSubmitReq *req = (const void *)data;
@@ -1454,6 +1455,12 @@ static void *client_thread_main(void *arg) {
                 NVGPUBrokerDispWaitFlipReq *req = (NVGPUBrokerDispWaitFlipReq *)payload;
                 int rc = nvgpu_vk_disp_wait_flip(g_ctx, req->display_id,
                                                  req->flip_seq, req->timeout_ns);
+                send_reply(cs->sock, hdr.op, rc == 0 ? 0 : rc, NULL, 0, -1);
+                break;
+            }
+            case NVGPU_BOP_DISP_SET_CURSOR: {
+                NVGPUBrokerDispCursorReq *req = (NVGPUBrokerDispCursorReq *)payload;
+                int rc = nvgpu_vk_disp_set_cursor(g_ctx, &req->cursor);
                 send_reply(cs->sock, hdr.op, rc == 0 ? 0 : rc, NULL, 0, -1);
                 break;
             }

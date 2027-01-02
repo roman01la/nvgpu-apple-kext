@@ -12,12 +12,12 @@ The optional [native ARM64 CUDA runtime and cuBLAS client](cuda/README.md) conne
 | **MMU v3, VRAM & Multi-CE Copy Engines** | `include/nvgpu_rm.h`, `src/nvgpu_rm.c` | 57-bit Blackwell MMU v3 page tables (`PD4..PT4K`, `2 MiB` & `64 KiB` big pages, WC BAR1 page-table pool, pure HW HubMMU TLB invalidation), unbounded coalescing VRAM + VA free-list allocator + MMU unmap, GSP-RM `CE_GET_CE_PCE_MASK` LCE→PCE discovery, **multi-CE async Copy Engine channels** (`COPY5` `pce=0xc`, `COPY4` `pce=0x3` for dedicated WSI blit, `COPY0` `pce=0x3`, `BLACKWELL_DMA_COPY_B` `0xCAB5`), zero-copy `PinUserDMA` host mapping |
 | **Compute, Video Engines & Telemetry** | `include/nvgpu_compute.h`, `src/nvgpu_compute.c` | Golden GR context + `PROMOTE_CTX`, `BLACKWELL_COMPUTE_B` (`0xCEC0`) on GR0, `PinUserDMA` host pinning, double-buffered CE DMA, GPU-side cross-channel hardware semaphores (`CE5 ↔ GR0`), Falcon media channel creation (`NVDEC0` `0xCFB0`, `NVENC0` `0xCFB7`, `OFA0` `0xCFFA` for `nvgpu_vk.c`), plus live GSP-RM + **RUSD (`0x00DE`) PMU telemetry** |
 | **Native CUDA 13 & Tensor Core Kernels** | `cuda/`, `cuda/kernels/nvgpu_tc_sm120.cubin`, `cuda/kernels/nvgpu_tc_sm120.h` | Bare-metal macOS ARM64 `libcudart.dylib` + `libcublas.dylib` over `nvgpu-brokerd` with pre-compiled 5th-Gen Blackwell `sm_120` Tensor Core `.cubin` kernels (`HMMA.16816` FP16/BF16, `HMMA.1688` TF32, `QMMA.16832` FP8, `IMMA.16832` INT8, `OMMA.SF` MXFP4/NVFP4, Stream-K) |
-| **Vulkan KMD Bridge & Broker** | `include/nvgpu_vk.h`, `src/nvgpu_vk.c`, `src/nvgpu_vk_remote.c`, `src/nvgpu_brokerd.c` | Multi-process `AF_UNIX` + shared-memory GPU broker (`nvgpu-brokerd`) serving native macOS Mesa NVK and bare-metal CUDA 13 clients |
+| **GPU KMD Bridge & Broker** | `include/nvgpu_vk.h`, `src/nvgpu_vk.c`, `src/nvgpu_vk_remote.c`, `src/nvgpu_brokerd.c` | Multi-process `AF_UNIX` + shared-memory GPU broker (`nvgpu-brokerd`) serving bare-metal CUDA 13 and KMD engine clients |
 | **Tests & Verification** | `src/nvgpu_boot_test.c`, `src/nvgpu_ce_test.c`, `tests/broker_test.c`, `tests/gart_test.c`, `tests/profile_test.c`, `benchmarks/vk_rtx5070_*` | Host/offline broker + profiler tests and live RTX 5070 Vulkan / CUDA verification suites |
 
 ## Verification
 
-Build the parent userspace SDK first. Native verification uses sibling Mesa headers, the Homebrew Vulkan loader, glslangValidator and spirv-val. From the repository root run
+Build the parent userspace SDK first. Optional Vulkan fixture compilation uses `win-stack/include` (or Homebrew Vulkan headers), the Homebrew Vulkan loader, glslangValidator and spirv-val. From the repository root run
 
 ```sh
 make -C compute verify-build verify-host profile-host cuda-check

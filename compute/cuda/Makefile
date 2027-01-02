@@ -20,7 +20,7 @@ LTOBJ := $(OUT)/cublaslt.o
 DRV := $(addprefix $(OUT)/,broker.o fatbinary.o cubin.o image.o qmd.o err.o)
 DEMANGLE := $(LLVM)/lib/libLLVMDemangle.a
 .PHONY: all check
-all: $(OUT)/libcudart.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libtinycudart.a $(OUT)/libtinycublas.a $(OUT)/libtinycublaslt.a $(OUT)/libtinynv.a
+all: $(OUT)/libcudart.dylib $(OUT)/libcuda_baremetal.dylib $(OUT)/libcublas.dylib $(OUT)/libcublasLt.dylib $(OUT)/libtinycudart.a $(OUT)/libtinycublas.a $(OUT)/libtinycublaslt.a $(OUT)/libtinynv.a
 $(OUT):
 	mkdir -p $@
 vpath %.c . $(RT) $(NV)/src $(BL)
@@ -47,6 +47,8 @@ $(OUT)/libtinynv.a: $(DRV)
 $(OUT)/libcudart.dylib: $(RTOBJ) $(DRV) $(DEMANGLE) $(COMPUTE)/build/libnvgpu_compute.dylib
 	$(CXX) -dynamiclib -install_name @rpath/$(@F) $(RTOBJ) $(DRV) $(DEMANGLE) $(LD) -o $@
 	codesign --force --sign - --timestamp=none $@
+$(OUT)/libcuda_baremetal.dylib: $(OUT)/libcudart.dylib
+	ln -sf libcudart.dylib $@
 $(OUT)/libcublas.dylib: $(BOBJ) $(OUT)/libcudart.dylib
 	$(CC) -arch arm64 -dynamiclib -install_name @rpath/$(@F) $(BOBJ) -L$(OUT) -lcudart -Wl,-rpath,@loader_path -o $@
 	codesign --force --sign - --timestamp=none $@

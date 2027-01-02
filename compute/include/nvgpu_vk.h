@@ -248,7 +248,9 @@ int nvgpu_vk_disp_scanout(NVGPUContext *ctx, uint32_t display_id,
                           uint64_t vram_pa, uint32_t width, uint32_t height,
                           uint32_t stride_bytes);
 int nvgpu_vk_disp_set_vrr(NVGPUContext *ctx, const NVGPUDisplayVrrConfig *cfg);
+/* Send CTA-861.3 HDR10 Static Metadata InfoFrame + BT.2020 colorimetry packet. */
 int nvgpu_vk_disp_set_hdr10_metadata(NVGPUContext *ctx, const NVGPUDisplayHdr10Metadata *meta);
+int nvgpu_vk_disp_set_cursor(NVGPUContext *ctx, const NVGPUDisplayCursorParams *cursor);
 
 #ifdef __cplusplus
 }

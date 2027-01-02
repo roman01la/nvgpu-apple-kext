@@ -1,14 +1,17 @@
 CC      := xcrun clang
+CXX     := xcrun clang++
 SDK     := $(shell xcrun --show-sdk-path)
 CFLAGS  := -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -isysroot $(SDK) \
            -Iinclude -I../include -I../userspace -Wall -Wextra -Wno-unused-parameter -O2 -std=c11
+CXXFLAGS := -arch arm64 -mmacosx-version-min=15.0 -isysroot $(SDK) \
+            -Iinclude -I../include -I../userspace -Wall -Wextra -Wno-unused-parameter -O2 -std=c++17
 LDFLAGS := -L../build -lnvgpudirect -framework CoreFoundation -Wl,-rpath,@executable_path/../../build
 
 BUILD   := build
 
 .PHONY: all clean
 
-all: $(BUILD)/libnvgpu_compute.dylib $(BUILD)/nvgpu-boot $(BUILD)/nvgpu-ce-test $(BUILD)/nvgpu-brokerd
+all: $(BUILD)/libnvgpu_compute.dylib $(BUILD)/nvgpu-boot $(BUILD)/nvgpu-ce-test $(BUILD)/nvgpu-brokerd $(BUILD)/nvgpu-desktop $(BUILD)/nvgpu-old-displays $(BUILD)/nvgpu-audiod $(BUILD)/NVGPUAudio.driver/Contents/MacOS/NVGPUAudio
 
 $(BUILD):
 	mkdir -p $(BUILD)
@@ -39,6 +42,28 @@ $(BUILD)/nvgpu-brokerd: src/nvgpu_brokerd.c src/nvgpu_profile.h src/nvgpu_profil
 	$(CC) $(CFLAGS) src/nvgpu_brokerd.c -L$(BUILD) -lnvgpu_compute $(LDFLAGS) -Wl,-rpath,@executable_path -o $@
 	codesign --force --sign - --timestamp=none $@
 
+$(BUILD)/nvgpu-desktop: src/nvgpu_desktop.mm include/nvgpu_display.h include/nvgpu_vk.h $(BUILD)/libnvgpu_compute.dylib | $(BUILD)
+	$(CXX) $(CXXFLAGS) -fobjc-arc src/nvgpu_desktop.mm -L$(BUILD) -lnvgpu_compute -L../build -lnvgpudirect \
+	  -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework CoreMedia \
+	  -framework CoreVideo -framework Foundation -framework IOKit -framework ScreenCaptureKit \
+	  -Wl,-rpath,@executable_path -Wl,-rpath,@executable_path/../lib -Wl,-rpath,@executable_path/../../build -o $@
+	codesign --force --sign - --timestamp=none $@
+
+$(BUILD)/nvgpu-old-displays: src/nvgpu_old_displays.m | $(BUILD)
+	$(CC) -arch arm64 -mmacosx-version-min=15.0 -isysroot $(SDK) -O2 -Wall -Wextra -fobjc-arc \
+	  src/nvgpu_old_displays.m -framework ApplicationServices -framework Foundation -o $@
+	codesign --force --sign - --timestamp=none $@
+
+$(BUILD)/nvgpu-audiod: src/nvgpu_audiod.cpp ../include/nvgpu_audio_shm.h ../include/nvgpu_shared.h | $(BUILD)
+	$(CXX) $(CXXFLAGS) src/nvgpu_audiod.cpp -framework CoreFoundation -framework IOKit -o $@
+	codesign --force --sign - --timestamp=none $@
+
+$(BUILD)/NVGPUAudio.driver/Contents/MacOS/NVGPUAudio: src/nvgpu_audio_hal.c src/NVGPUAudio.Info.plist ../include/nvgpu_audio_shm.h | $(BUILD)
+	mkdir -p $(BUILD)/NVGPUAudio.driver/Contents/MacOS
+	cp src/NVGPUAudio.Info.plist $(BUILD)/NVGPUAudio.driver/Contents/Info.plist
+	$(CC) $(CFLAGS) -bundle src/nvgpu_audio_hal.c -framework CoreAudio -framework CoreFoundation -o $@
+	codesign --force --sign - --timestamp=none $(BUILD)/NVGPUAudio.driver
+
 $(BUILD)/nvgpu-boot: src/nvgpu_boot_test.c $(BUILD)/nvgpu_gsp.o | $(BUILD)
 	$(CC) $(CFLAGS) $^ $(LDFLAGS) -o $@
 	codesign --force --sign - --timestamp=none $@
@@ -51,7 +76,7 @@ clean:
 	rm -rf $(BUILD)
 
 # Native verification targets are opt-in so building the broker needs no Vulkan SDK.
-VULKAN_INC ?= ../../mesa-nvk-macos/include
+VULKAN_INC ?= $(if $(wildcard ../../win-stack/include/vulkan/vulkan_core.h),../../win-stack/include,/opt/homebrew/include)
 VULKAN_LIB ?= /opt/homebrew/lib
 VKFLAGS = -I$(VULKAN_INC) -O2 -Wall -Wextra -Wno-unused-parameter
 VKLIBS = -L$(VULKAN_LIB) -lvulkan -framework Cocoa -framework QuartzCore \
